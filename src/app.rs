@@ -1,0 +1,1910 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use image::DynamicImage;
+use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
+use ratatui::layout::{Rect, Size};
+use ratatui_image::picker::Picker;
+use ratatui_image::protocol::StatefulProtocol;
+use ratatui_image::{Resize, ResizeEncodeRender};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::cache::load_or_fetch_thumbnail;
+use crate::clipboard::copy_to_clipboard;
+use crate::config::{AppConfig, LaunchMode};
+use crate::history::SearchHistory;
+use crate::models::{DownloadStage, FormatOption, SortMode, Video};
+use crate::ui::RenderAreas;
+use crate::youtube::{
+    DownloadEvent, DownloadKind, fetch_formats, run_download, search_innertube_page, search_ytdlp,
+};
+
+pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const DOUBLE_CLICK_MS: u64 = 400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Search,
+    Browse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionPurpose {
+    Play,
+    Download,
+}
+
+#[derive(Debug)]
+pub enum Modal {
+    Resolution {
+        video: Video,
+        purpose: ResolutionPurpose,
+        loading: bool,
+        options: Vec<FormatOption>,
+        selected: usize,
+        task: Option<JoinHandle<()>>,
+    },
+    Download {
+        download_id: u64,
+        video: Video,
+        kind: DownloadKind,
+        stage: DownloadStage,
+        cancelling: bool,
+        finished_msg: Option<(ToastKind, String)>,
+        last_error: Option<String>,
+        cancel_tx: Option<oneshot::Sender<()>>,
+        task: Option<JoinHandle<()>>,
+    },
+    ConfirmClearHistory {
+        count: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Ok,
+    Warn,
+    Err,
+}
+
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub kind: ToastKind,
+    pub message: String,
+    pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct FilteredEntry {
+    pub video_idx: usize,
+    /// Character indices in `video.title` that matched the fuzzy filter.
+    pub title_match_indices: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaybackRequest {
+    pub url: String,
+    pub audio_only: bool,
+    pub format: Option<String>,
+    pub format_label: Option<String>,
+}
+
+pub enum AppMessage {
+    SearchPageLoaded {
+        search_id: u64,
+        videos: Vec<Video>,
+        continuation: Option<String>,
+        is_first_page: bool,
+        more_auto_pages: bool,
+    },
+    SearchFailed {
+        search_id: u64,
+        error: String,
+    },
+    SearchAutoDone {
+        search_id: u64,
+    },
+    ThumbnailReady {
+        video_id: String,
+        image: Box<DynamicImage>,
+        protocol: Box<StatefulProtocol>,
+    },
+    ThumbnailFailed {
+        video_id: String,
+    },
+    FormatsLoaded {
+        video_id: String,
+        options: Vec<FormatOption>,
+    },
+    Download {
+        download_id: u64,
+        event: DownloadEvent,
+    },
+}
+
+pub struct App {
+    pub config: AppConfig,
+    pub http_client: reqwest::Client,
+    pub picker: Arc<Picker>,
+    pub tx: mpsc::UnboundedSender<AppMessage>,
+
+    pub screen: Screen,
+    pub modal: Option<Modal>,
+    pub should_quit: bool,
+    pub pending_playback: Option<PlaybackRequest>,
+
+    // Search screen state
+    pub history: SearchHistory,
+    pub search_input: String,
+    pub search_cursor: usize, // char index
+    pub hist_idx: Option<usize>,
+    pub hist_scroll_offset: usize,
+    pub hist_viewport_height: usize,
+    pub saved_draft: String,
+    pub is_searching: bool,
+    pub search_error: Option<String>,
+
+    // Browse state
+    pub active_query: String,
+    pub search_id: u64,
+    pub download_id: u64,
+    pub search_task: Option<JoinHandle<()>>,
+    pub is_loading_more: bool,
+    pub continuation: Option<String>,
+    pub videos: Vec<Video>,
+    pub sort_mode: SortMode,
+    pub filter_input: String,
+    pub filtered: Vec<FilteredEntry>,
+    pub selected: usize,
+    pub scroll_offset: usize,
+    pub list_viewport_height: usize,
+    pub preview_thumb_size: Size,
+    matcher: Matcher,
+
+    // Mouse double-click tracking
+    last_browse_click: Option<(usize, Instant)>,
+    last_history_click: Option<(usize, Instant)>,
+
+    // Caches
+    pub decoded_images: HashMap<String, DynamicImage>,
+    pub thumb_protocols: HashMap<String, StatefulProtocol>,
+    pub thumbs_in_flight: HashSet<String>,
+    pub thumbs_failed: HashSet<String>,
+    pub thumbs_dirty: bool,
+    thumb_sem: Arc<Semaphore>,
+    pub format_cache: HashMap<String, Vec<FormatOption>>,
+
+    // UI polish
+    pub spinner_tick: usize,
+    pub toast: Option<Toast>,
+}
+
+impl App {
+    pub fn new(
+        config: AppConfig,
+        http_client: reqwest::Client,
+        picker: Picker,
+        tx: mpsc::UnboundedSender<AppMessage>,
+    ) -> Self {
+        let history = SearchHistory::load(config.history_file.clone());
+        let initial_toast = if config.warnings.is_empty() {
+            None
+        } else {
+            Some(Toast {
+                kind: ToastKind::Warn,
+                message: config.warnings.join(" · "),
+                expires_at: Instant::now() + Duration::from_secs(5),
+            })
+        };
+
+        let mut app = Self {
+            config,
+            http_client,
+            picker: Arc::new(picker),
+            tx,
+            screen: Screen::Search,
+            modal: None,
+            should_quit: false,
+            pending_playback: None,
+            history,
+            search_input: String::new(),
+            search_cursor: 0,
+            hist_idx: None,
+            hist_scroll_offset: 0,
+            hist_viewport_height: 12,
+            saved_draft: String::new(),
+            is_searching: false,
+            search_error: None,
+            active_query: String::new(),
+            search_id: 0,
+            download_id: 0,
+            search_task: None,
+            is_loading_more: false,
+            continuation: None,
+            videos: Vec::new(),
+            sort_mode: SortMode::Newest,
+            filter_input: String::new(),
+            filtered: Vec::new(),
+            selected: 0,
+            scroll_offset: 0,
+            list_viewport_height: 20,
+            preview_thumb_size: Size::new(40, 18),
+            matcher: Matcher::new(NucleoConfig::DEFAULT),
+            last_browse_click: None,
+            last_history_click: None,
+            decoded_images: HashMap::new(),
+            thumb_protocols: HashMap::new(),
+            thumbs_in_flight: HashSet::new(),
+            thumbs_failed: HashSet::new(),
+            thumbs_dirty: false,
+            thumb_sem: Arc::new(Semaphore::new(6)),
+            format_cache: HashMap::new(),
+            spinner_tick: 0,
+            toast: initial_toast,
+        };
+
+        if let Some(q) = app.config.initial_query.clone() {
+            app.search_input = q.clone();
+            app.search_cursor = q.chars().count();
+            app.start_search(q);
+        }
+
+        app
+    }
+
+    pub fn spinner_char(&self) -> &'static str {
+        SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()]
+    }
+
+    pub fn on_tick(&mut self) -> bool {
+        let mut changed = false;
+        if self.is_searching
+            || self.is_loading_more
+            || !self.thumbs_in_flight.is_empty()
+            || matches!(
+                self.modal,
+                Some(Modal::Resolution { loading: true, .. })
+                    | Some(Modal::Download {
+                        finished_msg: None,
+                        ..
+                    })
+            )
+        {
+            self.spinner_tick = self.spinner_tick.wrapping_add(1);
+            changed = true;
+        }
+        if let Some(toast) = &self.toast
+            && Instant::now() >= toast.expires_at
+        {
+            self.toast = None;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn set_toast(&mut self, kind: ToastKind, msg: impl Into<String>, secs: u64) {
+        self.toast = Some(Toast {
+            kind,
+            message: msg.into(),
+            expires_at: Instant::now() + Duration::from_secs(secs),
+        });
+    }
+
+    /// Returns the history list currently visible on the Search screen.
+    /// When navigating history with ↓/↑ (`hist_idx.is_some()`), stays filtered by `saved_draft`
+    /// so the list doesn't collapse while stepping through items.
+    pub fn visible_history(&self) -> Vec<String> {
+        let filter_src = if self.hist_idx.is_some() {
+            self.saved_draft.as_str()
+        } else {
+            self.search_input.as_str()
+        };
+        let filter_lower = filter_src.trim().to_lowercase();
+        self.history
+            .entries()
+            .iter()
+            .filter(|e| filter_lower.is_empty() || e.to_lowercase().contains(&filter_lower))
+            .cloned()
+            .collect()
+    }
+
+    pub fn adjust_history_scroll(&mut self, total: usize) {
+        let vh = self.hist_viewport_height.max(1);
+        if let Some(sel) = self.hist_idx {
+            if sel < self.hist_scroll_offset {
+                self.hist_scroll_offset = sel;
+            } else if sel >= self.hist_scroll_offset + vh {
+                self.hist_scroll_offset = sel + 1 - vh;
+            }
+        }
+        if total <= vh {
+            self.hist_scroll_offset = 0;
+        } else {
+            let max_scroll = total - vh;
+            self.hist_scroll_offset = self.hist_scroll_offset.min(max_scroll);
+        }
+    }
+
+    pub fn ghost_suggestion(&self) -> Option<(String, String)> {
+        if self.hist_idx.is_some() {
+            return None;
+        }
+        let char_len = self.search_input.chars().count();
+        if self.search_cursor != char_len || self.search_input.is_empty() {
+            return None;
+        }
+        self.history.suggest(&self.search_input)
+    }
+
+    pub fn selected_video(&self) -> Option<&Video> {
+        let entry = self.filtered.get(self.selected)?;
+        self.videos.get(entry.video_idx)
+    }
+
+    pub fn current_thumbnail_protocol_mut(&mut self) -> Option<&mut StatefulProtocol> {
+        let id = self.selected_video()?.id.clone();
+        self.thumb_protocols.get_mut(&id)
+    }
+
+    /// Called after returning from `mpv`: Kitty's graphics memory was cleared via `a=d,d=A`,
+    /// so we rebuild `StatefulProtocol`s cleanly from our in-RAM `DynamicImage` cache.
+    pub fn reset_protocols_after_mpv(&mut self) {
+        self.thumb_protocols.clear();
+        self.thumbs_dirty = true;
+        self.flush_thumbnail_prefetch();
+    }
+
+    pub fn start_search(&mut self, query: String) {
+        let trimmed = query.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        if let Some(handle) = self.search_task.take() {
+            handle.abort();
+        }
+
+        self.history.add(&trimmed);
+        self.search_id = self.search_id.wrapping_add(1);
+        let sid = self.search_id;
+
+        self.active_query = trimmed.clone();
+        self.is_searching = true;
+        self.is_loading_more = false;
+        self.search_error = None;
+        self.continuation = None;
+        self.filter_input.clear();
+        self.hist_idx = None;
+        self.hist_scroll_offset = 0;
+        self.saved_draft.clear();
+
+        // Free previous search's in-RAM decoded images & protocols (disk cache remains instant!)
+        self.decoded_images.clear();
+        self.thumb_protocols.clear();
+        self.thumbs_in_flight.clear();
+        self.thumbs_failed.clear();
+        self.thumbs_dirty = false;
+
+        let client = self.http_client.clone();
+        let tx = self.tx.clone();
+        let force_ytdlp = self.config.force_ytdlp_search;
+        let js_args = self.config.ytdlp_js_args.clone();
+
+        self.search_task = Some(tokio::spawn(async move {
+            if !force_ytdlp {
+                match search_innertube_page(&client, &trimmed, None, 0).await {
+                    Ok(page1) if page1.videos.is_empty() => {
+                        let _ = tx.send(AppMessage::SearchFailed {
+                            search_id: sid,
+                            error: format!("No results for \"{trimmed}\"."),
+                        });
+                        return;
+                    }
+                    Ok(page1) => {
+                        let mut rank_offset = page1.videos.len();
+                        let mut next_tok = page1.continuation.clone();
+                        let has_more = next_tok.is_some();
+                        let _ = tx.send(AppMessage::SearchPageLoaded {
+                            search_id: sid,
+                            videos: page1.videos,
+                            continuation: page1.continuation,
+                            is_first_page: true,
+                            more_auto_pages: has_more,
+                        });
+
+                        // Auto-stream up to 2 more pages (~50 results total) over the warm HTTP/2 connection
+                        for page_idx in 0..2 {
+                            let Some(tok) = next_tok.take() else {
+                                break;
+                            };
+                            match search_innertube_page(&client, &trimmed, Some(&tok), rank_offset)
+                                .await
+                            {
+                                Ok(page) if !page.videos.is_empty() => {
+                                    rank_offset += page.videos.len();
+                                    next_tok = page.continuation.clone();
+                                    let still_more = page_idx == 0 && next_tok.is_some();
+                                    let _ = tx.send(AppMessage::SearchPageLoaded {
+                                        search_id: sid,
+                                        videos: page.videos,
+                                        continuation: page.continuation,
+                                        is_first_page: false,
+                                        more_auto_pages: still_more,
+                                    });
+                                }
+                                _ => break,
+                            }
+                        }
+
+                        let _ = tx.send(AppMessage::SearchAutoDone { search_id: sid });
+                        return;
+                    }
+                    Err(_) => {
+                        // Transparent fallback to yt-dlp on network/schema error
+                    }
+                }
+            }
+
+            match search_ytdlp(&trimmed, &js_args).await {
+                Ok(videos) if !videos.is_empty() => {
+                    let _ = tx.send(AppMessage::SearchPageLoaded {
+                        search_id: sid,
+                        videos,
+                        continuation: None,
+                        is_first_page: true,
+                        more_auto_pages: false,
+                    });
+                    let _ = tx.send(AppMessage::SearchAutoDone { search_id: sid });
+                }
+                Ok(_) => {
+                    let _ = tx.send(AppMessage::SearchFailed {
+                        search_id: sid,
+                        error: format!("No results for \"{trimmed}\"."),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppMessage::SearchFailed {
+                        search_id: sid,
+                        error: err,
+                    });
+                }
+            }
+        }));
+    }
+
+    pub fn load_more_results(&mut self) {
+        if self.is_loading_more || self.is_searching {
+            return;
+        }
+        let Some(token) = self.continuation.clone() else {
+            self.set_toast(ToastKind::Info, "No more results to load.", 2);
+            return;
+        };
+
+        self.is_loading_more = true;
+        let sid = self.search_id;
+        let query = self.active_query.clone();
+        let rank_offset = self.videos.len();
+        let client = self.http_client.clone();
+        let tx = self.tx.clone();
+
+        tokio::spawn(async move {
+            match search_innertube_page(&client, &query, Some(&token), rank_offset).await {
+                Ok(page) if !page.videos.is_empty() => {
+                    let _ = tx.send(AppMessage::SearchPageLoaded {
+                        search_id: sid,
+                        videos: page.videos,
+                        continuation: page.continuation,
+                        is_first_page: false,
+                        more_auto_pages: false,
+                    });
+                }
+                _ => {
+                    let _ = tx.send(AppMessage::SearchAutoDone { search_id: sid });
+                }
+            }
+        });
+    }
+
+    pub fn handle_message(&mut self, msg: AppMessage) {
+        match msg {
+            AppMessage::SearchPageLoaded {
+                search_id,
+                videos,
+                continuation,
+                is_first_page,
+                more_auto_pages,
+            } => {
+                if search_id != self.search_id {
+                    return;
+                }
+                if is_first_page {
+                    self.is_searching = false;
+                    self.videos = videos;
+                    self.continuation = continuation;
+                    self.is_loading_more = more_auto_pages;
+                    self.selected = 0;
+                    self.scroll_offset = 0;
+                    self.screen = Screen::Browse;
+                    self.rebuild_filtered(None);
+                    self.thumbs_dirty = true;
+                } else {
+                    let keep_id = self.selected_video().map(|v| v.id.clone());
+                    let existing_ids: HashSet<String> =
+                        self.videos.iter().map(|v| v.id.clone()).collect();
+                    for v in videos {
+                        if !existing_ids.contains(&v.id) {
+                            self.videos.push(v);
+                        }
+                    }
+                    self.continuation = continuation;
+                    self.is_loading_more = more_auto_pages;
+                    self.rebuild_filtered(keep_id.as_deref());
+                    self.thumbs_dirty = true;
+                }
+            }
+            AppMessage::SearchAutoDone { search_id } => {
+                if search_id == self.search_id {
+                    self.is_loading_more = false;
+                }
+            }
+            AppMessage::SearchFailed { search_id, error } => {
+                if search_id != self.search_id {
+                    return;
+                }
+                self.is_searching = false;
+                self.is_loading_more = false;
+                self.search_error = Some(error.clone());
+                self.set_toast(ToastKind::Err, error, 4);
+            }
+            AppMessage::ThumbnailReady {
+                video_id,
+                image,
+                protocol,
+            } => {
+                self.thumbs_in_flight.remove(&video_id);
+                self.thumbs_failed.remove(&video_id);
+                // Ignore stale thumbnail from a previous search
+                if self.videos.iter().any(|v| v.id == video_id) {
+                    self.decoded_images.insert(video_id.clone(), *image);
+                    self.thumb_protocols.insert(video_id, *protocol);
+                }
+            }
+            AppMessage::ThumbnailFailed { video_id } => {
+                self.thumbs_in_flight.remove(&video_id);
+                self.thumbs_failed.insert(video_id);
+            }
+            AppMessage::FormatsLoaded { video_id, options } => {
+                self.format_cache.insert(video_id.clone(), options.clone());
+                if let Some(Modal::Resolution {
+                    video,
+                    loading,
+                    options: modal_opts,
+                    selected,
+                    task,
+                    ..
+                }) = &mut self.modal
+                    && video.id == video_id
+                {
+                    *loading = false;
+                    *modal_opts = options;
+                    if *selected >= modal_opts.len() {
+                        *selected = 0;
+                    }
+                    *task = None;
+                }
+            }
+            AppMessage::Download { download_id, event } => {
+                if let Some(Modal::Download {
+                    download_id: active_id,
+                    stage,
+                    cancelling,
+                    finished_msg,
+                    last_error,
+                    cancel_tx,
+                    task,
+                    kind,
+                    ..
+                }) = &mut self.modal
+                    && *active_id == download_id
+                {
+                    let is_audio = matches!(kind, DownloadKind::AudioMp3);
+                    let dl_dir = self.config.display_download_dir();
+                    match event {
+                        DownloadEvent::Progress(s) => {
+                            *stage = s;
+                        }
+                        DownloadEvent::ErrorLine(e) => {
+                            *last_error = Some(e);
+                        }
+                        DownloadEvent::Finished { exit_code } => {
+                            *cancel_tx = None;
+                            *task = None;
+                            *cancelling = false;
+                            if exit_code == 0 {
+                                let label = if is_audio {
+                                    format!("Audio download complete → {dl_dir}")
+                                } else {
+                                    format!("Download complete → {dl_dir}")
+                                };
+                                *finished_msg = Some((ToastKind::Ok, label));
+                            } else {
+                                let label = if is_audio {
+                                    format!("Audio download failed (exit: {exit_code}).")
+                                } else {
+                                    format!("Download failed (exit: {exit_code}).")
+                                };
+                                *finished_msg = Some((ToastKind::Err, label));
+                            }
+                        }
+                        DownloadEvent::Cancelled => {
+                            *cancel_tx = None;
+                            *task = None;
+                            *cancelling = false;
+                            let label = if is_audio {
+                                "Audio download cancelled. Partial files removed.".to_string()
+                            } else {
+                                "Download cancelled. Partial files removed.".to_string()
+                            };
+                            *finished_msg = Some((ToastKind::Warn, label));
+                        }
+                        DownloadEvent::SpawnFailed(e) => {
+                            *cancel_tx = None;
+                            *task = None;
+                            *cancelling = false;
+                            *finished_msg = Some((ToastKind::Err, e));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn rebuild_filtered(&mut self, preserve_video_id: Option<&str>) {
+        // 1. Build sorted index list according to sort_mode
+        let mut indices: Vec<usize> = (0..self.videos.len()).collect();
+        match self.sort_mode {
+            SortMode::Newest => {
+                indices.sort_by(|&a, &b| {
+                    let ta = self.videos[a].upload_ts.unwrap_or(0);
+                    let tb = self.videos[b].upload_ts.unwrap_or(0);
+                    tb.cmp(&ta).then_with(|| {
+                        self.videos[a]
+                            .relevance_rank
+                            .cmp(&self.videos[b].relevance_rank)
+                    })
+                });
+            }
+            SortMode::Relevance => {
+                indices.sort_by_key(|&i| self.videos[i].relevance_rank);
+            }
+            SortMode::Views => {
+                indices.sort_by(|&a, &b| {
+                    let va = self.videos[a].view_count.unwrap_or(0);
+                    let vb = self.videos[b].view_count.unwrap_or(0);
+                    vb.cmp(&va).then_with(|| {
+                        self.videos[a]
+                            .relevance_rank
+                            .cmp(&self.videos[b].relevance_rank)
+                    })
+                });
+            }
+        }
+
+        // 2. Apply live fuzzy filter via nucleo-matcher if filter_input is non-empty
+        let query = self.filter_input.trim();
+        if query.is_empty() {
+            self.filtered = indices
+                .into_iter()
+                .map(|video_idx| FilteredEntry {
+                    video_idx,
+                    title_match_indices: Vec::new(),
+                })
+                .collect();
+        } else {
+            let pattern = Pattern::new(
+                query,
+                CaseMatching::Ignore,
+                Normalization::Smart,
+                AtomKind::Fuzzy,
+            );
+            let mut scored: Vec<(u32, usize, FilteredEntry)> = Vec::new();
+            let mut buf = Vec::new();
+
+            for (pos, idx) in indices.into_iter().enumerate() {
+                let v = &self.videos[idx];
+                let mut title_indices = Vec::new();
+                buf.clear();
+                let title_haystack = Utf32Str::new(&v.title, &mut buf);
+                let title_score =
+                    pattern.indices(title_haystack, &mut self.matcher, &mut title_indices);
+
+                if let Some(score) = title_score {
+                    title_indices.sort_unstable();
+                    title_indices.dedup();
+                    scored.push((
+                        score.saturating_add(100),
+                        pos,
+                        FilteredEntry {
+                            video_idx: idx,
+                            title_match_indices: title_indices,
+                        },
+                    ));
+                } else {
+                    let combined = format!("{} {}", v.title, v.channel);
+                    buf.clear();
+                    let hay = Utf32Str::new(&combined, &mut buf);
+                    if let Some(score) = pattern.score(hay, &mut self.matcher) {
+                        scored.push((
+                            score,
+                            pos,
+                            FilteredEntry {
+                                video_idx: idx,
+                                title_match_indices: Vec::new(),
+                            },
+                        ));
+                    }
+                }
+            }
+
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            self.filtered = scored.into_iter().map(|(_, _, entry)| entry).collect();
+        }
+
+        // 3. Restore selection cleanly
+        if let Some(target_id) = preserve_video_id {
+            if let Some(new_pos) = self
+                .filtered
+                .iter()
+                .position(|e| self.videos[e.video_idx].id == target_id)
+            {
+                self.selected = new_pos;
+            } else {
+                self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
+            }
+        } else if self.filtered.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.filtered.len() - 1);
+        }
+        self.adjust_scroll();
+    }
+
+    pub fn adjust_scroll(&mut self) {
+        let vh = self.list_viewport_height.max(1);
+        if self.selected < self.scroll_offset {
+            self.scroll_offset = self.selected;
+        } else if self.selected >= self.scroll_offset + vh {
+            self.scroll_offset = self.selected + 1 - vh;
+        }
+        if self.filtered.len() <= vh {
+            self.scroll_offset = 0;
+        } else {
+            let max_scroll = self.filtered.len() - vh;
+            self.scroll_offset = self.scroll_offset.min(max_scroll);
+        }
+    }
+
+    /// Coalesced thumbnail prefetching: called once per frame after draining input bursts
+    /// so rapid key-repeat scrolling stays locked at 120 FPS without spawning wasted downloads.
+    pub fn flush_thumbnail_prefetch(&mut self) {
+        if !self.thumbs_dirty {
+            return;
+        }
+        self.thumbs_dirty = false;
+        if self.screen != Screen::Browse || self.filtered.is_empty() {
+            return;
+        }
+
+        let len = self.filtered.len();
+        let cur = self.selected;
+        let mut order = Vec::with_capacity(12);
+        order.push(cur);
+        for d in 1..=8usize {
+            if cur + d < len {
+                order.push(cur + d);
+            }
+            if d <= 3 && cur >= d {
+                order.push(cur - d);
+            }
+        }
+
+        for pos in order {
+            let v_idx = self.filtered[pos].video_idx;
+            let video = &self.videos[v_idx];
+            let vid = video.id.clone();
+
+            if self.thumb_protocols.contains_key(&vid) || self.thumbs_in_flight.contains(&vid) {
+                continue;
+            }
+
+            // Fast path: already decoded in RAM (e.g. after returning from mpv)
+            if let Some(img) = self.decoded_images.get(&vid).cloned() {
+                self.thumbs_in_flight.insert(vid.clone());
+                let picker = self.picker.clone();
+                let target_size = self.preview_thumb_size;
+                let tx = self.tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut proto = picker.new_resize_protocol(img.clone());
+                    if target_size.width >= 4
+                        && target_size.height >= 2
+                        && let Some(sz) = proto.needs_resize(&Resize::Fit(None), target_size)
+                    {
+                        proto.resize_encode(&Resize::Fit(None), sz);
+                    }
+                    let _ = tx.send(AppMessage::ThumbnailReady {
+                        video_id: vid,
+                        image: Box::new(img),
+                        protocol: Box::new(proto),
+                    });
+                });
+                continue;
+            }
+
+            if self.thumbs_failed.contains(&vid) {
+                continue;
+            }
+            let Some(thumb_url) = video.thumb_url.clone() else {
+                continue;
+            };
+
+            self.thumbs_in_flight.insert(vid.clone());
+            let client = self.http_client.clone();
+            let cache_dir = self.config.cache_dir.clone();
+            let picker = self.picker.clone();
+            let target_size = self.preview_thumb_size;
+            let tx = self.tx.clone();
+            let sem = self.thumb_sem.clone();
+
+            tokio::spawn(async move {
+                let _permit = sem.acquire().await.ok();
+                match load_or_fetch_thumbnail(client, cache_dir, vid.clone(), thumb_url).await {
+                    Some(img) => {
+                        let vid_encode = vid.clone();
+                        let encoded = tokio::task::spawn_blocking(move || {
+                            let mut proto = picker.new_resize_protocol(img.clone());
+                            if target_size.width >= 4
+                                && target_size.height >= 2
+                                && let Some(sz) =
+                                    proto.needs_resize(&Resize::Fit(None), target_size)
+                            {
+                                proto.resize_encode(&Resize::Fit(None), sz);
+                            }
+                            (img, proto)
+                        })
+                        .await;
+                        if let Ok((image, protocol)) = encoded {
+                            let _ = tx.send(AppMessage::ThumbnailReady {
+                                video_id: vid_encode,
+                                image: Box::new(image),
+                                protocol: Box::new(protocol),
+                            });
+                        } else {
+                            let _ = tx.send(AppMessage::ThumbnailFailed { video_id: vid });
+                        }
+                    }
+                    None => {
+                        let _ = tx.send(AppMessage::ThumbnailFailed { video_id: vid });
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if self.modal.is_some() {
+            self.handle_modal_key(key);
+            return;
+        }
+        match self.screen {
+            Screen::Search => self.handle_search_key(key),
+            Screen::Browse => self.handle_browse_key(key),
+        }
+    }
+
+    /// Returns `true` only if UI state changed (avoids redrawing on MouseMoved!).
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, areas: &RenderAreas) -> bool {
+        // Handle scroll inside Resolution modal
+        if let Some(Modal::Resolution {
+            options, selected, ..
+        }) = &mut self.modal
+        {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => {
+                    if *selected + 1 < options.len() {
+                        *selected += 1;
+                        return true;
+                    }
+                    return false;
+                }
+                MouseEventKind::ScrollUp => {
+                    if *selected > 0 {
+                        *selected -= 1;
+                        return true;
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+        if self.modal.is_some() {
+            return false;
+        }
+
+        match self.screen {
+            Screen::Browse => self.handle_browse_mouse(mouse, areas.list_area),
+            Screen::Search => self.handle_search_mouse(mouse, areas.history_area),
+        }
+    }
+
+    fn handle_browse_mouse(&mut self, mouse: MouseEvent, list_area: Rect) -> bool {
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                let prev = self.selected;
+                self.move_selection(2);
+                self.selected != prev
+            }
+            MouseEventKind::ScrollUp => {
+                let prev = self.selected;
+                self.move_selection(-2);
+                self.selected != prev
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if rect_contains(list_area, mouse.column, mouse.row) {
+                    let rel_row = (mouse.row - list_area.y) as usize;
+                    let idx = self.scroll_offset + rel_row;
+                    if idx < self.filtered.len() {
+                        let now = Instant::now();
+                        let is_double = self
+                            .last_browse_click
+                            .map(|(prev_i, prev_t)| {
+                                prev_i == idx
+                                    && now.duration_since(prev_t)
+                                        <= Duration::from_millis(DOUBLE_CLICK_MS)
+                            })
+                            .unwrap_or(false);
+                        self.last_browse_click = Some((idx, now));
+
+                        if self.selected != idx {
+                            self.selected = idx;
+                            self.adjust_scroll();
+                            self.thumbs_dirty = true;
+                        }
+                        if is_double {
+                            self.last_browse_click = None;
+                            self.trigger_primary_action();
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_search_mouse(&mut self, mouse: MouseEvent, history_area: Rect) -> bool {
+        if self.is_searching {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollDown => self.step_history_down(),
+            MouseEventKind::ScrollUp => self.step_history_up(),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if rect_contains(history_area, mouse.column, mouse.row) {
+                    let vis = self.visible_history();
+                    let rel_row = (mouse.row - history_area.y) as usize;
+                    let idx = self.hist_scroll_offset + rel_row;
+                    if let Some(entry) = vis.get(idx).cloned() {
+                        let now = Instant::now();
+                        let is_double = self
+                            .last_history_click
+                            .map(|(prev_i, prev_t)| {
+                                prev_i == idx
+                                    && now.duration_since(prev_t)
+                                        <= Duration::from_millis(DOUBLE_CLICK_MS)
+                            })
+                            .unwrap_or(false);
+                        self.last_history_click = Some((idx, now));
+
+                        if self.hist_idx.is_none() {
+                            self.saved_draft = self.search_input.clone();
+                        }
+                        self.hist_idx = Some(idx);
+                        self.search_input = entry.clone();
+                        self.search_cursor = self.search_input.chars().count();
+                        self.adjust_history_scroll(vis.len());
+
+                        if is_double {
+                            self.last_history_click = None;
+                            self.start_search(entry);
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Move selection DOWN visually in the Recent history list below the search box.
+    fn step_history_down(&mut self) -> bool {
+        let vis = self.visible_history();
+        if vis.is_empty() {
+            return false;
+        }
+        match self.hist_idx {
+            None => {
+                self.saved_draft = self.search_input.clone();
+                self.hist_idx = Some(0);
+                self.search_input = vis[0].clone();
+                self.search_cursor = self.search_input.chars().count();
+                self.adjust_history_scroll(vis.len());
+                true
+            }
+            Some(i) if i + 1 < vis.len() => {
+                let next = i + 1;
+                self.hist_idx = Some(next);
+                self.search_input = vis[next].clone();
+                self.search_cursor = self.search_input.chars().count();
+                self.adjust_history_scroll(vis.len());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Move selection UP visually in the Recent history list (and back to search draft past item 0).
+    fn step_history_up(&mut self) -> bool {
+        let vis = self.visible_history();
+        match self.hist_idx {
+            Some(i) if i > 0 => {
+                let prev = i - 1;
+                self.hist_idx = Some(prev);
+                if let Some(item) = vis.get(prev) {
+                    self.search_input = item.clone();
+                }
+                self.search_cursor = self.search_input.chars().count();
+                self.adjust_history_scroll(vis.len());
+                true
+            }
+            Some(0) => {
+                self.hist_idx = None;
+                self.search_input = self.saved_draft.clone();
+                self.search_cursor = self.search_input.chars().count();
+                self.hist_scroll_offset = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn delete_selected_history(&mut self) {
+        let Some(idx) = self.hist_idx else {
+            if self.history.entries().is_empty() {
+                self.set_toast(ToastKind::Info, "Search history is already empty.", 2);
+            } else {
+                self.set_toast(
+                    ToastKind::Info,
+                    "Press ↓ to select a history item to delete, or Ctrl+K to clear all.",
+                    3,
+                );
+            }
+            return;
+        };
+
+        let vis = self.visible_history();
+        let Some(target) = vis.get(idx).cloned() else {
+            self.hist_idx = None;
+            return;
+        };
+
+        if self.history.remove(&target) {
+            let new_vis = self.visible_history();
+            if new_vis.is_empty() {
+                self.hist_idx = None;
+                self.hist_scroll_offset = 0;
+                self.search_input = self.saved_draft.clone();
+            } else {
+                let next_idx = idx.min(new_vis.len() - 1);
+                self.hist_idx = Some(next_idx);
+                self.search_input = new_vis[next_idx].clone();
+                self.adjust_history_scroll(new_vis.len());
+            }
+            self.search_cursor = self.search_input.chars().count();
+            self.set_toast(
+                ToastKind::Ok,
+                format!("Removed \"{target}\" from history."),
+                2,
+            );
+        }
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        if self.is_searching {
+            if matches!(key.code, KeyCode::Esc)
+                || (ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')))
+            {
+                if let Some(handle) = self.search_task.take() {
+                    handle.abort();
+                }
+                self.is_searching = false;
+                self.set_toast(ToastKind::Warn, "Search cancelled.", 2);
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                self.should_quit = true;
+            }
+            KeyCode::Char('d') if ctrl => {
+                if self.search_input.is_empty() {
+                    self.should_quit = true;
+                } else {
+                    self.search_input.clear();
+                    self.search_cursor = 0;
+                    self.hist_idx = None;
+                    self.hist_scroll_offset = 0;
+                }
+            }
+            KeyCode::Char('x') if ctrl => {
+                self.delete_selected_history();
+            }
+            KeyCode::Char('k') if ctrl => {
+                let count = self.history.entries().len();
+                if count == 0 {
+                    self.set_toast(ToastKind::Info, "Search history is already empty.", 2);
+                } else {
+                    self.modal = Some(Modal::ConfirmClearHistory { count });
+                }
+            }
+            KeyCode::Esc => {
+                if self.hist_idx.is_some() {
+                    // First Esc exits history selection back to draft
+                    self.hist_idx = None;
+                    self.hist_scroll_offset = 0;
+                    self.search_input = self.saved_draft.clone();
+                    self.search_cursor = self.search_input.chars().count();
+                } else if !self.videos.is_empty() {
+                    // Return cleanly to existing results
+                    self.screen = Screen::Browse;
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            KeyCode::Enter => {
+                let q = self.search_input.trim().to_string();
+                if q.is_empty() {
+                    self.should_quit = true;
+                } else {
+                    self.start_search(q);
+                }
+            }
+            // FIXED DIRECTION: Down moves DOWN visually into the Recent list; Up moves UP!
+            KeyCode::Down | KeyCode::Char('n') if key.code == KeyCode::Down || ctrl => {
+                self.step_history_down();
+            }
+            KeyCode::Up | KeyCode::Char('p') if key.code == KeyCode::Up || ctrl => {
+                self.step_history_up();
+            }
+            KeyCode::Right => {
+                let len = self.search_input.chars().count();
+                if self.search_cursor == len {
+                    if let Some((full, _)) = self.ghost_suggestion() {
+                        self.search_input = full;
+                        self.search_cursor = self.search_input.chars().count();
+                        self.hist_idx = None;
+                        self.hist_scroll_offset = 0;
+                    }
+                } else {
+                    self.search_cursor += 1;
+                }
+            }
+            KeyCode::Tab => {
+                if let Some((full, _)) = self.ghost_suggestion() {
+                    self.search_input = full;
+                    self.search_cursor = self.search_input.chars().count();
+                    self.hist_idx = None;
+                    self.hist_scroll_offset = 0;
+                }
+            }
+            KeyCode::Left => {
+                self.search_cursor = self.search_cursor.saturating_sub(1);
+            }
+            KeyCode::Home | KeyCode::Char('a') if key.code == KeyCode::Home || ctrl => {
+                self.search_cursor = 0;
+            }
+            KeyCode::End | KeyCode::Char('e') if key.code == KeyCode::End || ctrl => {
+                self.search_cursor = self.search_input.chars().count();
+            }
+            KeyCode::Char('u') if ctrl => {
+                let byte_idx = char_to_byte_idx(&self.search_input, self.search_cursor);
+                self.search_input.drain(..byte_idx);
+                self.search_cursor = 0;
+                self.hist_idx = None;
+                self.hist_scroll_offset = 0;
+            }
+            KeyCode::Char('w') if ctrl => {
+                delete_prev_word(&mut self.search_input, &mut self.search_cursor);
+                self.hist_idx = None;
+                self.hist_scroll_offset = 0;
+            }
+            KeyCode::Backspace => {
+                if self.search_cursor > 0 {
+                    let start = char_to_byte_idx(&self.search_input, self.search_cursor - 1);
+                    let end = char_to_byte_idx(&self.search_input, self.search_cursor);
+                    self.search_input.replace_range(start..end, "");
+                    self.search_cursor -= 1;
+                    self.hist_idx = None;
+                    self.hist_scroll_offset = 0;
+                }
+            }
+            KeyCode::Delete => {
+                let len = self.search_input.chars().count();
+                if self.search_cursor < len {
+                    let start = char_to_byte_idx(&self.search_input, self.search_cursor);
+                    let end = char_to_byte_idx(&self.search_input, self.search_cursor + 1);
+                    self.search_input.replace_range(start..end, "");
+                    self.hist_idx = None;
+                    self.hist_scroll_offset = 0;
+                } else if self.hist_idx.is_some() {
+                    // Delete at end of line while a history item is selected deletes that item!
+                    self.delete_selected_history();
+                }
+            }
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                let byte_idx = char_to_byte_idx(&self.search_input, self.search_cursor);
+                self.search_input.insert(byte_idx, c);
+                self.search_cursor += 1;
+                self.hist_idx = None;
+                self.hist_scroll_offset = 0;
+                self.search_error = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn trigger_primary_action(&mut self) {
+        if let Some(video) = self.selected_video().cloned() {
+            match self.config.mode {
+                LaunchMode::Audio => {
+                    self.pending_playback = Some(PlaybackRequest {
+                        url: video.url,
+                        audio_only: true,
+                        format: None,
+                        format_label: None,
+                    });
+                }
+                LaunchMode::Download => {
+                    self.open_resolution_modal(video, ResolutionPurpose::Download);
+                }
+                LaunchMode::Default => {
+                    self.open_resolution_modal(video, ResolutionPurpose::Play);
+                }
+            }
+        }
+    }
+
+    fn handle_browse_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                self.should_quit = true;
+            }
+            KeyCode::Esc => {
+                if !self.filter_input.is_empty() {
+                    let keep_id = self.selected_video().map(|v| v.id.clone());
+                    self.filter_input.clear();
+                    self.rebuild_filtered(keep_id.as_deref());
+                    self.thumbs_dirty = true;
+                } else {
+                    self.open_search_screen();
+                }
+            }
+            KeyCode::Char('s') if ctrl => {
+                self.open_search_screen();
+            }
+            KeyCode::Char('o') if ctrl => {
+                let keep_id = self.selected_video().map(|v| v.id.clone());
+                self.sort_mode = self.sort_mode.next();
+                self.rebuild_filtered(keep_id.as_deref());
+                self.thumbs_dirty = true;
+                self.set_toast(
+                    ToastKind::Info,
+                    format!("Sorted by {}", self.sort_mode.label()),
+                    2,
+                );
+            }
+            KeyCode::Char('l') if ctrl => {
+                self.load_more_results();
+            }
+            KeyCode::Up | KeyCode::Char('p') if key.code == KeyCode::Up || ctrl => {
+                self.move_selection(-1);
+            }
+            KeyCode::Down | KeyCode::Char('n') if key.code == KeyCode::Down || ctrl => {
+                self.move_selection(1);
+            }
+            KeyCode::PageUp => {
+                let step = (self.list_viewport_height / 2).max(1) as isize;
+                self.move_selection(-step);
+            }
+            KeyCode::PageDown => {
+                let step = (self.list_viewport_height / 2).max(1) as isize;
+                self.move_selection(step);
+            }
+            KeyCode::Home => {
+                if !self.filtered.is_empty() {
+                    self.selected = 0;
+                    self.adjust_scroll();
+                    self.thumbs_dirty = true;
+                }
+            }
+            KeyCode::End => {
+                if !self.filtered.is_empty() {
+                    self.selected = self.filtered.len() - 1;
+                    self.adjust_scroll();
+                    self.thumbs_dirty = true;
+                }
+            }
+            KeyCode::Char('y') if ctrl => {
+                if let Some(video) = self.selected_video().cloned() {
+                    match copy_to_clipboard(&video.url) {
+                        Ok(_) => self.set_toast(ToastKind::Ok, "URL copied to clipboard.", 2),
+                        Err(e) => self.set_toast(ToastKind::Err, e, 3),
+                    }
+                }
+            }
+            KeyCode::Char('d') if ctrl => {
+                if let Some(video) = self.selected_video().cloned() {
+                    self.open_resolution_modal(video, ResolutionPurpose::Download);
+                }
+            }
+            KeyCode::Char('a') if ctrl => {
+                if let Some(video) = self.selected_video().cloned() {
+                    self.start_download(video, DownloadKind::AudioMp3);
+                }
+            }
+            KeyCode::Enter => {
+                self.trigger_primary_action();
+            }
+            KeyCode::Char('u') if ctrl => {
+                if !self.filter_input.is_empty() {
+                    let keep_id = self.selected_video().map(|v| v.id.clone());
+                    self.filter_input.clear();
+                    self.rebuild_filtered(keep_id.as_deref());
+                    self.thumbs_dirty = true;
+                }
+            }
+            KeyCode::Char('w') if ctrl => {
+                if !self.filter_input.is_empty() {
+                    let mut c = self.filter_input.chars().count();
+                    delete_prev_word(&mut self.filter_input, &mut c);
+                    self.rebuild_filtered(None);
+                    self.thumbs_dirty = true;
+                }
+            }
+            KeyCode::Backspace => {
+                if self.filter_input.pop().is_some() {
+                    self.rebuild_filtered(None);
+                    self.thumbs_dirty = true;
+                }
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                self.filter_input.push(c);
+                self.rebuild_filtered(None);
+                self.thumbs_dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        let mut close_modal = false;
+        let mut launch_download: Option<(Video, DownloadKind)> = None;
+        let mut launch_play: Option<PlaybackRequest> = None;
+        let mut confirm_clear_history = false;
+
+        if let Some(modal) = &mut self.modal {
+            match modal {
+                Modal::Resolution {
+                    video,
+                    purpose,
+                    options,
+                    selected,
+                    task,
+                    ..
+                } => match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        if let Some(h) = task.take() {
+                            h.abort();
+                        }
+                        close_modal = true;
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        if let Some(h) = task.take() {
+                            h.abort();
+                        }
+                        close_modal = true;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if !options.is_empty() {
+                            *selected = selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Char('p') if ctrl => {
+                        if !options.is_empty() {
+                            *selected = selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *selected + 1 < options.len() {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Char('n') if ctrl => {
+                        if *selected + 1 < options.len() {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Home => {
+                        *selected = 0;
+                    }
+                    KeyCode::End => {
+                        if !options.is_empty() {
+                            *selected = options.len() - 1;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(h) = task.take() {
+                            h.abort();
+                        }
+                        let chosen = options
+                            .get(*selected)
+                            .cloned()
+                            .unwrap_or_else(FormatOption::best_auto);
+                        match *purpose {
+                            ResolutionPurpose::Play => {
+                                launch_play = Some(PlaybackRequest {
+                                    url: video.url.clone(),
+                                    audio_only: false,
+                                    format: Some(chosen.ytdl_format),
+                                    format_label: Some(chosen.label),
+                                });
+                            }
+                            ResolutionPurpose::Download => {
+                                launch_download = Some((
+                                    video.clone(),
+                                    DownloadKind::Video {
+                                        format: chosen.ytdl_format,
+                                        label: chosen.label,
+                                    },
+                                ));
+                            }
+                        }
+                        close_modal = true;
+                    }
+                    _ => {}
+                },
+                Modal::Download {
+                    cancelling,
+                    finished_msg,
+                    cancel_tx,
+                    ..
+                } => {
+                    if finished_msg.is_some() {
+                        if matches!(
+                            key.code,
+                            KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ') | KeyCode::Char('q')
+                        ) || (ctrl && key.code == KeyCode::Char('c'))
+                        {
+                            close_modal = true;
+                        }
+                    } else if (matches!(key.code, KeyCode::Esc)
+                        || (ctrl && key.code == KeyCode::Char('c')))
+                        && let Some(tx) = cancel_tx.take()
+                    {
+                        *cancelling = true;
+                        let _ = tx.send(());
+                    }
+                }
+                Modal::ConfirmClearHistory { .. } => match key.code {
+                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        confirm_clear_history = true;
+                        close_modal = true;
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                        close_modal = true;
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        close_modal = true;
+                    }
+                    _ => {}
+                },
+            }
+        }
+
+        if close_modal {
+            self.modal = None;
+        }
+        if confirm_clear_history {
+            let removed = self.history.clear();
+            if self.hist_idx.is_some() {
+                self.search_input = std::mem::take(&mut self.saved_draft);
+                self.search_cursor = self.search_input.chars().count();
+            } else {
+                self.saved_draft.clear();
+            }
+            self.hist_idx = None;
+            self.hist_scroll_offset = 0;
+            let noun = if removed == 1 { "entry" } else { "entries" };
+            self.set_toast(
+                ToastKind::Ok,
+                format!("Cleared {removed} search history {noun}."),
+                3,
+            );
+        }
+        if let Some(req) = launch_play {
+            self.pending_playback = Some(req);
+        }
+        if let Some((video, kind)) = launch_download {
+            self.start_download(video, kind);
+        }
+    }
+
+    fn open_search_screen(&mut self) {
+        self.search_input.clear();
+        self.search_cursor = 0;
+        self.hist_idx = None;
+        self.hist_scroll_offset = 0;
+        self.saved_draft.clear();
+        self.search_error = None;
+        self.screen = Screen::Search;
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        let max_idx = self.filtered.len() - 1;
+        let next = (self.selected as isize + delta).clamp(0, max_idx as isize) as usize;
+        if next != self.selected {
+            self.selected = next;
+            self.adjust_scroll();
+            self.thumbs_dirty = true;
+
+            if self.filter_input.is_empty()
+                && !self.is_loading_more
+                && self.continuation.is_some()
+                && self.videos.len() < 150
+                && self.selected + 3 >= self.filtered.len()
+            {
+                self.load_more_results();
+            }
+        }
+    }
+
+    fn open_resolution_modal(&mut self, video: Video, purpose: ResolutionPurpose) {
+        if let Some(cached) = self.format_cache.get(&video.id).cloned() {
+            self.modal = Some(Modal::Resolution {
+                video,
+                purpose,
+                loading: false,
+                options: cached,
+                selected: 0,
+                task: None,
+            });
+            return;
+        }
+
+        let vid = video.id.clone();
+        let url = video.url.clone();
+        let js_args = self.config.ytdlp_js_args.clone();
+        let tx = self.tx.clone();
+
+        let task = tokio::spawn(async move {
+            let options = fetch_formats(&url, &js_args).await;
+            let _ = tx.send(AppMessage::FormatsLoaded {
+                video_id: vid,
+                options,
+            });
+        });
+
+        self.modal = Some(Modal::Resolution {
+            video,
+            purpose,
+            loading: true,
+            options: vec![FormatOption::best_auto()],
+            selected: 0,
+            task: Some(task),
+        });
+    }
+
+    fn start_download(&mut self, video: Video, kind: DownloadKind) {
+        self.download_id = self.download_id.wrapping_add(1);
+        let dl_id = self.download_id;
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (dl_tx, mut dl_rx) = mpsc::unbounded_channel();
+        let app_tx = self.tx.clone();
+
+        tokio::spawn(async move {
+            while let Some(event) = dl_rx.recv().await {
+                let _ = app_tx.send(AppMessage::Download {
+                    download_id: dl_id,
+                    event,
+                });
+            }
+        });
+
+        let url = video.url.clone();
+        let download_dir = self.config.download_dir.clone();
+        let js_args = self.config.ytdlp_js_args.clone();
+        let kind_clone = kind.clone();
+
+        let task = tokio::spawn(async move {
+            run_download(url, kind_clone, download_dir, js_args, dl_tx, cancel_rx).await;
+        });
+
+        self.modal = Some(Modal::Download {
+            download_id: dl_id,
+            video,
+            kind,
+            stage: DownloadStage::Starting,
+            cancelling: false,
+            finished_msg: None,
+            last_error: None,
+            cancel_tx: Some(cancel_tx),
+            task: Some(task),
+        });
+    }
+
+    pub async fn cancel_active_tasks(&mut self) {
+        if let Some(h) = self.search_task.take() {
+            h.abort();
+        }
+        if let Some(modal) = &mut self.modal {
+            match modal {
+                Modal::Resolution { task, .. } => {
+                    if let Some(h) = task.take() {
+                        h.abort();
+                    }
+                }
+                Modal::Download {
+                    cancel_tx, task, ..
+                } => {
+                    if let Some(tx) = cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(h) = task.take() {
+                        // Wait cleanly for yt-dlp SIGTERM + partial file cleanup before process exit
+                        let _ = tokio::time::timeout(Duration::from_millis(1500), h).await;
+                    }
+                }
+                Modal::ConfirmClearHistory { .. } => {}
+            }
+        }
+    }
+}
+
+fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.x + rect.width
+        && row >= rect.y
+        && row < rect.y + rect.height
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn delete_prev_word(buf: &mut String, cursor: &mut usize) {
+    if *cursor == 0 {
+        return;
+    }
+    let chars: Vec<char> = buf.chars().collect();
+    let mut new_cur = *cursor;
+    while new_cur > 0 && chars[new_cur - 1].is_whitespace() {
+        new_cur -= 1;
+    }
+    while new_cur > 0 && !chars[new_cur - 1].is_whitespace() {
+        new_cur -= 1;
+    }
+    let start = char_to_byte_idx(buf, new_cur);
+    let end = char_to_byte_idx(buf, *cursor);
+    buf.replace_range(start..end, "");
+    *cursor = new_cur;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CliOutcome;
+    use crate::youtube::build_http_client;
+
+    fn make_app_with_history(entries: &[&str]) -> (App, std::path::PathBuf) {
+        let tmp = std::env::temp_dir().join(format!(
+            "yfyt_app_hist_{}_{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let CliOutcome::Run(mut cfg) = AppConfig::from_args(["yfyt".into()]).unwrap() else {
+            panic!();
+        };
+        cfg.history_file = tmp.clone();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(cfg, build_http_client(), Picker::halfblocks(), tx);
+        for &e in entries.iter().rev() {
+            app.history.add(e);
+        }
+        (app, tmp)
+    }
+
+    #[test]
+    fn test_history_down_up_direction_and_delete() {
+        let (mut app, tmp) = make_app_with_history(&["alpha", "beta", "gamma"]);
+        // Initial: nothing selected
+        assert_eq!(app.hist_idx, None);
+
+        // Down moves visually downward: None -> 0 ("alpha") -> 1 ("beta")
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.hist_idx, Some(0));
+        assert_eq!(app.search_input, "alpha");
+
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.hist_idx, Some(1));
+        assert_eq!(app.search_input, "beta");
+
+        // Ctrl+X deletes "beta", keeping cursor cleanly on next item ("gamma")
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert_eq!(app.history.entries(), &["alpha", "gamma"]);
+        assert_eq!(app.hist_idx, Some(1));
+        assert_eq!(app.search_input, "gamma");
+
+        // Up moves visually upward: 1 ("gamma") -> 0 ("alpha") -> None ("")
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.hist_idx, Some(0));
+        assert_eq!(app.search_input, "alpha");
+
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.hist_idx, None);
+        assert_eq!(app.search_input, "");
+
+        // Ctrl+K -> ConfirmClearHistory -> 'y' clears all
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ConfirmClearHistory { count: 2 })
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        assert!(app.history.entries().is_empty());
+
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn test_filtered_history_delete_key_and_browse_sort_filter() {
+        let (mut app, tmp) = make_app_with_history(&["rust async", "python tips", "rust tui"]);
+
+        // Type "rust" -> visible history filters to ["rust async", "rust tui"]
+        for c in "rust".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.visible_history(), vec!["rust async", "rust tui"]);
+
+        // Tab accepts Fish-style ghost suggestion ("rust async")
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.search_input, "rust async");
+        assert_eq!(app.hist_idx, None);
+
+        // Ctrl+U clears input, then type "rust", press Down twice to step filtered list
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.search_input, "");
+        for c in "rust".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.search_input, "rust async");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.search_input, "rust tui");
+
+        // Delete at end of line deletes selected history entry ("rust tui")
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.history.entries(), &["rust async", "python tips"]);
+        assert_eq!(app.search_input, "rust async");
+
+        // Left arrow moves cursor inside text -> Delete deletes 1 char, NOT history
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.search_input, "rust asyn");
+        assert_eq!(app.history.entries(), &["rust async", "python tips"]);
+
+        // Browse screen: sort preserves selected video ID + Esc clears filter before leaving
+        app.screen = Screen::Browse;
+        app.videos = vec![
+            Video {
+                id: "aaaaaaaaaaa".into(),
+                title: "Old Popular Video".into(),
+                channel: "ChA".into(),
+                duration: "5:00".into(),
+                is_live: false,
+                view_count: Some(9_000_000),
+                views_display: "9.0M".into(),
+                age_display: "3 years ago".into(),
+                upload_ts: Some(1_000_000),
+                thumb_url: None,
+                url: "https://www.youtube.com/watch?v=aaaaaaaaaaa".into(),
+                relevance_rank: 0,
+            },
+            Video {
+                id: "bbbbbbbbbbb".into(),
+                title: "Brand New Video".into(),
+                channel: "ChB".into(),
+                duration: "2:00".into(),
+                is_live: false,
+                view_count: Some(500),
+                views_display: "500".into(),
+                age_display: "Today".into(),
+                upload_ts: Some(2_000_000),
+                thumb_url: None,
+                url: "https://www.youtube.com/watch?v=bbbbbbbbbbb".into(),
+                relevance_rank: 1,
+            },
+        ];
+        app.rebuild_filtered(None);
+        // Default sort = Newest -> "bbbbbbbbbbb" first
+        assert_eq!(app.selected_video().unwrap().id, "bbbbbbbbbbb");
+
+        // Ctrl+O -> Relevance (preserves selection on "bbbbbbbbbbb"!)
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert_eq!(app.sort_mode, SortMode::Relevance);
+        assert_eq!(app.selected_video().unwrap().id, "bbbbbbbbbbb");
+        assert_eq!(app.selected, 1);
+
+        // Ctrl+O -> Views -> "aaaaaaaaaaa" is index 0, selection preserved on "bbbbbbbbbbb" (index 1)
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert_eq!(app.sort_mode, SortMode::Views);
+        assert_eq!(app.selected_video().unwrap().id, "bbbbbbbbbbb");
+
+        // Type fuzzy filter "old" -> matches only "Old Popular Video"
+        for c in "old".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.filtered.len(), 1);
+        assert_eq!(app.selected_video().unwrap().id, "aaaaaaaaaaa");
+
+        // First Esc clears filter, stays on Browse
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Browse);
+        assert!(app.filter_input.is_empty());
+        assert_eq!(app.filtered.len(), 2);
+
+        // Second Esc goes to Search; Esc on Search goes back to Browse
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Search);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Browse);
+
+        let _ = std::fs::remove_file(tmp);
+    }
+}

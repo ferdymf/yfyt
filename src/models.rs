@@ -1,0 +1,350 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub struct Video {
+    pub id: String,
+    pub title: String,
+    pub channel: String,
+    pub duration: String,
+    pub is_live: bool,
+    pub view_count: Option<u64>,
+    pub views_display: String,
+    pub age_display: String,
+    /// Approximate upload unix timestamp (higher = newer). `None` if unknown.
+    pub upload_ts: Option<i64>,
+    pub thumb_url: Option<String>,
+    pub url: String,
+    /// Original search rank (0-based) for stable tie-breaking & Relevance sort.
+    pub relevance_rank: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortMode {
+    Newest,
+    Relevance,
+    Views,
+}
+
+impl SortMode {
+    pub fn next(self) -> Self {
+        match self {
+            SortMode::Newest => SortMode::Relevance,
+            SortMode::Relevance => SortMode::Views,
+            SortMode::Views => SortMode::Newest,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SortMode::Newest => "Newest",
+            SortMode::Relevance => "Relevance",
+            SortMode::Views => "Views",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FormatOption {
+    pub label: String,
+    pub ytdl_format: String,
+}
+
+impl FormatOption {
+    pub fn best_auto() -> Self {
+        Self {
+            label: "Best (auto)".to_string(),
+            ytdl_format: "bestvideo[vcodec!*=av01]+bestaudio/best".to_string(),
+        }
+    }
+
+    pub fn for_height(h: u32) -> Self {
+        let tier = if h >= 2160 {
+            "4K Ultra HD"
+        } else if h >= 1440 {
+            "2K QHD"
+        } else if h >= 1080 {
+            "Full HD"
+        } else if h >= 720 {
+            "HD"
+        } else if h >= 480 {
+            "SD"
+        } else {
+            "Low"
+        };
+        Self {
+            label: format!("{h}p  · {tier}"),
+            ytdl_format: format!("bestvideo[height<={h}][vcodec!*=av01]+bestaudio/best"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DownloadStage {
+    Starting,
+    Downloading {
+        percent: f64,
+        speed: String,
+        eta: String,
+    },
+    PostProcessing,
+}
+
+/// Strip ALL ASCII/C1 control characters (`\x00-\x1f`, `\x7f-\u{9f}`) to prevent terminal injection
+/// and broken layout rows.
+pub fn sanitize_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let code = ch as u32;
+        if code <= 0x1F || (0x7F..=0x9F).contains(&code) {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+pub fn is_valid_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn is_safe_cache_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Format view counts identically to the original script, never printing "1000.0K" / "1000.0M".
+pub fn format_views(count: Option<u64>) -> String {
+    let Some(n) = count else {
+        return "N/A".to_string();
+    };
+    if n >= 999_950_000 {
+        let t = (n + 50_000_000) / 100_000_000;
+        format!("{}.{}B", t / 10, t % 10)
+    } else if n >= 999_950 {
+        let t = (n + 50_000) / 100_000;
+        format!("{}.{}M", t / 10, t % 10)
+    } else if n >= 1_000 {
+        let t = (n + 50) / 100;
+        format!("{}.{}K", t / 10, t % 10)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Parse YouTube view strings like "2,727,698 views", "1.4M views", "12K watching", "No views".
+pub fn parse_views_text(raw: &str) -> Option<u64> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("no views") {
+        return Some(0);
+    }
+
+    // Grab the first token containing digits
+    let num_token = lower
+        .split_whitespace()
+        .find(|tok| tok.chars().any(|c| c.is_ascii_digit()))?;
+
+    let cleaned = num_token.replace(',', "");
+    let last = cleaned.chars().last()?;
+    let (digits, mult) = match last {
+        'k' => (&cleaned[..cleaned.len() - 1], 1_000.0_f64),
+        'm' => (&cleaned[..cleaned.len() - 1], 1_000_000.0_f64),
+        'b' => (&cleaned[..cleaned.len() - 1], 1_000_000_000.0_f64),
+        _ => (cleaned.as_str(), 1.0_f64),
+    };
+
+    if mult == 1.0 {
+        digits.parse::<u64>().ok()
+    } else {
+        digits
+            .parse::<f64>()
+            .ok()
+            .map(|v| (v * mult).round() as u64)
+    }
+}
+
+pub fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Format relative age from a unix timestamp (matching original script).
+pub fn format_age_from_ts(upload_ts: Option<i64>) -> String {
+    let Some(ts) = upload_ts else {
+        return "N/A".to_string();
+    };
+    let diff = now_unix_secs().saturating_sub(ts);
+    if diff < 86_400 {
+        "Today".to_string()
+    } else if diff < 172_800 {
+        "Yesterday".to_string()
+    } else if diff < 604_800 {
+        format!("{} days ago", diff / 86_400)
+    } else if diff < 1_209_600 {
+        "1 week ago".to_string()
+    } else if diff < 2_592_000 {
+        format!("{} weeks ago", diff / 604_800)
+    } else if diff < 5_184_000 {
+        "1 month ago".to_string()
+    } else if diff < 31_536_000 {
+        format!("{} months ago", diff / 2_592_000)
+    } else if diff < 63_072_000 {
+        "1 year ago".to_string()
+    } else {
+        format!("{} years ago", diff / 31_536_000)
+    }
+}
+
+/// Parse YouTube publishedTimeText (e.g. "Streamed 5 hours ago", "3 days ago", "2 years ago")
+/// into an approximate unix timestamp so "Newest" sort works seamlessly with InnerTube results.
+pub fn parse_published_text_to_ts(raw: &str) -> Option<i64> {
+    let lower = raw.to_ascii_lowercase();
+    let now = now_unix_secs();
+
+    if lower.contains("just now") {
+        return Some(now);
+    }
+
+    // Find the first integer in the string and the word immediately following it
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    for window in tokens.windows(2) {
+        if let Ok(n) = window[0].parse::<i64>() {
+            let unit = window[1];
+            let secs = if unit.starts_with("second") {
+                n
+            } else if unit.starts_with("minute") {
+                n.saturating_mul(60)
+            } else if unit.starts_with("hour") {
+                n.saturating_mul(3_600)
+            } else if unit.starts_with("day") {
+                n.saturating_mul(86_400)
+            } else if unit.starts_with("week") {
+                n.saturating_mul(604_800)
+            } else if unit.starts_with("month") {
+                n.saturating_mul(2_592_000)
+            } else if unit.starts_with("year") {
+                n.saturating_mul(31_536_000)
+            } else {
+                continue;
+            };
+            return Some(now.saturating_sub(secs));
+        }
+    }
+    None
+}
+
+/// Convert YYYYMMDD (e.g. "20241125") to approximate unix timestamp without spawning `date`.
+pub fn parse_yyyymmdd_to_ts(s: &str) -> Option<i64> {
+    if s.len() != 8 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: i64 = s[4..6].parse().ok()?;
+    let d: i64 = s[6..8].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Howard Hinnant's civil-to-days algorithm (exact Gregorian calendar)
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+    Some(days_since_epoch * 86_400)
+}
+
+pub fn format_duration_secs(secs_f: f64) -> String {
+    if !secs_f.is_finite() || secs_f <= 0.0 {
+        return "N/A".to_string();
+    }
+    let total = secs_f.floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// Render the signature minimalist braille progress bar: `(filled, empty)`.
+pub fn render_braille_bar(pct: f64, width: usize) -> (String, String) {
+    const FRAC: [char; 7] = ['⡀', '⡄', '⡆', '⡇', '⣇', '⣧', '⣷'];
+    let clamped = pct.clamp(0.0, 100.0);
+    let total_units = (clamped / 100.0) * (width as f64);
+    let mut full_blocks = (total_units.floor() as usize).min(width);
+    let remainder = total_units - (full_blocks as f64);
+    let frac_idx = ((remainder * 8.0).floor() as usize).min(7);
+
+    let mut filled = String::with_capacity(width * 3);
+    for _ in 0..full_blocks {
+        filled.push('⣿');
+    }
+    if frac_idx > 0 && full_blocks < width {
+        filled.push(FRAC[frac_idx - 1]);
+        full_blocks += 1;
+    }
+
+    let empty_count = width.saturating_sub(full_blocks);
+    let mut empty = String::with_capacity(empty_count * 3);
+    for _ in 0..empty_count {
+        empty.push('⣀');
+    }
+    (filled, empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_views_thresholds() {
+        assert_eq!(format_views(None), "N/A");
+        assert_eq!(format_views(Some(0)), "0");
+        assert_eq!(format_views(Some(999)), "999");
+        assert_eq!(format_views(Some(1_000)), "1.0K");
+        assert_eq!(format_views(Some(999_949)), "999.9K");
+        assert_eq!(format_views(Some(999_950)), "1.0M");
+        assert_eq!(format_views(Some(2_727_698)), "2.7M");
+        assert_eq!(format_views(Some(999_950_000)), "1.0B");
+    }
+
+    #[test]
+    fn test_parse_views_text() {
+        assert_eq!(parse_views_text("2,727,698 views"), Some(2_727_698));
+        assert_eq!(parse_views_text("1.5M views"), Some(1_500_000));
+        assert_eq!(parse_views_text("42K watching"), Some(42_000));
+        assert_eq!(parse_views_text("No views"), Some(0));
+    }
+
+    #[test]
+    fn test_parse_yyyymmdd() {
+        assert_eq!(parse_yyyymmdd_to_ts("19700101"), Some(0));
+        assert_eq!(parse_yyyymmdd_to_ts("20240101"), Some(1704067200));
+    }
+
+    #[test]
+    fn test_sanitize_text() {
+        assert_eq!(
+            sanitize_text("Hello\x1b[31mWorld\nLine2"),
+            "Hello [31mWorld Line2"
+        );
+    }
+
+    #[test]
+    fn test_braille_bar() {
+        let (f, e) = render_braille_bar(50.0, 24);
+        assert_eq!(f.chars().count() + e.chars().count(), 24);
+        assert_eq!(f.chars().count(), 12);
+    }
+}

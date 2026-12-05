@@ -1,0 +1,171 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::config::HISTORY_MAX;
+
+#[derive(Debug, Clone)]
+pub struct SearchHistory {
+    path: PathBuf,
+    entries: Vec<String>,
+}
+
+impl SearchHistory {
+    pub fn load(path: PathBuf) -> Self {
+        let entries = fs::read_to_string(&path)
+            .map(|content| {
+                content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(HISTORY_MAX)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { path, entries }
+    }
+
+    pub fn entries(&self) -> &[String] {
+        &self.entries
+    }
+
+    /// Add entry at front (MRU), deduplicating exact matches and capping at HISTORY_MAX.
+    /// Persists atomically via temp file + rename.
+    pub fn add(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.entries.retain(|e| e != trimmed);
+        self.entries.insert(0, trimmed.to_string());
+        if self.entries.len() > HISTORY_MAX {
+            self.entries.truncate(HISTORY_MAX);
+        }
+        let _ = self.save_atomic();
+    }
+
+    /// Remove a single entry by exact value and persist atomically.
+    pub fn remove(&mut self, target: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e != target);
+        if self.entries.len() != before {
+            let _ = self.save_atomic();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clear all history entries and persist atomically.
+    pub fn clear(&mut self) -> usize {
+        let count = self.entries.len();
+        if count > 0 {
+            self.entries.clear();
+            let _ = self.save_atomic();
+        }
+        count
+    }
+
+    /// Fish-style case-insensitive prefix ghost-text suggestion.
+    /// Returns `(full_suggestion, suffix_to_display)`.
+    pub fn suggest(&self, input: &str) -> Option<(String, String)> {
+        if input.is_empty() {
+            return None;
+        }
+        let input_lower = input.to_lowercase();
+        let input_char_len = input.chars().count();
+
+        for candidate in &self.entries {
+            let cand_lower = candidate.to_lowercase();
+            if cand_lower.starts_with(&input_lower) && candidate.chars().count() > input_char_len {
+                let suffix: String = candidate.chars().skip(input_char_len).collect();
+                if !suffix.is_empty() {
+                    return Some((candidate.clone(), suffix));
+                }
+            }
+        }
+        None
+    }
+
+    fn save_atomic(&self) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_path = temp_path_for(&self.path);
+        let mut file = create_private_file(&tmp_path)?;
+        for entry in &self.entries {
+            writeln!(file, "{entry}")?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &self.path).inspect_err(|_e| {
+            let _ = fs::remove_file(&tmp_path);
+        })
+    }
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::create(path)
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".{pid}.tmp"));
+    PathBuf::from(tmp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_suggest_unicode_case_insensitive() {
+        let hist = SearchHistory {
+            path: PathBuf::from("/dev/null"),
+            entries: vec!["Rust Programming Tutorial".into(), "lofi hip hop".into()],
+        };
+        let (full, suffix) = hist.suggest("rust prog").unwrap();
+        assert_eq!(full, "Rust Programming Tutorial");
+        assert_eq!(suffix, "ramming Tutorial");
+        assert!(hist.suggest("Rust Programming Tutorial").is_none());
+    }
+
+    #[test]
+    fn test_remove_and_clear_history() {
+        let tmp = std::env::temp_dir().join(format!("yfyt_hist_test_{}.txt", std::process::id()));
+        let mut hist = SearchHistory::load(tmp.clone());
+        hist.add("first");
+        hist.add("second");
+        hist.add("third");
+        assert_eq!(hist.entries(), &["third", "second", "first"]);
+
+        assert!(hist.remove("second"));
+        assert_eq!(hist.entries(), &["third", "first"]);
+        assert!(!hist.remove("nonexistent"));
+
+        // Verify persisted on disk
+        let reloaded = SearchHistory::load(tmp.clone());
+        assert_eq!(reloaded.entries(), &["third", "first"]);
+
+        assert_eq!(hist.clear(), 2);
+        assert!(hist.entries().is_empty());
+        let reloaded_empty = SearchHistory::load(tmp.clone());
+        assert!(reloaded_empty.entries().is_empty());
+
+        let _ = fs::remove_file(&tmp);
+    }
+}

@@ -1,0 +1,224 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use image::DynamicImage;
+
+use crate::config::{CACHE_EVICT_COUNT, CACHE_MAX_BYTES};
+use crate::models::is_safe_cache_id;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Background cache maintenance:
+/// 1. Delete stale `*.part` files older than 5 minutes.
+/// 2. If cache exceeds 200 MB, evict the 20 oldest thumbnail files.
+pub fn cleanup_cache(cache_dir: &Path) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+
+    let now = SystemTime::now();
+    let stale_cutoff = Duration::from_secs(5 * 60);
+    let mut total_bytes: u64 = 0;
+    let mut thumbs: Vec<(SystemTime, PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+
+        if name_str.ends_with(".part") {
+            let is_stale = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .map(|age| age > stale_cutoff)
+                .unwrap_or(false);
+            if is_stale {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+
+        total_bytes = total_bytes.saturating_add(meta.len());
+
+        if is_image_ext(&name_str) {
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            thumbs.push((mtime, path));
+        }
+    }
+
+    if total_bytes > CACHE_MAX_BYTES {
+        thumbs.sort_by_key(|(mtime, _)| *mtime);
+        for (_, path) in thumbs.into_iter().take(CACHE_EVICT_COUNT) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn is_image_ext(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+}
+
+pub fn thumb_ext_from_url(url: &str) -> &'static str {
+    let without_query = url.split('?').next().unwrap_or(url);
+    let ext = without_query
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jpeg" => "jpeg",
+        "png" => "png",
+        "webp" => "webp",
+        _ => "jpg",
+    }
+}
+
+pub fn thumb_cache_path(cache_dir: &Path, video_id: &str, thumb_url: &str) -> Option<PathBuf> {
+    if !is_safe_cache_id(video_id) {
+        return None;
+    }
+    let ext = thumb_ext_from_url(thumb_url);
+    Some(cache_dir.join(format!("{video_id}.{ext}")))
+}
+
+/// Find any already-cached thumbnail for `video_id` regardless of extension (reuses existing cache!).
+pub fn find_existing_cached_thumb(cache_dir: &Path, video_id: &str) -> Option<PathBuf> {
+    if !is_safe_cache_id(video_id) {
+        return None;
+    }
+    for ext in ["jpg", "webp", "png", "jpeg"] {
+        let p = cache_dir.join(format!("{video_id}.{ext}"));
+        if let Ok(meta) = fs::metadata(&p)
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Fetch thumbnail (disk cache hit -> instant, otherwise HTTP/2 download -> atomic cache write)
+/// and decode into a `DynamicImage` on a blocking thread.
+pub async fn load_or_fetch_thumbnail(
+    client: reqwest::Client,
+    cache_dir: PathBuf,
+    video_id: String,
+    thumb_url: String,
+) -> Option<DynamicImage> {
+    if !thumb_url.starts_with("https://") || !is_safe_cache_id(&video_id) {
+        return None;
+    }
+
+    // 1. Check existing disk cache first (zero network, single blocking read+decode!)
+    if let Some(existing) = find_existing_cached_thumb(&cache_dir, &video_id)
+        && let Ok(Some(img)) = tokio::task::spawn_blocking(move || {
+            let bytes = fs::read(&existing).ok()?;
+            if bytes.is_empty() {
+                return None;
+            }
+            image::load_from_memory(&bytes).ok()
+        })
+        .await
+    {
+        return Some(img);
+    }
+
+    // 2. Download over pooled HTTP/2 client
+    let resp = client
+        .get(&thumb_url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+
+    // 3. Atomic write to disk cache (.part -> rename) + decode in parallel on blocking pool
+    let target_path = thumb_cache_path(&cache_dir, &video_id, &thumb_url);
+    let raw = bytes.to_vec();
+
+    tokio::task::spawn_blocking(move || {
+        let img = image::load_from_memory(&raw).ok()?;
+        if let Some(path) = target_path {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let mut tmp = path.as_os_str().to_os_string();
+            tmp.push(format!(".{pid}.{seq}.part"));
+            let tmp_path = PathBuf::from(tmp);
+            if fs::write(&tmp_path, &raw).is_ok() {
+                if fs::rename(&tmp_path, &path).is_err() {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
+        Some(img)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_thumb_ext_and_path_traversal_guard() {
+        let dir = Path::new("/tmp/cache");
+        assert_eq!(
+            thumb_ext_from_url("https://i.ytimg.com/vi/abc/hq720.webp?sqp=123"),
+            "webp"
+        );
+        assert_eq!(
+            thumb_ext_from_url("https://i.ytimg.com/vi/abc/hq720.JPG?rs=abc"),
+            "jpg"
+        );
+        assert_eq!(
+            thumb_ext_from_url("https://i.ytimg.com/vi/abc/noext"),
+            "jpg"
+        );
+        // Reject path traversal IDs
+        assert!(thumb_cache_path(dir, "../etc/passwd", "https://x/a.jpg").is_none());
+        assert!(find_existing_cached_thumb(dir, "../evil").is_none());
+        assert!(thumb_cache_path(dir, "5C_HPTJg5ek", "https://x/a.png").is_some());
+    }
+
+    #[test]
+    fn test_cleanup_cache_preserves_fresh_part_and_non_images() {
+        let tmp = std::env::temp_dir().join(format!("yfyt_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let fresh_part = tmp.join("abc.jpg.123.part");
+        let hist = tmp.join("search_history");
+        fs::write(&fresh_part, b"partial").unwrap();
+        fs::write(&hist, b"rust\n").unwrap();
+
+        cleanup_cache(&tmp);
+        assert!(fresh_part.exists(), "fresh .part should not be deleted");
+        assert!(hist.exists(), "search_history should never be deleted");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

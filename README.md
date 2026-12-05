@@ -1,0 +1,257 @@
+<div align="center">
+
+# ▶ yfyt
+
+**Minimalist, fast YouTube TUI & CLI written in Rust.**
+
+[![CI](https://github.com/ferdymf/yfyt/actions/workflows/ci.yml/badge.svg)](https://github.com/ferdymf/yfyt/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-white.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)](https://www.rust-lang.org/)
+
+*Inspired by the [`ytfzf`](https://github.com/pystardust/ytfzf) workflow — rebuilt from scratch with [`ratatui`](https://ratatui.rs/), native HTTP/2 search, [`nucleo`](https://github.com/helix-editor/nucleo) fuzzy matching, and zero-flicker terminal thumbnail previews.*
+
+</div>
+
+---
+
+## Preview
+
+```text
+  ▶  yfyt   ·   "rust programming"  (50 results)                            Sort: Newest
+──────────────────────────────────────────────────────────────────────────────────────────
+  ❯ filter results...                     1/50 │
+───────────────────────────────────────────────┤  Learn Rust Programming - Complete Course
+▶ 01  Learn Rust Programming…  13:59:10 · fre… │  ────────────────────────────────────────
+  02  Rust in 100 Seconds          2:29 · Fir… │  󰀓  freeCodeCamp.org
+  03  Async Rust Explained        48:12 · Jon… │  󰔛  13:59:10
+  04  Building a Fast TUI         18:40 · Rat… │  󰈈  1.4M views
+  05  Live Coding Rust          ● LIVE  · Dev… │  󰃰  3 years ago
+  ...                                          │
+                                               │  [ Crisp Kitty / Sixel / Halfblock ]
+                                               │  [       Thumbnail Preview         ]
+                                               │
+                                               │  https://www.youtube.com/watch?v=...
+──────────────────────────────────────────────────────────────────────────────────────────
+  [Enter] Play   [Ctrl+D] Download   [Ctrl+A] MP3   [Ctrl+Y] Copy   [Ctrl+O] Sort   [Esc]
+```
+
+> Uses your terminal's native background (`Color::Reset`) so transparency and monochrome/minimal themes blend seamlessly.
+
+---
+
+## Features
+
+- **Fast Native HTTP/2 Search**: Queries YouTube's InnerTube API directly (first page appears in ~0.5–0.8s while pages 2–3 stream asynchronously in the background), with automatic transparent fallback to `yt-dlp` if InnerTube is unavailable.
+- **Zero-Flicker Thumbnail Previews**: Parallel HTTP/2 prefetch worker pool + atomic disk cache (auto-evicts oldest thumbnails above 200 MB) rendered via Kitty Graphics Protocol (POSIX shared memory + Unicode placeholders), Sixel, iTerm2, or Unicode Halfblocks.
+- **Instant Live Fuzzy Filtering & Sorting**: Type directly on the results screen to fuzzy-filter with `nucleo-matcher` (Helix's fuzzy engine) with matched-character highlighting, and cycle sort order (**Newest** → **Relevance** → **Views**) via `Ctrl+O` while preserving your selected video.
+- **Fish-Style Search History**: Inline ghost-text autosuggestions (`→` / `Tab`), scrollable recent history (`↓` / `↑`), single-entry deletion (`Ctrl+X` / `Del`), and clear-all confirmation modal (`Ctrl+K`), stored privately (`0600`) with atomic writes.
+- **In-TUI Resolution Picker & Braille Download Progress**:
+  - Fetches available resolutions (`4K`, `2K`, `1080p`, `720p`, etc.) via `yt-dlp -F` with per-session caching and skips AV1 by default for smooth hardware decode compatibility.
+  - Press `Enter` while formats are loading to jump straight into `Best (auto)`.
+  - Streams live MKV video (`Ctrl+D`) or MP3 audio (`Ctrl+A`) downloads with a smooth braille progress bar (`⣿` / `⣀`).
+  - Pressing `Esc` or `Ctrl+C` cleanly sends `SIGTERM` to `yt-dlp` and removes all newly created partial/temp files (`.part`, `.ytdl`, `.temp`) without touching existing downloads.
+- **Responsive Monochrome Layout**: Automatically adapts across wide split-pane monitors (`>= 100` cols), standard `80×24` terminals (`72–99` cols, keeping thumbnail previews visible), and narrow tiling-WM splits (`< 72` cols), with Unicode/CJK/emoji-accurate column alignment and full mouse click, double-click, and scroll support.
+- **Cross-Platform Friendly**: Follows XDG Base Directory paths on Linux and native paths on macOS, respects your `~/.config/mpv/mpv.conf`, supports `wl-copy`, `xclip`, `xsel`, `pbcopy`, and falls back to OSC 52 terminal clipboard.
+
+---
+
+## Terminal Image Support
+
+Thumbnail previews are powered by [`ratatui-image`](https://github.com/benjajaja/ratatui-image) and auto-detected on startup:
+
+| Terminal | Graphics Protocol |
+|---|---|
+| **Kitty**, **Ghostty** | Kitty Graphics Protocol (POSIX SHM + Unicode placeholders) |
+| **WezTerm**, **iTerm2** | iTerm2 inline images |
+| **Foot**, **XTerm**, **mlterm**, **Contour** | Sixel |
+| **Alacritty**, **GNOME Terminal**, **SSH / tmux** | Unicode Halfblocks fallback |
+
+---
+
+## Dependencies
+
+### Required
+- **`yt-dlp`** — format extraction, video/audio downloads, and search fallback
+- **`mpv`** — video and audio playback
+
+### Recommended / Optional
+- **JavaScript runtime (`deno`, `node`, `qjs`, or `bun`)** — required by `yt-dlp >= 2025.11.12` for full YouTube format support (auto-detected)
+- **`ffmpeg`** — required for merging video+audio (`Ctrl+D`) and MP3 conversion (`Ctrl+A`)
+- **Clipboard CLI** (`wl-copy`, `xclip`, `xsel`, or macOS `pbcopy`) — automatic OSC 52 fallback if absent
+- **Nerd Font** — recommended for metadata icons (`󰀓`, `󰔛`, `󰈈`, `󰃰`)
+
+<details>
+<summary>Quick install commands by platform</summary>
+
+**Arch Linux**
+```bash
+sudo pacman -S yt-dlp mpv ffmpeg deno wl-copy
+```
+
+**Debian / Ubuntu**
+```bash
+sudo apt install mpv ffmpeg wl-clipboard # or xclip
+# Install latest yt-dlp via pipx or official release binary:
+# https://github.com/yt-dlp/yt-dlp#installation
+```
+
+**Fedora**
+```bash
+sudo dnf install yt-dlp mpv ffmpeg wl-clipboard
+```
+
+**macOS (Homebrew)**
+```bash
+brew install yt-dlp mpv ffmpeg deno
+```
+
+</details>
+
+---
+
+## Installation
+
+Requires Rust **1.88+** (Edition 2024).
+
+### Install directly from GitHub
+```bash
+cargo install --git https://github.com/ferdymf/yfyt.git
+```
+
+### Build from source
+```bash
+git clone https://github.com/ferdymf/yfyt.git
+cd yfyt
+cargo install --path .
+```
+
+Or build a standalone stripped release binary:
+```bash
+cargo build --release
+# Binary is produced at ./target/release/yfyt
+```
+
+Optional shell alias (`~/.zshrc` or `~/.bashrc`):
+```sh
+alias yt='yfyt'
+```
+
+---
+
+## Usage
+
+```bash
+yfyt                         # Open interactive search screen
+yfyt "rust programming"      # Search directly
+yfyt --audio "lofi beats"    # Default Enter plays audio only via mpv
+yfyt --download "tutorial"   # Default Enter opens download resolution picker
+yfyt --ytdlp "query"         # Force yt-dlp search backend instead of InnerTube
+yfyt -- --query-with-dashes  # Pass queries beginning with "--"
+yfyt --help                  # Show CLI help & environment variables
+yfyt --version               # Print version
+```
+
+> Note: `--audio` and `--download` only change what plain `Enter` does — explicit shortcuts (`Ctrl+D`, `Ctrl+A`, `Ctrl+Y`) always keep their dedicated actions.
+
+---
+
+## Keybindings
+
+### Search Screen
+| Key / Mouse | Action |
+|---|---|
+| `Enter` | Search query (or quit if empty) |
+| `↓` / `↑` *(or `Ctrl+N` / `Ctrl+P`)* | Navigate recent search history |
+| `→` / `Tab` | Accept Fish-style ghost-text suggestion |
+| `Ctrl+X` *(or `Del` at end of line)* | Delete selected history entry |
+| `Ctrl+K` | Clear all search history (confirmation modal) |
+| `←` / `→` / `Home` / `End` | Move text cursor |
+| `Ctrl+W` / `Ctrl+U` | Delete previous word / clear to start of line |
+| `Esc` | Unselect history / return to previous results / quit |
+| `Ctrl+C` / `Ctrl+D` *(when empty)* | Quit |
+| Click / Double-click / Scroll | Select / search immediately / scroll history |
+
+### Browse Screen
+| Key / Mouse | Action |
+|---|---|
+| Any printable characters | Live fuzzy filter results |
+| `↑` / `↓` *(or `Ctrl+P` / `Ctrl+N`)* | Move selection |
+| `PgUp` / `PgDn` / `Home` / `End` | Jump half-page / top / bottom |
+| `Enter` *(or double-click)* | Play video (or audio / download per CLI flag) |
+| `Ctrl+D` | Download video (select resolution → MKV) |
+| `Ctrl+A` | Download best-quality MP3 audio |
+| `Ctrl+Y` | Copy video URL to clipboard |
+| `Ctrl+O` | Cycle sort order (`Newest` → `Relevance` → `Views`) |
+| `Ctrl+S` | Open Search screen for a new query |
+| `Ctrl+L` | Load next page of results *(also auto-loads near bottom)* |
+| `Backspace` / `Ctrl+W` / `Ctrl+U` | Edit / clear fuzzy filter |
+| `Esc` | Clear filter (first press) / back to Search |
+| `Ctrl+C` | Quit |
+
+### Modals (Resolution / Download / Clear History)
+| Key | Action |
+|---|---|
+| `↑` / `↓` / `j` / `k` / `Ctrl+P` / `Ctrl+N` | Move resolution selection |
+| `Enter` | Confirm selection (or skip loading to `Best (auto)`) |
+| `Esc` / `Ctrl+C` | Cancel modal or cancel active download & clean partial files |
+
+---
+
+## Configuration (Environment Variables)
+
+| Variable | Linux Default | macOS Default | Purpose |
+|---|---|---|---|
+| `YFYT_CACHE_DIR` | `$XDG_CACHE_HOME/yfyt` (`~/.cache/yfyt`) | `~/Library/Caches/yfyt` | Thumbnail disk cache |
+| `YFYT_STATE_DIR` | `$XDG_STATE_HOME/yfyt` (`~/.local/state/yfyt`) | `~/Library/Application Support/yfyt` | Search history (`search_history`) |
+| `YFYT_DOWNLOAD_DIR` | `$XDG_VIDEOS_DIR/yfyt` (`~/Videos/yfyt`) | `~/Movies/yfyt` | Video & MP3 downloads |
+| `YFYT_MPV_ARGS` | *(empty)* | *(empty)* | Extra space-separated flags passed to `mpv` |
+
+Example custom `mpv` flags (e.g. for Arch Linux + PipeWire + VA-API):
+
+```sh
+export YFYT_MPV_ARGS="--hwdec=vaapi --vo=gpu --ao=pipewire --audio-buffer=0.2"
+```
+
+---
+
+## Architecture
+
+| Module | Responsibility |
+|---|---|
+| [`src/main.rs`](src/main.rs) | CLI entrypoint, async event loop, signal handling (`SIGINT`/`SIGTERM`), terminal & `mpv` handoff |
+| [`src/app.rs`](src/app.rs) | Application state machine, fuzzy filtering (`nucleo`), sorting, history navigation, coalesced thumbnail prefetch |
+| [`src/ui.rs`](src/ui.rs) | Responsive monochrome `ratatui` renderer, horizontal input scrolling, Kitty/Sixel/Halfblock image pane, modals |
+| [`src/youtube.rs`](src/youtube.rs) | Native HTTP/2 YouTube InnerTube search + pagination, `yt-dlp` fallback, `-F` format parser, cancellable downloader |
+| [`src/cache.rs`](src/cache.rs) | Atomic thumbnail disk cache, background size eviction (200 MB cap), stale `.part` cleanup |
+| [`src/history.rs`](src/history.rs) | Deduplicated MRU search history (`0600` atomic writes), prefix autosuggestion |
+| [`src/models.rs`](src/models.rs) | Data models, view/duration/age formatters, control-char sanitizer, braille progress bar renderer |
+| [`src/config.rs`](src/config.rs) | CLI flag parser, XDG/macOS path resolution, dependency & JS runtime auto-detection |
+| [`src/clipboard.rs`](src/clipboard.rs) | Wayland (`wl-copy`), X11 (`xclip`/`xsel`), macOS (`pbcopy`), and OSC 52 clipboard support |
+
+---
+
+## Troubleshooting
+
+- **Missing resolutions or `yt-dlp` format warnings**: Install `deno` (recommended) or `node` — `yfyt` detects them automatically and passes `--js-runtimes` to `yt-dlp` and `mpv`.
+- **Icons show as boxes (`□`)**: Configure your terminal to use a [Nerd Font](https://www.nerdfonts.com/) (e.g. JetBrainsMono Nerd Font, FiraCode Nerd Font).
+- **Hardware decoding issues in `mpv`**: By default `yfyt` passes `--hwdec=auto-safe` and respects `~/.config/mpv/mpv.conf`. Override via `YFYT_MPV_ARGS="--hwdec=no"` or your preferred backend.
+- **InnerTube search fails or returns unexpected results**: Run with `yfyt --ytdlp "<query>"` (note that `yfyt` already falls back to `yt-dlp` automatically on network/schema errors).
+
+---
+
+## Development & Testing
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test                    # Offline unit & UI snapshot tests
+cargo test -- --ignored       # Live InnerTube, yt-dlp fallback, format & cancel-cleanup tests
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines and [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
