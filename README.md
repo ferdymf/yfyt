@@ -16,24 +16,9 @@
 
 ## Preview
 
-```text
-  ▶  yfyt   ·   "rust programming"  (50 results)                            Sort: Newest
-──────────────────────────────────────────────────────────────────────────────────────────
-  ❯ filter results...                     1/50 │
-───────────────────────────────────────────────┤  Learn Rust Programming - Complete Course
-▶ 01  Learn Rust Programming…  13:59:10 · fre… │  ────────────────────────────────────────
-  02  Rust in 100 Seconds          2:29 · Fir… │  󰀓  freeCodeCamp.org
-  03  Async Rust Explained        48:12 · Jon… │  󰔛  13:59:10
-  04  Building a Fast TUI         18:40 · Rat… │  󰈈  1.4M views
-  05  Live Coding Rust          ● LIVE  · Dev… │  󰃰  3 years ago
-  ...                                          │
-                                               │  [ Crisp Kitty / Sixel / Halfblock ]
-                                               │  [       Thumbnail Preview         ]
-                                               │
-                                               │  https://www.youtube.com/watch?v=...
-──────────────────────────────────────────────────────────────────────────────────────────
-  [Enter] Play   [Ctrl+D] Download   [Ctrl+A] MP3   [Ctrl+Y] Copy   [Ctrl+O] Sort   [Esc]
-```
+<p align="center">
+  <img src="preview.png" alt="yfyt minimalist YouTube TUI preview in Kitty" width="100%" />
+</p>
 
 > Uses your terminal's native background (`Color::Reset`) so transparency and monochrome/minimal themes blend seamlessly.
 
