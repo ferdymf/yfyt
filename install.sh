@@ -309,8 +309,8 @@ main() {
 
     # Expand leading ~/ when passed via env var or quoted --dir
     case "$INSTALL_DIR" in
-        "~")   INSTALL_DIR="$HOME" ;;
-        "~/"*) INSTALL_DIR="${HOME}/${INSTALL_DIR#~/}" ;;
+        \~)   INSTALL_DIR="$HOME" ;;
+        \~/*) INSTALL_DIR="${HOME}/${INSTALL_DIR#\~/}" ;;
     esac
 
     if [ "$UNINSTALL" -eq 1 ]; then
