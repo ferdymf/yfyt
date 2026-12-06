@@ -483,8 +483,12 @@ pub async fn fetch_formats(
     cookie_source: Option<&CookieSource>,
 ) -> FormatFetchResult {
     let mut cmd = Command::new("yt-dlp");
-    cmd.args(["-F", "--no-warnings", "--socket-timeout", "15"])
-        .args(ytdlp_js_args);
+    cmd.args(["-F", "--socket-timeout", "15"]);
+    // Keep yt-dlp stderr warnings when reading cookies so Linux v11 keyring failures are surfaced cleanly
+    if cookie_source.is_none() {
+        cmd.arg("--no-warnings");
+    }
+    cmd.args(ytdlp_js_args);
     if let Some(src) = cookie_source {
         cmd.args(src.ytdlp_args());
     }
@@ -737,14 +741,16 @@ pub async fn run_download(
     let mut cmd = Command::new("yt-dlp");
     cmd.args([
         "--progress",
-        "--no-warnings",
         "--newline",
         "--progress-template",
         "download:PROG:dl|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
         "--progress-template",
         "postprocess:PROG:post|%(progress.status)s",
-    ])
-    .args(&ytdlp_js_args);
+    ]);
+    if cookie_source.is_none() {
+        cmd.arg("--no-warnings");
+    }
+    cmd.args(&ytdlp_js_args);
     if let Some(src) = &cookie_source {
         cmd.args(src.ytdlp_args());
     }
@@ -910,7 +916,9 @@ fn parse_progress_line(line: &str, tx: &mpsc::UnboundedSender<DownloadEvent>) {
         }));
     } else if trimmed.starts_with("PROG:post") {
         let _ = tx.send(DownloadEvent::Progress(DownloadStage::PostProcessing));
-    } else if trimmed.starts_with("ERROR:") {
+    } else if trimmed.starts_with("ERROR:")
+        || (trimmed.starts_with("WARNING:") && is_cookie_read_error(trimmed))
+    {
         let _ = tx.send(DownloadEvent::ErrorLine(trimmed.to_string()));
     }
 }

@@ -1603,7 +1603,10 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
                         Span::styled("YFYT_COOKIES", Style::default().fg(Color::Gray)),
                     ]),
                 ];
-                frame.render_widget(Paragraph::new(help_lines), chunks[3]);
+                frame.render_widget(
+                    Paragraph::new(help_lines).wrap(Wrap { trim: true }),
+                    chunks[3],
+                );
             } else {
                 let max_vis = (chunks[3].height as usize).max(1);
                 let scroll_start = selected.saturating_sub(max_vis - 1);
@@ -1657,15 +1660,19 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
                     Span::styled(" Close", Style::default().fg(Color::Gray)),
                 ]
             } else {
+                let gap = if *has_saved_pref { "  " } else { "   " };
                 let mut h = vec![
                     Span::styled("[Enter]", Style::default().fg(Color::DarkGray)),
-                    Span::styled(" Session   ", Style::default().fg(Color::White)),
+                    Span::styled(format!(" Session{gap}"), Style::default().fg(Color::White)),
                     Span::styled("[S]", Style::default().fg(Color::DarkGray)),
-                    Span::styled(" Remember   ", Style::default().fg(Color::Gray)),
+                    Span::styled(format!(" Remember{gap}"), Style::default().fg(Color::Gray)),
                 ];
                 if *has_saved_pref {
                     h.push(Span::styled("[X]", Style::default().fg(Color::DarkGray)));
-                    h.push(Span::styled(" Forget   ", Style::default().fg(Color::Gray)));
+                    h.push(Span::styled(
+                        format!(" Forget{gap}"),
+                        Style::default().fg(Color::Gray),
+                    ));
                 }
                 h.push(Span::styled("[Esc]", Style::default().fg(Color::DarkGray)));
                 h.push(Span::styled(" Cancel", Style::default().fg(Color::Gray)));

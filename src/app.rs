@@ -381,7 +381,18 @@ impl App {
     /// exit code 2 without cookies, asynchronously probes whether the failure was due to
     /// YouTube age-restriction / sign-in requirements so we can prompt or auto-retry cleanly.
     pub fn on_mpv_exit(&mut self, req: PlaybackRequest, exit_code: Option<i32>) {
-        if exit_code != Some(2) || req.cookie_source.is_some() || self.config.cookies_disabled {
+        if exit_code != Some(2) {
+            return;
+        }
+        if req.cookie_source.is_some() {
+            self.set_toast(
+                ToastKind::Warn,
+                "Playback failed (mpv exit 2). Try another browser or check your connection.",
+                4,
+            );
+            return;
+        }
+        if self.config.cookies_disabled {
             return;
         }
         if let Some(h) = self.probe_task.take() {
@@ -882,6 +893,10 @@ impl App {
             }
             AppMessage::PlaybackAuthProbe { mut req, reason } => {
                 self.probe_task = None;
+                // Never hijack an active modal or Search screen if user already moved on
+                if self.modal.is_some() || self.screen != Screen::Browse {
+                    return;
+                }
                 let Some(reason) = reason else {
                     self.set_toast(
                         ToastKind::Err,
@@ -938,7 +953,13 @@ impl App {
                             *stage = s;
                         }
                         DownloadEvent::ErrorLine(e) => {
-                            *last_error = Some(e);
+                            // Preserve an earlier cookie-decryption warning so downstream age-gate errors don't mask it
+                            let keep_existing =
+                                last_error.as_deref().is_some_and(is_cookie_read_error)
+                                    && !is_cookie_read_error(&e);
+                            if !keep_existing {
+                                *last_error = Some(e);
+                            }
                         }
                         DownloadEvent::Finished { exit_code } => {
                             *cancel_tx = None;
@@ -1696,6 +1717,9 @@ impl App {
     }
 
     fn trigger_primary_action(&mut self) {
+        if let Some(h) = self.probe_task.take() {
+            h.abort();
+        }
         if let Some(video) = self.selected_video().cloned() {
             match self.config.mode {
                 LaunchMode::Audio => {
@@ -2113,6 +2137,9 @@ impl App {
     }
 
     fn open_search_screen(&mut self) {
+        if let Some(h) = self.probe_task.take() {
+            h.abort();
+        }
         self.search_input.clear();
         self.search_cursor = 0;
         self.hist_idx = None;
@@ -2145,6 +2172,9 @@ impl App {
     }
 
     fn open_resolution_modal(&mut self, video: Video, purpose: ResolutionPurpose) {
+        if let Some(h) = self.probe_task.take() {
+            h.abort();
+        }
         let used_cookies = self.cookie_for_video(&video.id);
         if let Some(cached) = self.format_cache.get(&video.id).cloned() {
             self.modal = Some(Modal::Resolution {
@@ -2203,6 +2233,9 @@ impl App {
     }
 
     fn start_download(&mut self, video: Video, kind: DownloadKind) {
+        if let Some(h) = self.probe_task.take() {
+            h.abort();
+        }
         let cookie_source = self.cookie_for_video(&video.id);
         self.start_download_with_cookies(video, kind, cookie_source);
     }
@@ -2719,6 +2752,27 @@ mod tests {
         });
         assert!(app.modal.is_none());
         assert!(app.toast.as_ref().unwrap().message.contains("--no-cookies"));
+
+        // 7. Stale PlaybackAuthProbe must NOT overwrite an already-open modal
+        app.config.cookies_disabled = false;
+        app.screen = Screen::Browse;
+        app.modal = Some(Modal::ConfirmClearHistory { count: 3 });
+        app.handle_message(AppMessage::PlaybackAuthProbe {
+            req: PlaybackRequest {
+                video_id: video.id.clone(),
+                url: video.url.clone(),
+                audio_only: true,
+                format: None,
+                format_label: None,
+                cookie_source: None,
+            },
+            reason: Some("Age-restricted".into()),
+        });
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ConfirmClearHistory { count: 3 })
+        ));
+        assert!(app.pending_playback.is_none());
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&pref_path);

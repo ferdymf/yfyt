@@ -400,6 +400,7 @@ fn has_chromium_profile(dir: &Path) -> bool {
     }
     dir.join("Local State").is_file()
         || dir.join("Default").is_dir()
+        || dir.join("Network/Cookies").is_file()
         || dir.join("Cookies").is_file()
 }
 
@@ -409,14 +410,17 @@ fn find_chromium_profile_subdir(base_dir: &Path) -> Option<PathBuf> {
     if !has_chromium_profile(base_dir) {
         return None;
     }
-    // Opera stores Cookies directly at the root directory without profile subdirs
-    if base_dir.join("Cookies").is_file() && !base_dir.join("Default").is_dir() {
+    // Opera stores Cookies directly at the root directory (or root/Network/Cookies) without profile subdirs
+    if (base_dir.join("Network/Cookies").is_file() || base_dir.join("Cookies").is_file())
+        && !base_dir.join("Default").is_dir()
+    {
         return Some(base_dir.to_path_buf());
     }
 
     let entries = fs::read_dir(base_dir).ok()?;
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     let mut fallback_default: Option<PathBuf> = None;
+    let mut fallback_profile: Option<PathBuf> = None;
 
     for entry in entries.flatten() {
         let p = entry.path();
@@ -431,6 +435,8 @@ fn find_chromium_profile_subdir(base_dir: &Path) -> Option<PathBuf> {
         }
         if name == "Default" {
             fallback_default = Some(p.clone());
+        } else if fallback_profile.is_none() {
+            fallback_profile = Some(p.clone());
         }
         let cookie_mtime = fs::metadata(p.join("Network/Cookies"))
             .or_else(|_| fs::metadata(p.join("Cookies")))
@@ -443,7 +449,9 @@ fn find_chromium_profile_subdir(base_dir: &Path) -> Option<PathBuf> {
         }
     }
 
-    best.map(|(_, p)| p).or(fallback_default)
+    best.map(|(_, p)| p)
+        .or(fallback_default)
+        .or(fallback_profile)
 }
 
 /// Convert a `yt-dlp --cookies-from-browser` spec into a clean display label.
@@ -502,6 +510,18 @@ pub fn pretty_browser_label(spec: &str) -> String {
     }
     if lower.contains("google-chrome-canary") || lower.contains("chrome canary") {
         return "Google Chrome Canary".to_string();
+    }
+    if lower.contains("microsoft-edge-beta") || lower.contains("microsoft edge beta") {
+        return "Microsoft Edge Beta".to_string();
+    }
+    if lower.contains("microsoft-edge-dev") || lower.contains("microsoft edge dev") {
+        return "Microsoft Edge Dev".to_string();
+    }
+    if lower.contains("opera-beta") {
+        return "Opera Beta".to_string();
+    }
+    if lower.contains("opera-developer") {
+        return "Opera Developer".to_string();
     }
     let base = spec
         .split([':', '+'])
@@ -601,8 +621,9 @@ pub fn is_auth_required_error(stderr: &str) -> bool {
 pub fn is_cookie_read_error(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     (lower.contains("could not find") && lower.contains("cookies database"))
-        || lower.contains("could not copy") && lower.contains("cookie")
+        || (lower.contains("could not copy") && lower.contains("cookie"))
         || lower.contains("failed to decrypt")
+        || lower.contains("cannot decrypt")
         || lower.contains("cannot extract cookies")
         || lower.contains("unsupported browser")
         || lower.contains("keyring")
@@ -709,6 +730,16 @@ mod tests {
         assert!(is_cookie_read_error(
             "ERROR: Failed to decrypt with keyring / secretstorage"
         ));
+        assert!(is_cookie_read_error(
+            "WARNING: cannot decrypt v11 cookies: no key found"
+        ));
+        assert!(
+            summarize_cookie_read_error(
+                "WARNING: cannot decrypt v11 cookies: no key found",
+                "Brave Origin"
+            )
+            .contains("keyring locked")
+        );
         assert!(!is_cookie_read_error("ERROR: Video unavailable"));
     }
 
