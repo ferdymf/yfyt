@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -238,7 +239,7 @@ fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 
 fn normalize_channel_tab(tab: Option<&str>) -> &'static str {
     match tab {
-        Some("streams") => "streams",
+        Some("streams" | "live") => "streams",
         Some("shorts") => "shorts",
         _ => "videos",
     }
@@ -251,8 +252,10 @@ fn is_valid_playlist_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Mix lists (`RD*`, except official `RDCLAK*`) and private user lists (`WL`, `LL`)
+/// cannot be fetched anonymously; when accompanied by a video ID, open that video directly.
 fn is_ephemeral_mix_list(id: &str) -> bool {
-    id.starts_with("RD") && !id.starts_with("RDCLAK")
+    (id.starts_with("RD") && !id.starts_with("RDCLAK")) || matches!(id, "WL" | "LL")
 }
 
 /// Parse YouTube URL timestamp values (`"90"`, `"90s"`, `"1m30s"`, `"1h2m3s"`).
@@ -1663,7 +1666,8 @@ pub fn parse_ytdlp_format_heights(output: &str) -> BTreeSet<u32> {
             continue;
         }
 
-        // First look for WxH (e.g. 1920x1080)
+        // First look for WxH (e.g. 1920x1080 or portrait Shorts 1080x1920).
+        // Use the short edge `min(w, h)` so vertical 1080x1920 Shorts map to 1080p, not 1920p.
         let mut h_found: Option<u32> = None;
         for &tok in &tokens[1..] {
             if let Some((w_str, h_str)) = tok.split_once('x')
@@ -1671,10 +1675,12 @@ pub fn parse_ytdlp_format_heights(output: &str) -> BTreeSet<u32> {
                 && !h_str.is_empty()
                 && w_str.bytes().all(|b| b.is_ascii_digit())
                 && h_str.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(w) = w_str.parse::<u32>()
                 && let Ok(h) = h_str.parse::<u32>()
+                && w > 0
                 && h > 0
             {
-                h_found = Some(h);
+                h_found = Some(w.min(h));
                 break;
             }
         }
@@ -1712,38 +1718,114 @@ pub enum DownloadKind {
 pub enum DownloadEvent {
     Progress(DownloadStage),
     ErrorLine(String),
-    Finished { exit_code: i32 },
+    Finished {
+        exit_code: i32,
+        saved_name: Option<String>,
+    },
     Cancelled,
     SpawnFailed(String),
 }
 
-/// Snapshot existing regular files in `download_dir` so cancellation removes
-/// only files created by this download without touching pre-existing files.
-fn snapshot_dir_files(dir: &Path) -> HashSet<PathBuf> {
-    let mut set = HashSet::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if entry.metadata().is_ok_and(|m| m.is_file()) {
-                set.insert(p);
-            }
-        }
+static DOWNLOAD_STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Owns a per-download hidden staging directory inside `download_dir` so cancellation or
+/// failure removes ONLY files created by this download and can never touch unrelated user files.
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
-    set
 }
 
-fn cleanup_partial_downloads(dir: &Path, before_snapshot: &HashSet<PathBuf>) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !entry.metadata().is_ok_and(|m| m.is_file()) {
-                continue;
+fn create_staging_dir(download_dir: &Path) -> std::io::Result<StagingDirGuard> {
+    fs::create_dir_all(download_dir)?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = DOWNLOAD_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = download_dir.join(format!(".yfyt-dl-{pid}-{seq}"));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(StagingDirGuard(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Could not allocate unique download staging directory",
+    ))
+}
+
+fn move_file_unique(src: &Path, dest_dir: &Path) -> std::io::Result<PathBuf> {
+    let file_name = src
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Missing filename"))?;
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let ext = src.extension().and_then(|e| e.to_str());
+
+    for n in 1u32..=9999 {
+        let candidate = if n == 1 {
+            dest_dir.join(file_name)
+        } else if let Some(ext) = ext {
+            dest_dir.join(format!("{stem} ({n}).{ext}"))
+        } else {
+            dest_dir.join(format!("{stem} ({n})"))
+        };
+
+        // Atomic non-clobbering link + unlink on POSIX; falls back gracefully on filesystems
+        // without hard-link support (e.g. FAT32/exFAT).
+        match fs::hard_link(src, &candidate) {
+            Ok(()) => {
+                let _ = fs::remove_file(src);
+                return Ok(candidate);
             }
-            if !before_snapshot.contains(&path) {
-                let _ = fs::remove_file(&path);
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                if candidate.try_exists().unwrap_or(true) {
+                    continue;
+                }
+                fs::rename(src, &candidate)?;
+                return Ok(candidate);
             }
         }
     }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Too many duplicate filenames in download directory",
+    ))
+}
+
+fn is_temp_partial_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.ends_with(".part") || name.ends_with(".ytdl")
+}
+
+/// Move finished media file(s) from `staging_dir` into `download_dir` without overwriting
+/// pre-existing files.
+fn finalize_staged_downloads(
+    staging_dir: &Path,
+    download_dir: &Path,
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut staged_files: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(staging_dir)?.flatten() {
+        let path = entry.path();
+        if entry.metadata().is_ok_and(|m| m.is_file()) && !is_temp_partial_file(&path) {
+            staged_files.push(path);
+        }
+    }
+    staged_files.sort();
+
+    let mut moved = Vec::with_capacity(staged_files.len());
+    for src in staged_files {
+        moved.push(move_file_unique(&src, download_dir)?);
+    }
+    Ok(moved)
 }
 
 pub async fn run_download(
@@ -1756,14 +1838,10 @@ pub async fn run_download(
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
     let dir_init = download_dir.clone();
-    let prep = tokio::task::spawn_blocking(move || -> std::io::Result<HashSet<PathBuf>> {
-        fs::create_dir_all(&dir_init)?;
-        Ok(snapshot_dir_files(&dir_init))
-    })
-    .await;
+    let prep = tokio::task::spawn_blocking(move || create_staging_dir(&dir_init)).await;
 
-    let before_snap = match prep {
-        Ok(Ok(snap)) => snap,
+    let staging_guard = match prep {
+        Ok(Ok(guard)) => guard,
         Ok(Err(e)) => {
             let _ = tx.send(DownloadEvent::SpawnFailed(format!(
                 "Cannot create download directory: {e}"
@@ -1778,7 +1856,8 @@ pub async fn run_download(
         }
     };
 
-    let output_tmpl = download_dir
+    let output_tmpl = staging_guard
+        .0
         .join("%(title)s.%(ext)s")
         .to_string_lossy()
         .into_owned();
@@ -1838,6 +1917,7 @@ pub async fn run_download(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            let _ = tokio::task::spawn_blocking(move || drop(staging_guard)).await;
             let _ = tx.send(DownloadEvent::SpawnFailed(format!(
                 "Failed to start yt-dlp: {e}"
             )));
@@ -1875,17 +1955,66 @@ pub async fn run_download(
             let _ = out_task.await;
             let _ = err_task.await;
             let code = status_res.ok().and_then(|s| s.code()).unwrap_or(1);
-            let _ = tx.send(DownloadEvent::Finished { exit_code: code });
+            if code == 0 {
+                let dest = download_dir.clone();
+                let finalized = tokio::task::spawn_blocking(move || {
+                    let res = finalize_staged_downloads(&staging_guard.0, &dest);
+                    drop(staging_guard);
+                    res
+                })
+                .await;
+                match finalized {
+                    Ok(Ok(moved)) if !moved.is_empty() => {
+                        let saved_name = moved
+                            .first()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned());
+                        let _ = tx.send(DownloadEvent::Finished {
+                            exit_code: 0,
+                            saved_name,
+                        });
+                    }
+                    Ok(Ok(_)) => {
+                        let _ = tx.send(DownloadEvent::ErrorLine(
+                            "yt-dlp finished without writing an output file.".to_string(),
+                        ));
+                        let _ = tx.send(DownloadEvent::Finished {
+                            exit_code: 1,
+                            saved_name: None,
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        let _ = tx.send(DownloadEvent::ErrorLine(format!(
+                            "Failed to save downloaded file: {e}"
+                        )));
+                        let _ = tx.send(DownloadEvent::Finished {
+                            exit_code: 1,
+                            saved_name: None,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(DownloadEvent::ErrorLine(format!(
+                            "Download finalization failed: {e}"
+                        )));
+                        let _ = tx.send(DownloadEvent::Finished {
+                            exit_code: 1,
+                            saved_name: None,
+                        });
+                    }
+                }
+            } else {
+                let _ = tokio::task::spawn_blocking(move || drop(staging_guard)).await;
+                let _ = tx.send(DownloadEvent::Finished {
+                    exit_code: code,
+                    saved_name: None,
+                });
+            }
         }
         _ = &mut cancel_rx => {
             terminate_child(&mut child).await;
             out_task.abort();
             err_task.abort();
-            let dir_clean = download_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                cleanup_partial_downloads(&dir_clean, &before_snap);
-            })
-            .await;
+            let _ = tokio::task::spawn_blocking(move || drop(staging_guard)).await;
             let _ = tx.send(DownloadEvent::Cancelled);
         }
     }
@@ -1914,7 +2043,7 @@ async fn terminate_child(child: &mut tokio::process::Child) {
             }
         }
         let _ = child.kill().await;
-        let _ = child.wait().await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
     }
 }
 
@@ -2035,30 +2164,103 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
     }
 
     #[test]
-    fn test_cleanup_partial_downloads_preserves_preexisting_part_files() {
-        let tmp = std::env::temp_dir().join(format!("yfyt_cleanup_test_{}", std::process::id()));
+    fn test_staging_dir_cancel_never_deletes_unrelated_or_concurrent_files() {
+        let tmp = std::env::temp_dir().join(format!("yfyt_staging_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
         let existing_browser_part = tmp.join("ubuntu.iso.part");
         fs::write(&existing_browser_part, b"browser download").unwrap();
-        let snap = snapshot_dir_files(&tmp);
 
-        let new_ytdlp_part = tmp.join("video.f248.webm.part");
-        let new_ytdlp_mkv = tmp.join("video.mkv");
-        fs::write(&new_ytdlp_part, b"partial").unwrap();
-        fs::write(&new_ytdlp_mkv, b"partial mkv").unwrap();
+        let guard = create_staging_dir(&tmp).unwrap();
+        let staging_path = guard.0.clone();
 
-        cleanup_partial_downloads(&tmp, &snap);
+        // Simulate an unrelated file created in download_dir WHILE yfyt is downloading
+        let concurrent_unrelated = tmp.join("invoice.pdf");
+        fs::write(&concurrent_unrelated, b"important user file").unwrap();
+
+        // Simulate yt-dlp partial files inside staging dir
+        fs::write(staging_path.join("video.f248.webm.part"), b"partial").unwrap();
+        fs::write(staging_path.join("video.mkv"), b"partial mkv").unwrap();
+
+        // Cancel drops StagingDirGuard
+        drop(guard);
 
         assert!(
             existing_browser_part.exists(),
-            "unrelated pre-existing .part file must be preserved"
+            "pre-existing .part file must be preserved"
         );
-        assert!(!new_ytdlp_part.exists());
-        assert!(!new_ytdlp_mkv.exists());
+        assert!(
+            concurrent_unrelated.exists(),
+            "unrelated file created during download must NEVER be deleted on cancel"
+        );
+        assert!(
+            !staging_path.exists(),
+            "staging dir and partial files must be removed"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_finalize_staged_downloads_disambiguates_collisions() {
+        let tmp = std::env::temp_dir().join(format!("yfyt_finalize_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let existing = tmp.join("Song.mkv");
+        fs::write(&existing, b"720p version").unwrap();
+
+        let guard = create_staging_dir(&tmp).unwrap();
+        fs::write(guard.0.join("Song.mkv"), b"1080p version").unwrap();
+        fs::write(guard.0.join("Song.mkv.part"), b"stale temp").unwrap();
+
+        let moved = finalize_staged_downloads(&guard.0, &tmp).unwrap();
+        drop(guard);
+
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0], tmp.join("Song (2).mkv"));
+        assert_eq!(fs::read(&existing).unwrap(), b"720p version");
+        assert_eq!(fs::read(&moved[0]).unwrap(), b"1080p version");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_parse_ytdlp_vertical_shorts_uses_short_edge() {
+        let sample = "\
+135 mp4 480x854   30 │ 2MiB │ avc1.4d401e video only
+136 mp4 720x1280  30 │ 4MiB │ avc1.4d401f video only
+248 webm 1080x1920 30 │ 8MiB │ vp9 video only
+";
+        let heights = parse_ytdlp_format_heights(sample);
+        assert_eq!(
+            heights.into_iter().collect::<Vec<_>>(),
+            vec![480, 720, 1080]
+        );
+    }
+
+    #[test]
+    fn test_parse_watch_later_and_channel_live_urls() {
+        let wl = parse_youtube_input("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=WL")
+            .expect("should parse as direct video instead of private WL playlist");
+        assert_eq!(
+            wl,
+            YouTubeTarget::Video {
+                video_id: "dQw4w9WgXcQ".to_string(),
+                start_secs: None,
+            }
+        );
+
+        let ch_live = parse_youtube_input("https://www.youtube.com/@rust/live")
+            .expect("should parse @channel/live");
+        assert_eq!(
+            ch_live,
+            YouTubeTarget::Channel {
+                url: "https://www.youtube.com/@rust/streams".to_string(),
+                label: "@rust".to_string(),
+            }
+        );
     }
 
     #[tokio::test]

@@ -58,6 +58,7 @@ impl SortMode {
 pub struct FormatOption {
     pub label: String,
     pub ytdl_format: String,
+    pub audio_only: bool,
 }
 
 impl FormatOption {
@@ -65,6 +66,15 @@ impl FormatOption {
         Self {
             label: "Best (auto)".to_string(),
             ytdl_format: "bestvideo[vcodec!*=av01]+bestaudio/best".to_string(),
+            audio_only: false,
+        }
+    }
+
+    pub fn audio_only() -> Self {
+        Self {
+            label: "♪ Audio only (bestaudio)".to_string(),
+            ytdl_format: "bestaudio".to_string(),
+            audio_only: true,
         }
     }
 
@@ -84,7 +94,10 @@ impl FormatOption {
         };
         Self {
             label: format!("{h}p  · {tier}"),
-            ytdl_format: format!("bestvideo[height<={h}][vcodec!*=av01]+bestaudio/best"),
+            ytdl_format: format!(
+                "bestvideo[height<={h}][aspect_ratio>=1][vcodec!*=av01]+bestaudio/bestvideo[width<={h}][aspect_ratio<1][vcodec!*=av01]+bestaudio/bestvideo[height<={h}][vcodec!*=av01]+bestaudio/best"
+            ),
+            audio_only: false,
         }
     }
 }

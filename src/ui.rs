@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui_image::{Resize, StatefulImage};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, BrowseSource, Modal, ResolutionPurpose, Screen, ToastKind};
+use crate::app::{App, BrowseSource, DownloadJob, Modal, ResolutionPurpose, Screen, ToastKind};
 use crate::config::{DefaultQuality, LaunchMode};
 use crate::models::{
     DownloadStage, format_duration_secs, format_relative_time, render_braille_bar,
@@ -18,6 +18,7 @@ use crate::youtube::{DownloadKind, parse_youtube_input};
 pub struct RenderAreas {
     pub list_area: Rect,
     pub history_area: Rect,
+    pub download_pill_area: Rect,
 }
 
 pub fn render(frame: &mut Frame, app: &mut App) -> RenderAreas {
@@ -45,7 +46,7 @@ pub fn render(frame: &mut Frame, app: &mut App) -> RenderAreas {
         ])
         .split(area);
 
-    render_top_bar(frame, app, shell[0]);
+    areas.download_pill_area = render_top_bar(frame, app, shell[0]);
     render_hairline(frame, shell[1]);
 
     match app.screen {
@@ -80,7 +81,233 @@ fn render_hairline(frame: &mut Frame, area: Rect) {
     );
 }
 
-fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
+fn build_download_pill_spans(app: &App, compact: bool) -> Vec<Span<'static>> {
+    let active: Vec<&DownloadJob> = app.downloads.iter().filter(|j| j.is_active()).collect();
+    if !active.is_empty() {
+        let spin = format!("{} ", app.spinner_char());
+        if active.len() == 1 {
+            let job = active[0];
+            if job.cancelling {
+                let mut s = vec![
+                    Span::styled(spin, Style::default().fg(Color::Yellow)),
+                    Span::styled("Cancelling", Style::default().fg(Color::Gray)),
+                ];
+                if !compact {
+                    s.push(Span::styled(
+                        " [Ctrl+T]",
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                return s;
+            }
+            match &job.stage {
+                DownloadStage::Starting => {
+                    let mut s = vec![
+                        Span::styled(spin, Style::default().fg(Color::White)),
+                        Span::styled(
+                            "↓ 0%",
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if !compact {
+                        s.push(Span::styled(
+                            " [Ctrl+T]",
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    return s;
+                }
+                DownloadStage::Downloading { percent, speed, .. } => {
+                    let pct = percent.round().clamp(0.0, 100.0) as u32;
+                    let mut s = vec![
+                        Span::styled(spin, Style::default().fg(Color::White)),
+                        Span::styled(
+                            format!("↓ {pct}%"),
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if !compact {
+                        if !speed.is_empty() && speed != "0B/s" {
+                            s.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+                            s.push(Span::styled(
+                                speed.clone(),
+                                Style::default().fg(Color::Gray),
+                            ));
+                        }
+                        s.push(Span::styled(
+                            " [Ctrl+T]",
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    return s;
+                }
+                DownloadStage::PostProcessing => {
+                    let mut s = vec![
+                        Span::styled(spin, Style::default().fg(Color::White)),
+                        Span::styled(
+                            "⚙ Merging",
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if !compact {
+                        s.push(Span::styled(
+                            " [Ctrl+T]",
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    return s;
+                }
+            }
+        } else {
+            let sum_pct: f64 = active
+                .iter()
+                .map(|j| match &j.stage {
+                    DownloadStage::Starting => 0.0,
+                    DownloadStage::Downloading { percent, .. } => percent.clamp(0.0, 100.0),
+                    DownloadStage::PostProcessing => 99.0,
+                })
+                .sum();
+            let avg_pct = (sum_pct / active.len() as f64).round() as u32;
+            let mut s = vec![
+                Span::styled(spin, Style::default().fg(Color::White)),
+                Span::styled(
+                    format!("↓ {} ({avg_pct}%)", active.len()),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if !compact {
+                s.push(Span::styled(
+                    " [Ctrl+T]",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            return s;
+        }
+    }
+
+    if app.downloads_unseen_done && !app.downloads.is_empty() {
+        let failed = app.downloads.iter().filter(|j| j.is_failed()).count();
+        let total = app.downloads.len();
+        let mut s = if failed > 0 {
+            vec![
+                Span::styled(
+                    "✗ ",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("↓ {failed} failed"),
+                    Style::default().fg(Color::White),
+                ),
+            ]
+        } else {
+            vec![
+                Span::styled(
+                    "✓ ",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("↓ {total} done"), Style::default().fg(Color::Gray)),
+            ]
+        };
+        if !compact {
+            s.push(Span::styled(
+                " [Ctrl+T]",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        return s;
+    }
+
+    Vec::new()
+}
+
+fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) -> Rect {
+    let avail = area.width as usize;
+    let compact_pill = avail < 104;
+    let pill_spans = build_download_pill_spans(app, compact_pill);
+    let pill_w: usize = pill_spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+
+    // Secondary right-aligned badges (Watch History / Sort mode + Launch mode)
+    let mut other_right: Vec<Span> = Vec::new();
+    match app.screen {
+        Screen::Search => {
+            let wh_len = app.watch_history.entries().len();
+            if wh_len > 0 && area.width >= 56 {
+                other_right.push(Span::styled("↺ ", Style::default().fg(Color::DarkGray)));
+                if pill_w > 0 && avail < 96 {
+                    other_right.push(Span::styled(
+                        format!("{wh_len}"),
+                        Style::default().fg(Color::Gray),
+                    ));
+                } else {
+                    other_right.push(Span::styled(
+                        format!("Watch History: {wh_len}"),
+                        Style::default().fg(Color::Gray),
+                    ));
+                }
+                other_right.push(Span::styled(
+                    " [Ctrl+H]",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+        }
+        Screen::Browse => {
+            other_right.push(Span::styled("Sort: ", Style::default().fg(Color::DarkGray)));
+            other_right.push(Span::styled(
+                app.sort_label(),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+    }
+    match app.config.mode {
+        LaunchMode::Audio => {
+            if !other_right.is_empty() {
+                other_right.push(Span::styled("   ", Style::default()));
+            }
+            other_right.push(Span::styled(
+                "[AUDIO]",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        LaunchMode::Download => {
+            if !other_right.is_empty() {
+                other_right.push(Span::styled("   ", Style::default()));
+            }
+            other_right.push(Span::styled(
+                "[DOWNLOAD]",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        LaunchMode::Default => {}
+    }
+
+    let other_right_w: usize = other_right
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    let combined_right_w = match (pill_w > 0, other_right_w > 0) {
+        (true, true) => pill_w + 3 + other_right_w + 2,
+        (true, false) => pill_w + 2,
+        (false, true) => other_right_w + 2,
+        (false, false) => 0,
+    };
+
     let mut left_spans: Vec<Span> = vec![
         Span::raw("  "),
         Span::styled(
@@ -93,7 +320,7 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
 
     match app.screen {
         Screen::Search => {
-            if area.width >= 48 {
+            if area.width >= 48 && avail > 38 + combined_right_w {
                 left_spans.push(Span::styled(
                     "   ·   ",
                     Style::default().fg(Color::DarkGray),
@@ -126,7 +353,9 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(Color::DarkGray),
             ));
 
-            let q_max = (area.width as usize).saturating_sub(58).clamp(10, 40);
+            // Dynamically budget query title width so the live Progress Pill never gets pushed off-screen
+            let fixed_overhead = 34 + combined_right_w;
+            let q_max = avail.saturating_sub(fixed_overhead).clamp(8, 40);
             match &app.browse_source {
                 BrowseSource::Search(q) => {
                     let q_trunc = truncate_width(q, q_max);
@@ -209,76 +438,42 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    // Right-aligned pills (History badge / Sort mode + Launch mode)
-    let mut right_spans: Vec<Span> = Vec::new();
-    match app.screen {
-        Screen::Search => {
-            let wh_len = app.watch_history.entries().len();
-            if wh_len > 0 && area.width >= 56 {
-                right_spans.push(Span::styled("↺ ", Style::default().fg(Color::DarkGray)));
-                right_spans.push(Span::styled(
-                    format!("Watch History: {wh_len}"),
-                    Style::default().fg(Color::Gray),
-                ));
-                right_spans.push(Span::styled(
-                    " [Ctrl+H]",
-                    Style::default().fg(Color::DarkGray),
-                ));
-            }
-        }
-        Screen::Browse => {
-            right_spans.push(Span::styled("Sort: ", Style::default().fg(Color::DarkGray)));
-            right_spans.push(Span::styled(
-                app.sort_label(),
-                Style::default().fg(Color::Gray),
-            ));
-        }
-    }
-    match app.config.mode {
-        LaunchMode::Audio => {
-            if !right_spans.is_empty() {
-                right_spans.push(Span::styled("   ", Style::default()));
-            }
-            right_spans.push(Span::styled(
-                "[AUDIO]",
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        LaunchMode::Download => {
-            if !right_spans.is_empty() {
-                right_spans.push(Span::styled("   ", Style::default()));
-            }
-            right_spans.push(Span::styled(
-                "[DOWNLOAD]",
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        LaunchMode::Default => {}
-    }
-    if !right_spans.is_empty() {
-        right_spans.push(Span::raw("  "));
-    }
-
     let left_w: usize = left_spans
         .iter()
         .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
         .sum();
-    let right_w: usize = right_spans
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum();
-    let avail = area.width as usize;
 
-    if avail > left_w + right_w + 1 {
-        left_spans.push(Span::raw(" ".repeat(avail - left_w - right_w)));
-        left_spans.extend(right_spans);
+    let mut pill_rect = Rect::default();
+    if combined_right_w > 0 && avail > left_w + combined_right_w + 1 {
+        let gap = avail - left_w - combined_right_w;
+        left_spans.push(Span::raw(" ".repeat(gap)));
+        if pill_w > 0 {
+            let pill_x = area.x.saturating_add((left_w + gap) as u16);
+            pill_rect = Rect::new(pill_x, area.y, pill_w as u16, 1);
+            left_spans.extend(pill_spans);
+            if other_right_w > 0 {
+                left_spans.push(Span::raw("   "));
+            }
+        }
+        left_spans.extend(other_right);
+        left_spans.push(Span::raw("  "));
+    } else if pill_w > 0 && avail > left_w + pill_w + 3 {
+        // Prioritize keeping the live Progress Pill visible even on narrow terminals
+        let gap = avail - left_w - pill_w - 2;
+        left_spans.push(Span::raw(" ".repeat(gap)));
+        let pill_x = area.x.saturating_add((left_w + gap) as u16);
+        pill_rect = Rect::new(pill_x, area.y, pill_w as u16, 1);
+        left_spans.extend(pill_spans);
+        left_spans.push(Span::raw("  "));
+    } else if other_right_w > 0 && avail > left_w + other_right_w + 3 {
+        let gap = avail - left_w - other_right_w - 2;
+        left_spans.push(Span::raw(" ".repeat(gap)));
+        left_spans.extend(other_right);
+        left_spans.push(Span::raw("  "));
     }
 
     frame.render_widget(Paragraph::new(Line::from(left_spans)), area);
+    pill_rect
 }
 
 fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
@@ -304,14 +499,20 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
+    type HintList = Vec<(&'static str, &'static str)>;
+
     let w = area.width as usize;
-    let hints: Vec<(&str, &str)> = match app.screen {
+    let (left_hints, right_hints): (HintList, HintList) = match app.screen {
         Screen::Search => {
             if app.is_searching {
-                vec![("[Esc]", "Cancel")]
+                (vec![], vec![("[Esc]", "Cancel")])
             } else {
                 let enter_lbl = if app.search_input.trim().is_empty() {
-                    "Quit"
+                    if app.videos.is_empty() {
+                        "Quit"
+                    } else {
+                        "Back"
+                    }
                 } else if let Some(target) = parse_youtube_input(&app.search_input) {
                     target.open_hint()
                 } else {
@@ -324,15 +525,21 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                 } else {
                     "Back"
                 };
-                vec![
-                    ("[Enter]", enter_lbl),
-                    ("[Ctrl+H]", "History"),
-                    ("[↓/↑]", "Recent"),
-                    ("[→/Tab]", "Complete"),
-                    ("[Ctrl+X]", "Delete"),
-                    ("[?]", "Help"),
-                    ("[Esc]", esc_lbl),
-                ]
+                let help_key = if app.search_input.is_empty() {
+                    "[?]"
+                } else {
+                    "[F1]"
+                };
+                (
+                    vec![
+                        ("[Enter]", enter_lbl),
+                        ("[Ctrl+H]", "History"),
+                        ("[↓/↑]", "Recent"),
+                        ("[→/Tab]", "Complete"),
+                        ("[Ctrl+X]", "Delete"),
+                    ],
+                    vec![(help_key, "Help"), ("[Esc]", esc_lbl)],
+                )
             }
         }
         Screen::Browse => {
@@ -357,41 +564,82 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 "Clear"
             };
+            let help_key = if app.filter_input.is_empty() {
+                "[?]"
+            } else {
+                "[F1]"
+            };
+            let show_quality_hint = app.config.default_quality != DefaultQuality::Ask
+                || app.config.mode == LaunchMode::Audio;
+
+            let mut left = vec![("[Enter]", enter_lbl)];
+            if show_quality_hint {
+                left.push(("[Ctrl+R]", "Quality"));
+            }
             if app.browse_source == BrowseSource::WatchHistory {
-                vec![
-                    ("[Enter]", enter_lbl),
+                left.extend([
                     ("[Ctrl+D]", "Download"),
                     ("[Ctrl+A]", "MP3"),
                     ("[Ctrl+Y]", "Copy"),
+                    ("[Ctrl+O]", "Sort"),
                     ("[Ctrl+X]", "Remove"),
                     ("[Ctrl+K]", "Clear"),
                     ("[Ctrl+S]", "Search"),
-                    ("[?]", "Help"),
-                    ("[Esc]", esc_lbl),
-                ]
+                ]);
             } else {
-                vec![
-                    ("[Enter]", enter_lbl),
+                left.extend([
                     ("[Ctrl+D]", "Download"),
                     ("[Ctrl+A]", "MP3"),
                     ("[Ctrl+Y]", "Copy"),
                     ("[Ctrl+O]", "Sort"),
                     ("[Ctrl+H]", "History"),
                     ("[Ctrl+S]", "Search"),
-                    ("[Ctrl+L]", "More"),
-                    ("[?]", "Help"),
-                    ("[Esc]", esc_lbl),
-                ]
+                ]);
+                if app.continuation.is_some() {
+                    left.push(("[Ctrl+L]", "More"));
+                }
             }
+            (left, vec![(help_key, "Help"), ("[Esc]", esc_lbl)])
         }
     };
 
+    let hint_width = |items: &[(&str, &str)]| -> usize {
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, (k, l))| {
+                (if i == 0 { 0 } else { 3 })
+                    + UnicodeWidthStr::width(*k)
+                    + 1
+                    + UnicodeWidthStr::width(*l)
+            })
+            .sum()
+    };
+
+    // Pin essential navigation hints (Help / Esc) on the right so they stay visible at 80-120 cols.
+    let pinned_right: Vec<(&str, &str)> = if right_hints.is_empty() {
+        Vec::new()
+    } else if hint_width(&right_hints) + 4 <= w {
+        right_hints
+    } else if let Some(last) = right_hints.last().copied()
+        && hint_width(&[last]) + 4 <= w
+    {
+        vec![last]
+    } else {
+        Vec::new()
+    };
+
+    let right_w = hint_width(&pinned_right);
+    let right_reserve = if right_w > 0 { right_w + 5 } else { 2 }; // gap (3) + right + trailing pad (2)
+    let left_budget = w.saturating_sub(right_reserve);
+
     let mut spans = vec![Span::raw("  ")];
     let mut used = 2usize;
-    for (i, (key, label)) in hints.iter().enumerate() {
-        let gap = if i == 0 { "" } else { "   " };
+    let mut left_count = 0usize;
+    for (key, label) in &left_hints {
+        let gap = if left_count == 0 { "" } else { "   " };
         let piece_w = gap.len() + UnicodeWidthStr::width(*key) + 1 + UnicodeWidthStr::width(*label);
-        if used + piece_w + 1 > w {
+        if used + piece_w > left_budget {
             break;
         }
         if !gap.is_empty() {
@@ -401,6 +649,24 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(*label, Style::default().fg(Color::Gray)));
         used += piece_w;
+        left_count += 1;
+    }
+
+    if !pinned_right.is_empty() {
+        let target_right_start = w.saturating_sub(right_w + 2);
+        if target_right_start > used {
+            spans.push(Span::raw(" ".repeat(target_right_start - used)));
+        } else if left_count > 0 {
+            spans.push(Span::raw("   "));
+        }
+        for (i, (key, label)) in pinned_right.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("   "));
+            }
+            spans.push(Span::styled(*key, Style::default().fg(Color::DarkGray)));
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(*label, Style::default().fg(Color::Gray)));
+        }
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -829,8 +1095,10 @@ fn render_video_list(frame: &mut Frame, app: &App, area: Rect) {
     let start = app.scroll_offset;
     let end = (start + vh).min(app.filtered.len());
 
-    let has_watch_badges = (start..end).any(|pos| {
-        let vid = &app.videos[app.filtered[pos].video_idx].id;
+    // Check across the entire filtered list (not just the visible viewport) so the title
+    // column never shifts left/right while scrolling past watched items.
+    let has_watch_badges = app.filtered.iter().any(|entry| {
+        let vid = &app.videos[entry.video_idx].id;
         matches!(
             app.watch_history.status(vid),
             Some(WatchStatus::InProgress { .. } | WatchStatus::Completed { .. })
@@ -1044,47 +1312,102 @@ fn render_compact_preview_strip(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         format!("{} views", video.views_display)
     };
-    let mut meta_spans = vec![
-        Span::raw("  "),
-        Span::styled("󰀓 ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            truncate_width(&video.channel, 22),
-            Style::default().fg(Color::White),
-        ),
-        Span::styled("  ·  󰔛 ", Style::default().fg(Color::DarkGray)),
-    ];
-    if video.is_live {
-        meta_spans.push(Span::styled("● ", Style::default().fg(Color::Red)));
-        meta_spans.push(Span::styled(
-            "LIVE",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let (ch_ico, dur_ico, views_ico, age_ico) = if app.config.nerd_icons {
+        ("󰀓 ", "  ·  󰔛 ", "  ·  󰈈 ", "  ·  󰃰 ")
     } else {
-        meta_spans.push(Span::styled(
-            video.duration.as_str(),
-            Style::default().fg(Color::Gray),
-        ));
+        ("@ ", "  ·  ", "  ·  ", "  ·  ")
+    };
+    let meta_budget = area.width.saturating_sub(2) as usize;
+    let mut meta_used = 0usize;
+    let mut meta_spans = vec![Span::raw("  ")];
+    let push_meta = |spans: &mut Vec<Span<'static>>, used: &mut usize, segs: Vec<Span<'static>>| {
+        let w: usize = segs
+            .iter()
+            .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+            .sum();
+        if *used + w <= meta_budget {
+            spans.extend(segs);
+            *used += w;
+        }
+    };
+
+    let ch_max = meta_budget.saturating_sub(4).min(22);
+    push_meta(
+        &mut meta_spans,
+        &mut meta_used,
+        vec![
+            Span::styled(ch_ico, Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                truncate_width(&video.channel, ch_max),
+                Style::default().fg(Color::White),
+            ),
+        ],
+    );
+    if video.is_live {
+        push_meta(
+            &mut meta_spans,
+            &mut meta_used,
+            vec![
+                Span::styled(dur_ico, Style::default().fg(Color::DarkGray)),
+                Span::styled("● ", Style::default().fg(Color::Red)),
+                Span::styled(
+                    "LIVE",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ],
+        );
+    } else {
+        push_meta(
+            &mut meta_spans,
+            &mut meta_used,
+            vec![
+                Span::styled(dur_ico, Style::default().fg(Color::DarkGray)),
+                Span::styled(video.duration.clone(), Style::default().fg(Color::Gray)),
+            ],
+        );
     }
-    meta_spans.extend([
-        Span::styled("  ·  󰈈 ", Style::default().fg(Color::DarkGray)),
-        Span::styled(views_str, Style::default().fg(Color::Gray)),
-        Span::styled("  ·  󰃰 ", Style::default().fg(Color::DarkGray)),
-        Span::styled(video.age_display.as_str(), Style::default().fg(Color::Gray)),
-    ]);
+    push_meta(
+        &mut meta_spans,
+        &mut meta_used,
+        vec![
+            Span::styled(views_ico, Style::default().fg(Color::DarkGray)),
+            Span::styled(views_str, Style::default().fg(Color::Gray)),
+        ],
+    );
+    push_meta(
+        &mut meta_spans,
+        &mut meta_used,
+        vec![
+            Span::styled(age_ico, Style::default().fg(Color::DarkGray)),
+            Span::styled(video.age_display.clone(), Style::default().fg(Color::Gray)),
+        ],
+    );
     match app.watch_history.status(&video.id) {
         Some(WatchStatus::InProgress { position_secs, .. }) => {
-            meta_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-            meta_spans.push(Span::styled("↺ ", Style::default().fg(Color::Yellow)));
-            meta_spans.push(Span::styled(
-                format_duration_secs(position_secs),
-                Style::default().fg(Color::White),
-            ));
+            push_meta(
+                &mut meta_spans,
+                &mut meta_used,
+                vec![
+                    Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("↺ ", Style::default().fg(Color::Yellow)),
+                    Span::styled(
+                        format_duration_secs(position_secs),
+                        Style::default().fg(Color::White),
+                    ),
+                ],
+            );
         }
         Some(WatchStatus::Completed { .. }) => {
-            meta_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-            meta_spans.push(Span::styled("✓ Watched", Style::default().fg(Color::Green)));
+            push_meta(
+                &mut meta_spans,
+                &mut meta_used,
+                vec![
+                    Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("✓ Watched", Style::default().fg(Color::Green)),
+                ],
+            );
         }
         _ => {}
     }
@@ -1176,11 +1499,16 @@ fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let icon_style = Style::default().fg(Color::DarkGray);
     let val_style = Style::default().fg(Color::White);
+    let (ch_ico, dur_ico, views_ico, age_ico) = if app.config.nerd_icons {
+        ("󰀓  ", "󰔛  ", "󰈈  ", "󰃰  ")
+    } else {
+        ("@  ", "▸  ", "·  ", "·  ")
+    };
 
     let ch_text = truncate_width(&video.channel, inner.width.saturating_sub(4) as usize);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("󰀓  ", icon_style),
+            Span::styled(ch_ico, icon_style),
             Span::styled(ch_text, val_style),
         ])),
         chunks[2],
@@ -1188,7 +1516,7 @@ fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let dur_line = if video.is_live {
         Line::from(vec![
-            Span::styled("󰔛  ", icon_style),
+            Span::styled(dur_ico, icon_style),
             Span::styled("● ", Style::default().fg(Color::Red)),
             Span::styled(
                 "LIVE",
@@ -1199,7 +1527,7 @@ fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
         ])
     } else {
         Line::from(vec![
-            Span::styled("󰔛  ", icon_style),
+            Span::styled(dur_ico, icon_style),
             Span::styled(video.duration.as_str(), val_style),
         ])
     };
@@ -1212,7 +1540,7 @@ fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("󰈈  ", icon_style),
+            Span::styled(views_ico, icon_style),
             Span::styled(views_str, val_style),
         ])),
         chunks[4],
@@ -1220,7 +1548,7 @@ fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
 
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("󰃰  ", icon_style),
+            Span::styled(age_ico, icon_style),
             Span::styled(video.age_display.as_str(), val_style),
         ])),
         chunks[5],
@@ -1345,7 +1673,7 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             ..
         } => {
             let show_resume_row = *purpose == ResolutionPurpose::Play && resume_secs.is_some();
-            let popup_w = area.width.saturating_sub(4).clamp(36, 58);
+            let popup_w = area.width.saturating_sub(4).clamp(36, 58).min(area.width);
             let list_rows = if *loading {
                 3u16
             } else {
@@ -1529,242 +1857,8 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 );
             }
         }
-        Modal::Download {
-            video,
-            kind,
-            used_cookies,
-            stage,
-            cancelling,
-            finished_msg,
-            last_error,
-            ..
-        } => {
-            let popup_w = area.width.saturating_sub(4).clamp(42, 72);
-            let popup_h = 10u16.min(area.height.saturating_sub(2));
-            let rect = centered_rect(popup_w, popup_h, area);
-
-            frame.render_widget(Clear, rect);
-
-            let title_text = match (kind, used_cookies) {
-                (DownloadKind::Video { .. }, Some(src)) => {
-                    format!(" ↓ Download Video · {} cookies ", src.display_label())
-                }
-                (DownloadKind::AudioMp3, Some(src)) => {
-                    format!(" ♪ Download MP3 · {} cookies ", src.display_label())
-                }
-                (DownloadKind::Video { .. }, None) => " ↓ Download Video ".to_string(),
-                (DownloadKind::AudioMp3, None) => " ♪ Download MP3 ".to_string(),
-            };
-
-            let block = Block::default()
-                .title(Span::styled(
-                    title_text,
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Gray));
-
-            let inner = block.inner(rect);
-            frame.render_widget(block, rect);
-
-            if inner.width < 12 || inner.height < 5 {
-                return;
-            }
-
-            let pad_area = Rect {
-                x: inner.x + 1,
-                y: inner.y,
-                width: inner.width.saturating_sub(2),
-                height: inner.height,
-            };
-
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1),
-                    Constraint::Length(1),
-                    Constraint::Length(1),
-                    Constraint::Length(1),
-                    Constraint::Length(1),
-                    Constraint::Min(1),
-                    Constraint::Length(1),
-                ])
-                .split(pad_area);
-
-            let dl_dir = app.config.display_download_dir();
-            let target_line = match kind {
-                DownloadKind::Video { label, .. } => {
-                    let max_dir = (chunks[0].width as usize)
-                        .saturating_sub(3 + UnicodeWidthStr::width(label.as_str()) + 5);
-                    Line::from(vec![
-                        Span::styled(
-                            "↓  ",
-                            Style::default()
-                                .fg(Color::White)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(label.as_str(), Style::default().fg(Color::White)),
-                        Span::styled("  →  ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(
-                            truncate_width(&dl_dir, max_dir),
-                            Style::default().fg(Color::Gray),
-                        ),
-                    ])
-                }
-                DownloadKind::AudioMp3 => {
-                    let lbl = "MP3 (Best Quality)";
-                    let max_dir = (chunks[0].width as usize).saturating_sub(3 + lbl.len() + 5);
-                    Line::from(vec![
-                        Span::styled(
-                            "↓  ",
-                            Style::default()
-                                .fg(Color::White)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(lbl, Style::default().fg(Color::White)),
-                        Span::styled("  →  ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(
-                            truncate_width(&dl_dir, max_dir),
-                            Style::default().fg(Color::Gray),
-                        ),
-                    ])
-                }
-            };
-            frame.render_widget(Paragraph::new(target_line), chunks[0]);
-
-            let clipped_title = truncate_width(&video.title, chunks[1].width as usize);
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    clipped_title,
-                    Style::default().fg(Color::DarkGray),
-                )),
-                chunks[1],
-            );
-
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "─".repeat(chunks[2].width as usize),
-                    Style::default().fg(Color::DarkGray),
-                )),
-                chunks[2],
-            );
-
-            if let Some((toast_kind, msg)) = finished_msg {
-                let (icon, color) = match toast_kind {
-                    ToastKind::Ok => ("✓", Color::Green),
-                    ToastKind::Warn => ("⚠", Color::Yellow),
-                    ToastKind::Err => ("✗", Color::Red),
-                    ToastKind::Info => ("›", Color::DarkGray),
-                };
-                let clipped_msg = truncate_width(msg, chunks[4].width.saturating_sub(3) as usize);
-                frame.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled(
-                            format!("{icon}  "),
-                            Style::default().fg(color).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(clipped_msg, Style::default().fg(Color::White)),
-                    ])),
-                    chunks[4],
-                );
-                if matches!(toast_kind, ToastKind::Err)
-                    && let Some(err_line) = last_error
-                {
-                    let clipped = truncate_width(err_line, chunks[5].width as usize);
-                    frame.render_widget(
-                        Paragraph::new(Span::styled(clipped, Style::default().fg(Color::Red))),
-                        chunks[5],
-                    );
-                }
-                frame.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled("[Enter / Esc]", Style::default().fg(Color::DarkGray)),
-                        Span::styled(" Back to list", Style::default().fg(Color::Gray)),
-                    ])),
-                    chunks[6],
-                );
-            } else if *cancelling {
-                let cancel_line = Line::from(vec![
-                    Span::styled(
-                        format!("{}  ", app.spinner_char()),
-                        Style::default().fg(Color::Yellow),
-                    ),
-                    Span::styled(
-                        "Cancelling & cleaning partial files...",
-                        Style::default().fg(Color::White),
-                    ),
-                ]);
-                frame.render_widget(Paragraph::new(cancel_line), chunks[4]);
-            } else {
-                let progress_line = match stage {
-                    DownloadStage::Starting => Line::from(vec![
-                        Span::styled(
-                            format!("{}  ", app.spinner_char()),
-                            Style::default().fg(Color::DarkGray),
-                        ),
-                        Span::styled("Starting download...", Style::default().fg(Color::White)),
-                    ]),
-                    DownloadStage::Downloading {
-                        percent,
-                        speed,
-                        eta,
-                    } => {
-                        let bar_w = if chunks[4].width >= 60 { 24 } else { 16 };
-                        let (filled, empty) = render_braille_bar(*percent, bar_w);
-                        Line::from(vec![
-                            Span::styled(
-                                "↓  ",
-                                Style::default()
-                                    .fg(Color::White)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(filled, Style::default().fg(Color::White)),
-                            Span::styled(empty, Style::default().fg(Color::DarkGray)),
-                            Span::styled(
-                                format!("  {:5.1}%", percent),
-                                Style::default()
-                                    .fg(Color::White)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-                            Span::styled(speed.as_str(), Style::default().fg(Color::Gray)),
-                            Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-                            Span::styled("ETA ", Style::default().fg(Color::DarkGray)),
-                            Span::styled(eta.as_str(), Style::default().fg(Color::Gray)),
-                        ])
-                    }
-                    DownloadStage::PostProcessing => Line::from(vec![
-                        Span::styled(
-                            format!("{}  ", app.spinner_char()),
-                            Style::default().fg(Color::DarkGray),
-                        ),
-                        Span::styled(
-                            "⚙  ",
-                            Style::default()
-                                .fg(Color::White)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            "Processing & merging media...",
-                            Style::default().fg(Color::White),
-                        ),
-                    ]),
-                };
-                frame.render_widget(Paragraph::new(progress_line), chunks[4]);
-                frame.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled("[Esc / Ctrl+C]", Style::default().fg(Color::DarkGray)),
-                        Span::styled(
-                            " Cancel & clean partial files",
-                            Style::default().fg(Color::Gray),
-                        ),
-                    ])),
-                    chunks[6],
-                );
-            }
+        Modal::Download { selected } => {
+            render_downloads_modal(frame, app, *selected, area);
         }
         Modal::CookieConsent {
             reason,
@@ -1774,7 +1868,7 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             has_saved_pref,
             ..
         } => {
-            let popup_w = area.width.saturating_sub(4).clamp(44, 66);
+            let popup_w = area.width.saturating_sub(4).clamp(44, 66).min(area.width);
             let inner_w_est = popup_w.saturating_sub(4) as usize;
             let reason_rows =
                 estimate_wrapped_lines(reason, inner_w_est.saturating_sub(3)).clamp(1, 2) as u16;
@@ -1942,17 +2036,29 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             );
 
             let hints = if browsers.is_empty() {
-                vec![
-                    Span::styled("[Esc]", Style::default().fg(Color::DarkGray)),
-                    Span::styled(" Close", Style::default().fg(Color::Gray)),
-                ]
+                let mut h = Vec::new();
+                if *has_saved_pref {
+                    h.push(Span::styled("[X]", Style::default().fg(Color::DarkGray)));
+                    h.push(Span::styled(" Forget   ", Style::default().fg(Color::Gray)));
+                }
+                h.push(Span::styled("[Esc]", Style::default().fg(Color::DarkGray)));
+                h.push(Span::styled(" Close", Style::default().fg(Color::Gray)));
+                h
             } else {
-                let gap = if *has_saved_pref { "  " } else { "   " };
+                let narrow = chunks[5].width < 54;
+                let gap = if narrow {
+                    " "
+                } else if *has_saved_pref {
+                    "  "
+                } else {
+                    "   "
+                };
+                let rem_lbl = if narrow { "Save" } else { "Remember" };
                 let mut h = vec![
                     Span::styled("[Enter]", Style::default().fg(Color::DarkGray)),
                     Span::styled(format!(" Session{gap}"), Style::default().fg(Color::White)),
                     Span::styled("[S]", Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!(" Remember{gap}"), Style::default().fg(Color::Gray)),
+                    Span::styled(format!(" {rem_lbl}{gap}"), Style::default().fg(Color::Gray)),
                 ];
                 if *has_saved_pref {
                     h.push(Span::styled("[X]", Style::default().fg(Color::DarkGray)));
@@ -1989,12 +2095,625 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 ),
             );
         }
+        Modal::ConfirmQuitDownloads { active_count } => {
+            render_confirm_quit_downloads_modal(frame, *active_count, area);
+        }
         Modal::Help { .. } => unreachable!("handled before borrow"),
     }
 }
 
+fn render_downloads_modal(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
+    if app.downloads.is_empty() {
+        return;
+    }
+    if app.downloads.len() == 1 {
+        render_single_download_modal(frame, app, &app.downloads[0], area);
+    } else {
+        render_multi_downloads_modal(frame, app, selected, area);
+    }
+}
+
+fn render_single_download_modal(frame: &mut Frame, app: &App, job: &DownloadJob, area: Rect) {
+    let popup_w = area.width.saturating_sub(4).clamp(44, 74).min(area.width);
+    let has_err_detail = job
+        .finished_msg
+        .as_ref()
+        .is_some_and(|(k, _)| matches!(k, ToastKind::Err))
+        && job.last_error.is_some();
+    let base_h: u16 = if has_err_detail { 11 } else { 10 };
+    let popup_h = base_h.min(area.height.saturating_sub(2)).min(area.height);
+    let rect = centered_rect(popup_w, popup_h, area);
+
+    frame.render_widget(Clear, rect);
+
+    let title_text = match (&job.kind, &job.used_cookies) {
+        (DownloadKind::Video { .. }, Some(src)) => {
+            format!(" ↓ Download Video · {} cookies ", src.display_label())
+        }
+        (DownloadKind::AudioMp3, Some(src)) => {
+            format!(" ♪ Download MP3 · {} cookies ", src.display_label())
+        }
+        (DownloadKind::Video { .. }, None) => " ↓ Download Video ".to_string(),
+        (DownloadKind::AudioMp3, None) => " ♪ Download MP3 ".to_string(),
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            title_text,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Gray));
+
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if inner.width < 12 || inner.height < 5 {
+        return;
+    }
+
+    let pad_area = Rect {
+        x: inner.x + 1,
+        y: inner.y,
+        width: inner.width.saturating_sub(2),
+        height: inner.height,
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(pad_area);
+
+    let dl_dir = app.config.display_download_dir();
+    let target_line = match &job.kind {
+        DownloadKind::Video { label, .. } => {
+            let max_dir = (chunks[0].width as usize)
+                .saturating_sub(3 + UnicodeWidthStr::width(label.as_str()) + 5);
+            Line::from(vec![
+                Span::styled(
+                    "↓  ",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(label.as_str(), Style::default().fg(Color::White)),
+                Span::styled("  →  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    truncate_width(&dl_dir, max_dir),
+                    Style::default().fg(Color::Gray),
+                ),
+            ])
+        }
+        DownloadKind::AudioMp3 => {
+            let lbl = "MP3 (Best Quality)";
+            let max_dir = (chunks[0].width as usize).saturating_sub(3 + lbl.len() + 5);
+            Line::from(vec![
+                Span::styled(
+                    "↓  ",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(lbl, Style::default().fg(Color::White)),
+                Span::styled("  →  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    truncate_width(&dl_dir, max_dir),
+                    Style::default().fg(Color::Gray),
+                ),
+            ])
+        }
+    };
+    frame.render_widget(Paragraph::new(target_line), chunks[0]);
+
+    let clipped_title = truncate_width(&job.video.title, chunks[1].width as usize);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            clipped_title,
+            Style::default().fg(Color::DarkGray),
+        )),
+        chunks[1],
+    );
+
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(chunks[2].width as usize),
+            Style::default().fg(Color::DarkGray),
+        )),
+        chunks[2],
+    );
+
+    if let Some((toast_kind, msg)) = &job.finished_msg {
+        let (icon, color) = match toast_kind {
+            ToastKind::Ok => ("✓", Color::Green),
+            ToastKind::Warn => ("⚠", Color::Yellow),
+            ToastKind::Err => ("✗", Color::Red),
+            ToastKind::Info => ("›", Color::DarkGray),
+        };
+        let clipped_msg = truncate_width(msg, chunks[4].width.saturating_sub(3) as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!("{icon}  "),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(clipped_msg, Style::default().fg(Color::White)),
+            ])),
+            chunks[4],
+        );
+        if matches!(toast_kind, ToastKind::Err)
+            && let Some(err_line) = &job.last_error
+        {
+            if chunks[5].height >= 2 {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        err_line.as_str(),
+                        Style::default().fg(Color::Red),
+                    ))
+                    .wrap(Wrap { trim: true }),
+                    chunks[5],
+                );
+            } else {
+                let clipped = truncate_width(err_line, chunks[5].width as usize);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(clipped, Style::default().fg(Color::Red))),
+                    chunks[5],
+                );
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("[Enter / Esc]", Style::default().fg(Color::DarkGray)),
+                Span::styled(" Close   ", Style::default().fg(Color::Gray)),
+                Span::styled("[X]", Style::default().fg(Color::DarkGray)),
+                Span::styled(" Clear", Style::default().fg(Color::Gray)),
+            ])),
+            chunks[6],
+        );
+    } else if job.cancelling {
+        let cancel_line = Line::from(vec![
+            Span::styled(
+                format!("{}  ", app.spinner_char()),
+                Style::default().fg(Color::Yellow),
+            ),
+            Span::styled(
+                "Cancelling & cleaning partial files...",
+                Style::default().fg(Color::White),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(cancel_line), chunks[4]);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("[Esc / B]", Style::default().fg(Color::DarkGray)),
+                Span::styled(" Hide", Style::default().fg(Color::Gray)),
+            ])),
+            chunks[6],
+        );
+    } else {
+        let progress_line = render_job_progress_line(app, &job.stage, chunks[4].width as usize);
+        frame.render_widget(Paragraph::new(progress_line), chunks[4]);
+        let narrow = chunks[6].width < 46;
+        let hints = if narrow {
+            Line::from(vec![
+                Span::styled("[Esc/B]", Style::default().fg(Color::DarkGray)),
+                Span::styled(" Bg  ", Style::default().fg(Color::White)),
+                Span::styled("[X]", Style::default().fg(Color::DarkGray)),
+                Span::styled(" Cancel", Style::default().fg(Color::Gray)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("[Esc / B]", Style::default().fg(Color::DarkGray)),
+                Span::styled(" Background   ", Style::default().fg(Color::White)),
+                Span::styled("[X / Ctrl+C]", Style::default().fg(Color::DarkGray)),
+                Span::styled(" Cancel download", Style::default().fg(Color::Gray)),
+            ])
+        };
+        frame.render_widget(Paragraph::new(hints), chunks[6]);
+    }
+}
+
+fn render_job_progress_line(app: &App, stage: &DownloadStage, avail: usize) -> Line<'static> {
+    match stage {
+        DownloadStage::Starting => Line::from(vec![
+            Span::styled(
+                format!("{}  ", app.spinner_char()),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled("Starting download...", Style::default().fg(Color::White)),
+        ]),
+        DownloadStage::Downloading {
+            percent,
+            speed,
+            eta,
+        } => {
+            let pct_str = format!("  {:5.1}%", percent);
+            let tail_full = format!("  ·  {speed}  ·  ETA {eta}");
+            let tail_compact = format!("  ·  {speed} {eta}");
+            let (tail, bar_w) = if avail >= 3 + 12 + pct_str.len() + tail_full.len() {
+                let bw = avail
+                    .saturating_sub(3 + pct_str.len() + tail_full.len())
+                    .clamp(12, 24);
+                (tail_full, bw)
+            } else if avail >= 3 + 8 + pct_str.len() + tail_compact.len() {
+                let bw = avail
+                    .saturating_sub(3 + pct_str.len() + tail_compact.len())
+                    .clamp(8, 16);
+                (tail_compact, bw)
+            } else {
+                let bw = avail.saturating_sub(3 + pct_str.len()).clamp(6, 16);
+                (String::new(), bw)
+            };
+            let (filled, empty) = render_braille_bar(*percent, bar_w);
+            let mut spans = vec![
+                Span::styled(
+                    "↓  ",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(filled, Style::default().fg(Color::White)),
+                Span::styled(empty, Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    pct_str,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if !tail.is_empty() {
+                spans.push(Span::styled(tail, Style::default().fg(Color::Gray)));
+            }
+            Line::from(spans)
+        }
+        DownloadStage::PostProcessing => Line::from(vec![
+            Span::styled(
+                format!("{}  ", app.spinner_char()),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                "⚙  ",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Processing & merging media...",
+                Style::default().fg(Color::White),
+            ),
+        ]),
+    }
+}
+
+fn render_multi_downloads_modal(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
+    let total = app.downloads.len();
+    let sel = selected.min(total.saturating_sub(1));
+    let active_count = app.active_download_count();
+    let done_count = total.saturating_sub(active_count);
+
+    let popup_w = area.width.saturating_sub(4).clamp(52, 82).min(area.width);
+    let desired_rows = (total.min(6) as u16) * 2;
+    let popup_h = (desired_rows + 6)
+        .min(area.height.saturating_sub(2))
+        .max(10)
+        .min(area.height);
+    let rect = centered_rect(popup_w, popup_h, area);
+
+    frame.render_widget(Clear, rect);
+
+    let title_text = match (active_count, done_count) {
+        (a, 0) => format!(" ↓ Downloads · {a} active "),
+        (0, d) => format!(" ↓ Downloads · {d} finished "),
+        (a, d) => format!(" ↓ Downloads · {a} active · {d} done "),
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            title_text,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Gray));
+
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if inner.width < 16 || inner.height < 6 {
+        return;
+    }
+
+    let pad_area = Rect {
+        x: inner.x + 1,
+        y: inner.y,
+        width: inner.width.saturating_sub(2),
+        height: inner.height,
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // 0: Destination dir + index counter
+            Constraint::Length(1), // 1: Divider
+            Constraint::Min(2),    // 2: Scrollable jobs list (2 lines per job)
+            Constraint::Length(1), // 3: Divider
+            Constraint::Length(1), // 4: Footer hints
+        ])
+        .split(pad_area);
+
+    let dl_dir = app.config.display_download_dir();
+    let idx_badge = format!("{}/{total}", sel + 1);
+    let dir_max = (chunks[0].width as usize).saturating_sub(idx_badge.len() + 6);
+    let dir_str = truncate_width(&dl_dir, dir_max);
+    let dir_w = 3 + UnicodeWidthStr::width(dir_str.as_str());
+    let mut hdr_spans = vec![
+        Span::styled("→  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(dir_str, Style::default().fg(Color::Gray)),
+    ];
+    let avail0 = chunks[0].width as usize;
+    if avail0 > dir_w + idx_badge.len() + 1 {
+        hdr_spans.push(Span::raw(" ".repeat(avail0 - dir_w - idx_badge.len())));
+        hdr_spans.push(Span::styled(
+            idx_badge,
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(hdr_spans)), chunks[0]);
+
+    let div = "─".repeat(chunks[1].width as usize);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            div.clone(),
+            Style::default().fg(Color::DarkGray),
+        )),
+        chunks[1],
+    );
+
+    let list_w = chunks[2].width as usize;
+    let vis_jobs = ((chunks[2].height as usize) / 2).max(1);
+    let scroll_start = sel.saturating_sub(vis_jobs - 1);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(vis_jobs * 2);
+
+    for (i, job) in app
+        .downloads
+        .iter()
+        .enumerate()
+        .skip(scroll_start)
+        .take(vis_jobs)
+    {
+        let is_sel = i == sel;
+        let kind_tag = format!(" [{}]", job.short_kind_label());
+        let status_ico: (&str, Color) = if let Some((tk, _)) = &job.finished_msg {
+            match tk {
+                ToastKind::Ok => ("✓ ", Color::Green),
+                ToastKind::Warn => ("⚠ ", Color::Yellow),
+                ToastKind::Err => ("✗ ", Color::Red),
+                ToastKind::Info => ("› ", Color::DarkGray),
+            }
+        } else if job.cancelling {
+            (app.spinner_char(), Color::Yellow)
+        } else {
+            (app.spinner_char(), Color::White)
+        };
+
+        let cookie_w = if job.used_cookies.is_some() && list_w >= 64 {
+            10
+        } else {
+            0
+        };
+        let title_budget = list_w.saturating_sub(4 + kind_tag.len() + cookie_w + 2);
+        let title_trunc = truncate_width(&job.video.title, title_budget);
+        let title_style = if is_sel {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let mut row1 = vec![
+            if is_sel {
+                Span::styled(
+                    "▶ ",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::raw("  ")
+            },
+            Span::styled(
+                if status_ico.0.ends_with(' ') {
+                    status_ico.0.to_string()
+                } else {
+                    format!("{} ", status_ico.0)
+                },
+                Style::default().fg(status_ico.1),
+            ),
+            Span::styled(title_trunc, title_style),
+            Span::styled(kind_tag, Style::default().fg(Color::DarkGray)),
+        ];
+        // Avoid borrowing title_trunc twice; already moved into row1
+        if job.used_cookies.is_some() && list_w >= 64 {
+            row1.push(Span::styled(
+                " · cookies",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        lines.push(Line::from(row1));
+
+        // Second line: indented live progress bar or completion/error detail
+        let detail_budget = list_w.saturating_sub(4);
+        let mut row2_spans = vec![Span::raw("    ")];
+        if let Some((tk, msg)) = &job.finished_msg {
+            let detail_text = if matches!(tk, ToastKind::Err)
+                && let Some(err) = &job.last_error
+            {
+                err.as_str()
+            } else {
+                msg.as_str()
+            };
+            let color = match tk {
+                ToastKind::Ok => Color::DarkGray,
+                ToastKind::Warn => Color::Yellow,
+                ToastKind::Err => Color::Red,
+                ToastKind::Info => Color::DarkGray,
+            };
+            row2_spans.push(Span::styled(
+                truncate_width(detail_text, detail_budget),
+                Style::default().fg(color),
+            ));
+        } else if job.cancelling {
+            row2_spans.push(Span::styled(
+                "Cancelling & cleaning partial files...",
+                Style::default().fg(Color::Yellow),
+            ));
+        } else {
+            let prog = render_job_progress_line(app, &job.stage, detail_budget);
+            row2_spans.extend(prog.spans);
+        }
+        lines.push(Line::from(row2_spans));
+    }
+
+    frame.render_widget(Paragraph::new(lines), chunks[2]);
+    frame.render_widget(
+        Paragraph::new(Span::styled(div, Style::default().fg(Color::DarkGray))),
+        chunks[3],
+    );
+
+    let sel_active = app.downloads.get(sel).is_some_and(DownloadJob::is_active);
+    let x_lbl = if sel_active { "Cancel" } else { "Remove" };
+    let esc_lbl = if active_count > 0 {
+        "Background"
+    } else {
+        "Close"
+    };
+    let narrow = chunks[4].width < 64;
+    let footer = if narrow {
+        Line::from(vec![
+            Span::styled("[Esc/B]", Style::default().fg(Color::DarkGray)),
+            Span::styled(format!(" {esc_lbl}  "), Style::default().fg(Color::White)),
+            Span::styled("[X]", Style::default().fg(Color::DarkGray)),
+            Span::styled(format!(" {x_lbl}  "), Style::default().fg(Color::Gray)),
+            Span::styled("[C]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" Clear", Style::default().fg(Color::Gray)),
+        ])
+    } else {
+        let mut h = vec![
+            Span::styled("[Esc / B]", Style::default().fg(Color::DarkGray)),
+            Span::styled(format!(" {esc_lbl}   "), Style::default().fg(Color::White)),
+            Span::styled("[X]", Style::default().fg(Color::DarkGray)),
+            Span::styled(format!(" {x_lbl}   "), Style::default().fg(Color::Gray)),
+        ];
+        if done_count > 0 {
+            h.push(Span::styled("[C]", Style::default().fg(Color::DarkGray)));
+            h.push(Span::styled(
+                " Clear done   ",
+                Style::default().fg(Color::Gray),
+            ));
+        }
+        h.push(Span::styled("[↑/↓]", Style::default().fg(Color::DarkGray)));
+        h.push(Span::styled(" Select", Style::default().fg(Color::Gray)));
+        Line::from(h)
+    };
+    frame.render_widget(Paragraph::new(footer), chunks[4]);
+}
+
+fn render_confirm_quit_downloads_modal(frame: &mut Frame, active_count: usize, area: Rect) {
+    let popup_w = area.width.saturating_sub(4).clamp(44, 62).min(area.width);
+    let popup_h = 7u16.min(area.height.saturating_sub(2)).min(area.height);
+    let rect = centered_rect(popup_w, popup_h, area);
+
+    frame.render_widget(Clear, rect);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Active Downloads ",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Gray));
+
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if inner.width < 14 || inner.height < 4 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(Rect {
+            x: inner.x + 1,
+            y: inner.y,
+            width: inner.width.saturating_sub(2),
+            height: inner.height,
+        });
+
+    let noun = if active_count == 1 {
+        "download"
+    } else {
+        "downloads"
+    };
+    let prompt = format!("{active_count} active {noun} will be cancelled if you quit.");
+    let prompt_msg = truncate_width(&prompt, chunks[1].width.saturating_sub(3) as usize);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "⚠  ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(prompt_msg, Style::default().fg(Color::White)),
+        ])),
+        chunks[1],
+    );
+
+    let narrow = chunks[3].width < 52;
+    let footer = if narrow {
+        Line::from(vec![
+            Span::styled("[Y]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" Quit  ", Style::default().fg(Color::White)),
+            Span::styled("[T]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" View  ", Style::default().fg(Color::Gray)),
+            Span::styled("[Esc/N]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" Keep", Style::default().fg(Color::Gray)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("[Y]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" Quit & cancel   ", Style::default().fg(Color::White)),
+            Span::styled("[T]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" View   ", Style::default().fg(Color::Gray)),
+            Span::styled("[Esc / N]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" Keep running", Style::default().fg(Color::Gray)),
+        ])
+    };
+    frame.render_widget(Paragraph::new(footer), chunks[3]);
+}
+
 fn render_confirm_clear_modal(frame: &mut Frame, area: Rect, title: &str, prompt: &str) {
-    let popup_w = area.width.saturating_sub(4).clamp(36, 58);
+    let popup_w = area.width.saturating_sub(4).clamp(36, 58).min(area.width);
     let popup_h = 7u16.min(area.height.saturating_sub(2));
     let rect = centered_rect(popup_w, popup_h, area);
 
@@ -2049,7 +2768,7 @@ fn render_confirm_clear_modal(frame: &mut Frame, area: Rect, title: &str, prompt
 
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("[Enter / Y]", Style::default().fg(Color::DarkGray)),
+            Span::styled("[Y]", Style::default().fg(Color::DarkGray)),
             Span::styled(" Clear all   ", Style::default().fg(Color::White)),
             Span::styled("[Esc / N]", Style::default().fg(Color::DarkGray)),
             Span::styled(" Cancel", Style::default().fg(Color::Gray)),
@@ -2089,6 +2808,7 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, scroll: usize, area: Rect
         ("Ctrl+R", "Always open resolution picker"),
         ("Ctrl+D", "Download video (MKV)"),
         ("Ctrl+A", "Download audio (MP3)"),
+        ("Ctrl+T", "Open Downloads / Progress"),
         ("Ctrl+Y", "Copy video URL to clipboard"),
         ("Ctrl+O", "Cycle sort order"),
         ("Ctrl+H", "Open Watch History"),
@@ -2103,9 +2823,10 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, scroll: usize, area: Rect
         ("↓/↑  Ctrl+N/P", "Navigate search history"),
         ("→ / Tab", "Accept ghost-text suggestion"),
         ("Ctrl+H", "Open Watch History"),
+        ("Ctrl+T", "Open Downloads / Progress"),
         ("Ctrl+X / Del", "Delete selected history item"),
         ("Ctrl+K", "Clear all search history"),
-        ("Ctrl+W / U", "Delete word / clear line"),
+        ("Ctrl+W / U", "Delete word / to start"),
     ];
 
     let history_rows: &[(&str, &str)] = &[
@@ -2118,8 +2839,10 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, scroll: usize, area: Rect
     let modal_rows: &[(&str, &str)] = &[
         ("↑/↓  j/k", "Move selection / scroll"),
         ("Enter", "Confirm / skip to Best (auto)"),
+        ("Esc / B", "Hide download to background"),
+        ("X / C", "Cancel / clear finished downloads"),
         ("S / X", "Remember / forget cookie browser"),
-        ("Esc / Ctrl+C", "Cancel modal or download"),
+        ("Ctrl+C", "Quit app / cancel active modal"),
         ("F1 / ?", "Toggle Quick Help (? if empty)"),
     ];
 
@@ -2210,11 +2933,22 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, scroll: usize, area: Rect
         for &(k, d) in modal_rows {
             lines.push(help_row(k, d, key_w, inner_w));
         }
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            truncate_width(
+                "Direct URLs: watch?v=, youtu.be/, shorts/, playlist?list=, @channel",
+                inner_w,
+            ),
+            Style::default().fg(Color::DarkGray),
+        )));
         lines
     };
 
     let desired_h = (content_lines.len() as u16).saturating_add(6);
-    let popup_h = desired_h.min(area.height.saturating_sub(2)).max(10);
+    let popup_h = desired_h
+        .min(area.height.saturating_sub(2))
+        .max(10)
+        .min(area.height);
     let rect = centered_rect(popup_w, popup_h, area);
 
     frame.render_widget(Clear, rect);
@@ -2349,6 +3083,10 @@ fn visible_input_window(input: &str, cursor_char: usize, max_w: usize) -> (Strin
     let mut cur_w: usize = chars[..cur].iter().map(|(_, w)| *w).sum();
     while cur_w > max_w && start < cur {
         cur_w = cur_w.saturating_sub(chars[start].1);
+        start += 1;
+    }
+    // Never start the visible slice on an orphaned zero-width combining mark
+    while start < cur && chars[start].1 == 0 {
         start += 1;
     }
 
@@ -2639,6 +3377,7 @@ mod tests {
         // 4. Resolution picker modal with Resume row
         let vid = app.videos[0].clone();
         app.modal = Some(Modal::Resolution {
+            req_id: 1,
             video: vid.clone(),
             purpose: ResolutionPurpose::Play,
             loading: false,
@@ -2657,9 +3396,9 @@ mod tests {
         assert!(s3.contains("Resumes at 1:30"));
         assert!(s3.contains("[0] From 0:00"));
 
-        // 5. Download progress modal with braille bar
-        app.modal = Some(Modal::Download {
-            download_id: 1,
+        // 5. Download progress modal with braille bar + top-bar Progress Pill
+        app.downloads.push(DownloadJob {
+            id: 1,
             video: vid.clone(),
             kind: DownloadKind::Video {
                 format: "best".into(),
@@ -2677,10 +3416,13 @@ mod tests {
             cancel_tx: None,
             task: None,
         });
+        app.modal = Some(Modal::Download { selected: 0 });
         let s4 = render_to_string(&mut app, 120, 32);
         assert!(s4.contains("62.5%"));
         assert!(s4.contains("12.4MiB/s"));
         assert!(s4.contains('⣿'));
+        assert!(s4.contains("Background"));
+        assert!(s4.contains("↓ 63%"));
 
         // 6. Cookie consent modal (age-restricted video)
         app.modal = Some(Modal::CookieConsent {
@@ -2733,5 +3475,160 @@ mod tests {
         let (vis2, col2) = visible_input_window("🦀rust🦀", 3, 5);
         assert_eq!(col2, 4); // 🦀(2) + r(1) + u(1)
         assert!(UnicodeWidthStr::width(vis2.as_str()) <= 5);
+        // Never start visible slice on an orphaned zero-width combining accent
+        let (vis3, _) = visible_input_window("e\u{0301}abcdefghij", 12, 8);
+        assert!(
+            !vis3.starts_with('\u{0301}'),
+            "visible slice must not start with orphaned combining mark"
+        );
+
+        // 9. Responsive footer keeps Help & Esc visible even on 80-col terminals,
+        // swaps [?] -> [F1] when filter is non-empty, and hides [Ctrl+L] More without continuation
+        app.modal = None;
+        app.screen = Screen::Browse;
+        app.continuation = None;
+        app.filter_input.clear();
+        let browse_80 = render_to_string(&mut app, 80, 24);
+        assert!(browse_80.contains("[?] Help"));
+        assert!(browse_80.contains("[Esc] Search"));
+        assert!(!browse_80.contains("[Ctrl+L] More"));
+
+        app.filter_input = "rust".into();
+        let browse_80_filtered = render_to_string(&mut app, 80, 24);
+        assert!(browse_80_filtered.contains("[F1] Help"));
+        assert!(browse_80_filtered.contains("[Esc] Clear"));
+
+        // 10. Plain icon mode renders clean ASCII/Unicode metadata with zero Nerd Font PUA glyphs
+        app.filter_input.clear();
+        app.config.nerd_icons = false;
+        let browse_plain = render_to_string(&mut app, 120, 32);
+        assert!(!browse_plain.contains('󰀓'));
+        assert!(!browse_plain.contains('󰔛'));
+        assert!(!browse_plain.contains('󰈈'));
+        assert!(!browse_plain.contains('󰃰'));
+        assert!(browse_plain.contains("@  Fireship"));
+
+        // 11. Compact 1-column Help modal includes Direct URLs info & tiny terminal never panics
+        app.modal = Some(Modal::Help { scroll: 99 });
+        let help_1col_bottom = render_to_string(&mut app, 72, 20);
+        assert!(help_1col_bottom.contains("Direct URLs:"));
+        let _tiny = render_to_string(&mut app, 24, 8);
+    }
+
+    #[test]
+    fn test_render_background_download_pill_and_multi_modal() {
+        let mut app = make_test_app();
+        let v1 = Video {
+            id: "11111111111".into(),
+            title: "Rust Async Deep Dive".into(),
+            channel: "Fireship".into(),
+            duration: "12:00".into(),
+            is_live: false,
+            view_count: Some(50_000),
+            views_display: "50.0K".into(),
+            age_display: "2 days ago".into(),
+            upload_ts: Some(1_700_000_000),
+            thumb_url: None,
+            url: "https://www.youtube.com/watch?v=11111111111".into(),
+            relevance_rank: 0,
+        };
+        let v2 = Video {
+            id: "22222222222".into(),
+            title: "Lofi Beats Study Mix".into(),
+            channel: "ChilledCow".into(),
+            duration: "45:00".into(),
+            is_live: false,
+            view_count: Some(100_000),
+            views_display: "100.0K".into(),
+            age_display: "1 week ago".into(),
+            upload_ts: Some(1_701_000_000),
+            thumb_url: None,
+            url: "https://www.youtube.com/watch?v=22222222222".into(),
+            relevance_rank: 1,
+        };
+        app.screen = Screen::Browse;
+        app.browse_source = BrowseSource::Search("rust programming".into());
+        app.videos = vec![v1.clone(), v2.clone()];
+        app.rebuild_filtered(None);
+
+        // Active background download renders clickable Progress Pill on both 80 & 120 cols
+        app.downloads.push(DownloadJob {
+            id: 2,
+            video: v2.clone(),
+            kind: DownloadKind::AudioMp3,
+            used_cookies: None,
+            stage: DownloadStage::Downloading {
+                percent: 64.0,
+                speed: "5.2MiB/s".into(),
+                eta: "00:09".into(),
+            },
+            cancelling: false,
+            finished_msg: None,
+            last_error: None,
+            cancel_tx: None,
+            task: None,
+        });
+
+        let mut areas_80 = RenderAreas::default();
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                areas_80 = render(f, &mut app);
+            })
+            .unwrap();
+        assert!(
+            areas_80.download_pill_area.width > 0,
+            "Progress Pill must remain visible and clickable at 80 cols"
+        );
+        let s_80 = render_to_string(&mut app, 80, 24);
+        assert!(s_80.contains("↓ 64%"));
+
+        let s_120 = render_to_string(&mut app, 120, 32);
+        assert!(s_120.contains("↓ 64%"));
+        assert!(s_120.contains("5.2MiB/s"));
+        assert!(s_120.contains("[Ctrl+T]"));
+
+        // Second download -> multi-job pill & multi-downloads modal
+        app.downloads.push(DownloadJob {
+            id: 1,
+            video: v1,
+            kind: DownloadKind::Video {
+                format: "best".into(),
+                label: "1080p  · Full HD".into(),
+            },
+            used_cookies: None,
+            stage: DownloadStage::PostProcessing,
+            cancelling: false,
+            finished_msg: Some((
+                ToastKind::Ok,
+                "Saved: Rust Async.mkv → ~/Videos/yfyt".into(),
+            )),
+            last_error: None,
+            cancel_tx: None,
+            task: None,
+        });
+        app.modal = Some(Modal::Download { selected: 0 });
+        let s_multi = render_to_string(&mut app, 100, 28);
+        assert!(s_multi.contains("Downloads · 1 active · 1 done"));
+        assert!(s_multi.contains("Lofi Beats Study Mix"));
+        assert!(s_multi.contains("Rust Async Deep Dive"));
+        assert!(s_multi.contains("Clear done"));
+
+        // ConfirmQuitDownloads modal renders cleanly
+        app.modal = Some(Modal::ConfirmQuitDownloads { active_count: 1 });
+        let s_quit = render_to_string(&mut app, 90, 24);
+        assert!(s_quit.contains("Active Downloads"));
+        assert!(s_quit.contains("1 active download will be cancelled"));
+        assert!(s_quit.contains("Quit & cancel"));
+
+        // Unseen finished pill when no active downloads remain
+        app.modal = None;
+        app.downloads.remove(0);
+        app.downloads_unseen_done = true;
+        let s_done = render_to_string(&mut app, 120, 32);
+        assert!(s_done.contains("↓ 1 done"));
+
+        let _ = std::fs::remove_file(&app.config.watch_history_file);
     }
 }

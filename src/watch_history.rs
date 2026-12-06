@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    Video, format_duration_secs, is_valid_video_id, now_unix_secs, parse_duration_str_to_secs,
-    sanitize_text,
+    Video, format_age_from_ts, format_duration_secs, is_valid_video_id, now_unix_secs,
+    parse_duration_str_to_secs, sanitize_text,
 };
 
 pub const WATCH_HISTORY_MAX: usize = 200;
@@ -75,7 +75,9 @@ impl WatchEntry {
         } else {
             self.views_display.clone()
         };
-        let age_display = if self.age_display.is_empty() {
+        let age_display = if let Some(ts) = self.upload_ts {
+            format_age_from_ts(Some(ts))
+        } else if self.age_display.is_empty() {
             "N/A".to_string()
         } else {
             self.age_display.clone()
@@ -260,7 +262,10 @@ impl WatchHistory {
             } else if clean_pos >= MIN_RESUME_SECS {
                 (clean_pos, false)
             } else {
-                (0.0, false)
+                // Closing within the first few seconds (or before mpv finishes seeking --start)
+                // should not wipe previously saved resume progress or completed status.
+                prev.as_ref()
+                    .map_or((0.0, false), |p| (p.position_secs, p.completed))
             }
         };
 
@@ -476,13 +481,22 @@ mod tests {
         wh.record_playback(&v1, None, Some(600.0), false);
         assert_eq!(wh.resume_position("aaaaaaaaaaa"), Some(120.0));
 
-        // 5. Reload from disk preserves MRU order & resume progress
+        // 4b. Closing within <5s (e.g. mpv emitted 1.5s before user closed) preserves saved resume position
+        wh.record_playback(&v1, Some(1.5), Some(600.0), false);
+        assert_eq!(wh.resume_position("aaaaaaaaaaa"), Some(120.0));
+
+        // 5. Reload from disk preserves MRU order & resume progress; to_video recomputes dynamic age
         let reloaded = WatchHistory::load(tmp.clone());
         assert_eq!(reloaded.entries().len(), 3);
         assert_eq!(reloaded.entries()[0].id, "aaaaaaaaaaa");
         assert_eq!(reloaded.resume_position("aaaaaaaaaaa"), Some(120.0));
+        let recomputed = reloaded.to_videos();
+        assert_ne!(
+            recomputed[0].age_display, "2 days ago",
+            "age_display must recompute dynamically from upload_ts instead of staying frozen"
+        );
 
-        // 5. Watching v1 to >= 95% (575s / 600s) marks completed & clears resume position
+        // 5b. Watching v1 to >= 95% (575s / 600s) marks completed & clears resume position
         wh.record_playback(&v1, Some(575.0), Some(600.0), false);
         assert_eq!(wh.resume_position("aaaaaaaaaaa"), None);
         assert!(matches!(
@@ -490,6 +504,13 @@ mod tests {
             Some(WatchStatus::Completed { .. })
         ));
         assert_eq!(wh.entries()[0].id, "aaaaaaaaaaa");
+
+        // 5c. Briefly reopening a completed video (<5s) preserves Completed status
+        wh.record_playback(&v1, Some(2.0), Some(600.0), false);
+        assert!(matches!(
+            wh.status("aaaaaaaaaaa"),
+            Some(WatchStatus::Completed { .. })
+        ));
 
         // 6. Watching v3 to EOF marks completed
         wh.record_playback(&v3, Some(20.0), Some(40.0), true);

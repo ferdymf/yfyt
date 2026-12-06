@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::config::HISTORY_MAX;
+use crate::models::sanitize_text;
 
 #[derive(Debug, Clone)]
 pub struct SearchHistory {
@@ -39,12 +40,12 @@ impl SearchHistory {
     /// Add entry at front (MRU), deduplicating exact matches and capping at HISTORY_MAX.
     /// Persists atomically via temp file + rename.
     pub fn add(&mut self, query: &str) {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
+        let cleaned = sanitize_text(query);
+        if cleaned.is_empty() {
             return;
         }
-        self.entries.retain(|e| e != trimmed);
-        self.entries.insert(0, trimmed.to_string());
+        self.entries.retain(|e| e != &cleaned);
+        self.entries.insert(0, cleaned);
         if self.entries.len() > HISTORY_MAX {
             self.entries.truncate(HISTORY_MAX);
         }
@@ -205,6 +206,20 @@ mod tests {
         let reloaded_empty = SearchHistory::load(tmp.clone());
         assert!(reloaded_empty.entries().is_empty());
 
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_add_sanitizes_newlines_without_corrupting_file() {
+        let tmp = std::env::temp_dir().join(format!("yfyt_hist_nl_{}.txt", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let mut hist = SearchHistory::load(tmp.clone());
+        hist.add("rust\nasync\r\ntutorial");
+        assert_eq!(hist.entries(), &["rust async  tutorial"]);
+
+        let reloaded = SearchHistory::load(tmp.clone());
+        assert_eq!(reloaded.entries().len(), 1);
+        assert_eq!(reloaded.entries()[0], "rust async  tutorial");
         let _ = fs::remove_file(&tmp);
     }
 }

@@ -82,10 +82,23 @@ fn pipe_to_cmd_with_timeout(cmd: &str, args: &[&str], text: &str, timeout: Durat
     }
 }
 
-fn write_osc52(text: &str) -> std::io::Result<()> {
+fn format_osc52_sequence(text: &str, in_tmux: bool, in_screen: bool) -> String {
     let encoded = base64_encode(text.as_bytes());
+    if in_tmux {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\")
+    } else if in_screen {
+        format!("\x1bP\x1b]52;c;{encoded}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{encoded}\x07")
+    }
+}
+
+fn write_osc52(text: &str) -> std::io::Result<()> {
+    let in_tmux = env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    let in_screen = !in_tmux && env::var_os("STY").is_some_and(|v| !v.is_empty());
+    let seq = format_osc52_sequence(text, in_tmux, in_screen);
     let mut stdout = std::io::stdout();
-    write!(stdout, "\x1b]52;c;{encoded}\x07")?;
+    stdout.write_all(seq.as_bytes())?;
     stdout.flush()
 }
 
@@ -137,6 +150,18 @@ mod tests {
             base64_encode(b"https://www.youtube.com/watch?v=5C_HPTJg5ek"),
             "aHR0cHM6Ly93d3cueW91dHViZS5jb20vd2F0Y2g/dj01Q19IUFRKZzVlaw=="
         );
+    }
+
+    #[test]
+    fn test_osc52_passthrough_formatting() {
+        let plain = format_osc52_sequence("hi", false, false);
+        assert_eq!(plain, "\x1b]52;c;aGk=\x07");
+
+        let tmux = format_osc52_sequence("hi", true, false);
+        assert_eq!(tmux, "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\");
+
+        let screen = format_osc52_sequence("hi", false, true);
+        assert_eq!(screen, "\x1bP\x1b]52;c;aGk=\x07\x1b\\");
     }
 
     #[cfg(unix)]

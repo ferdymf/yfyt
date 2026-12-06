@@ -34,11 +34,12 @@
 - **Zero-Flicker Thumbnail Previews**: Parallel HTTP/2 prefetch worker pool + atomic disk cache (auto-evicts oldest thumbnails above 200 MB) rendered via Kitty Graphics Protocol (POSIX shared memory + Unicode placeholders), Sixel, iTerm2, or Unicode Halfblocks.
 - **Instant Live Fuzzy Filtering & Sorting**: Type directly on the results screen to fuzzy-filter with `nucleo-matcher` (Helix's fuzzy engine) with matched-character highlighting, and cycle sort order (**Newest** → **Relevance** → **Views**) via `Ctrl+O` while preserving your selected video.
 - **Fish-Style Search History**: Inline ghost-text autosuggestions (`→` / `Tab`), scrollable recent history (`↓` / `↑`), single-entry deletion (`Ctrl+X` / `Del`), and clear-all confirmation modal (`Ctrl+K`), stored privately (`0600`) with atomic writes.
-- **In-TUI Resolution Picker & Braille Download Progress**:
-  - Fetches available resolutions (`4K`, `2K`, `1080p`, `720p`, etc.) via `yt-dlp -F` with per-session caching and skips AV1 by default for smooth hardware decode compatibility.
+- **In-TUI Resolution Picker, Background Downloads & Progress Pill**:
+  - Fetches available resolutions (`4K`, `2K`, `1080p`, `720p`, etc., with proper short-edge handling for vertical YouTube Shorts) via `yt-dlp -F` with per-session caching and skips AV1 by default for smooth hardware decode compatibility.
   - Press `Enter` while formats are loading to jump straight into `Best (auto)`.
-  - Streams live MKV video (`Ctrl+D`) or MP3 audio (`Ctrl+A`) downloads with a smooth braille progress bar (`⣿` / `⣀`).
-  - Pressing `Esc` or `Ctrl+C` cleanly sends `SIGTERM` to `yt-dlp` and removes all newly created partial/temp files (`.part`, `.ytdl`, `.temp`) without touching existing downloads.
+  - Streams live MKV video (`Ctrl+D`) or MP3 audio (`Ctrl+A`) downloads with a smooth braille progress bar (`⣿` / `⣀`), supporting multiple concurrent downloads in isolated per-job staging directories (safe non-clobbering filenames on re-downloads).
+  - Press `Esc` or `B` inside the Downloads modal to send active downloads to the **background**—keep browsing or even watching videos in `mpv` while tracking live progress in the clickable top-bar **Progress Pill** (`⠋ ↓ 62% · 12.4MiB/s [Ctrl+T]`).
+  - Press `Ctrl+T` (or click the Progress Pill) anytime to inspect all active/finished transfers, cancel a job (`X` / `Ctrl+C`, cleaning only its isolated staging files), or clear completed entries (`C`), with a quit confirmation guard if you try to exit while downloads are still running.
 - **Responsive Monochrome Layout**: Automatically adapts across wide split-pane monitors (`>= 100` cols), standard `80×24` terminals (`72–99` cols, keeping thumbnail previews visible), and narrow tiling-WM splits (`< 72` cols), with Unicode/CJK/emoji-accurate column alignment and full mouse click, double-click, and scroll support.
 - **On-Demand Age-Restricted Video Support**: Normal browsing and playback stay 100% cookie-free; when YouTube requires an age-verified / signed-in account, `yfyt` detects local browser profiles (Firefox, Zen, LibreWolf, Floorp, Waterfox, Brave & Brave Origin/Beta/Nightly, Chrome, Chromium, Thorium, Helium, Vivaldi, Edge, Opera, Safari) and asks for explicit confirmation (`Enter` for session only, `S` to remember the browser name, `Esc` to cancel). `yfyt` never reads or stores cookie data itself — it forwards `--cookies-from-browser` directly to `yt-dlp` and `mpv`.
 - **Cross-Platform Friendly**: Follows XDG Base Directory paths on Linux and native paths on macOS, respects your `~/.config/mpv/mpv.conf`, supports `wl-copy`, `xclip`, `xsel`, `pbcopy`, and falls back to OSC 52 terminal clipboard.
@@ -112,7 +113,7 @@ curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh
 Optional installer flags:
 ```bash
 # Install a specific version:
-curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.3.1
+curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.4.0
 
 # Install system-wide (e.g. /usr/local/bin):
 curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sudo sh -s -- --dir /usr/local/bin
@@ -146,8 +147,8 @@ Download the latest release archive (`linux`/`macos`, `x86_64`/`arm64`) from [**
 
 ```bash
 # Example (Linux x86_64 — adjust os & arch for your platform):
-tar -xzf yfyt-v0.3.1-linux-x86_64.tar.gz
-install -Dm755 yfyt-v0.3.1-linux-x86_64/yfyt ~/.local/bin/yfyt
+tar -xzf yfyt-v0.4.0-linux-x86_64.tar.gz
+install -Dm755 yfyt-v0.4.0-linux-x86_64/yfyt ~/.local/bin/yfyt
 ```
 
 ### Install directly with Cargo
@@ -213,6 +214,7 @@ yfyt --version                           # Print version
 |---|---|
 | `Enter` | Search query or open pasted video / playlist / channel URL (or quit if empty) |
 | `Ctrl+H` | Open Watch History (Continue Watching) |
+| `Ctrl+T` | Open Downloads manager / view background transfers |
 | `↓` / `↑` *(or `Ctrl+N` / `Ctrl+P`)* | Navigate recent search history |
 | `→` / `Tab` | Accept Fish-style ghost-text suggestion |
 | `Ctrl+X` *(or `Del` at end of line)* | Delete selected history entry |
@@ -234,6 +236,7 @@ yfyt --version                           # Print version
 | `Ctrl+R` | Always open resolution picker (with `0`/`R` resume toggle) |
 | `Ctrl+D` | Download video (select resolution → MKV) |
 | `Ctrl+A` | Download best-quality MP3 audio |
+| `Ctrl+T` *(or click Progress Pill)* | Open Downloads manager / view background transfers |
 | `Ctrl+Y` | Copy video URL to clipboard |
 | `Ctrl+O` | Cycle sort order (`Newest` → `Relevance`/`Order`/`Recent` → `Views`) |
 | `Ctrl+H` | Open Watch History (Continue Watching) |
@@ -251,8 +254,10 @@ yfyt --version                           # Print version
 | `↑` / `↓` / `j` / `k` / `PgUp` / `PgDn` / `Home` / `End` / `Ctrl+P` / `Ctrl+N` | Move selection / scroll Quick Help |
 | `Enter` | Confirm selection (skip loading to `Best (auto)`, or allow browser cookies for this session) |
 | `0` / `R` *(Resolution Play modal)* | Toggle resume at last timestamp vs. start from `0:00` |
+| `Esc` / `B` *(Downloads modal)* | Hide active downloads to background (keep running with top-bar Progress Pill) |
+| `X` / `C` *(Downloads modal)* | Cancel active (or remove finished) download / clear all finished entries |
 | `S` / `X` *(Cookie Consent modal)* | Remember selected browser preference / forget saved preference |
-| `Esc` / `Ctrl+C` *(or `F1` / `?` in Help)* | Close modal or cancel active download & clean partial files |
+| `Esc` / `Ctrl+C` *(or `F1` / `?` in Help)* | Close modal (or cancel active download with `Ctrl+C`) |
 
 ---
 

@@ -19,7 +19,10 @@ use std::thread::{self, JoinHandle as ThreadJoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossterm::cursor::Show;
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -67,7 +70,7 @@ local function flush()
 end
 
 mp.observe_property("time-pos", "number", function(_, val)
-    if val and val >= 0 then
+    if val and val > 0 then
         last_pos = val
         played = true
         local now = mp.get_time()
@@ -112,7 +115,7 @@ end)
 
 mp.register_event("shutdown", function()
     local pos = mp.get_property_number("time-pos")
-    if pos and pos >= 0 then
+    if pos and pos > 0 then
         last_pos = pos
         played = true
     end
@@ -281,7 +284,13 @@ fn restore_terminal() {
     clear_kitty_graphics();
     let _ = disable_raw_mode();
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen, Show);
+    let _ = execute!(
+        stdout,
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        Show
+    );
     let _ = stdout.flush();
 }
 
@@ -289,7 +298,12 @@ fn enter_tui() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
     enable_raw_mode()?;
     let init = (|| -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
@@ -303,7 +317,7 @@ fn enter_tui() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
 
 fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) -> PlaybackOutcome {
     let url = &req.video.url;
-    let sep = "─".repeat(url.len() + 3);
+    let sep = "─".repeat((url.len() + 3).min(76));
     println!();
     println!("  \x1b[90m{sep}\x1b[0m");
     println!("  \x1b[90m›\x1b[0m  \x1b[2;37m{url}\x1b[0m");
@@ -557,14 +571,8 @@ async fn main() {
             || app.probe_task.is_some()
             || app.toast.is_some()
             || !app.thumbs_in_flight.is_empty()
-            || matches!(
-                app.modal,
-                Some(Modal::Resolution { loading: true, .. })
-                    | Some(Modal::Download {
-                        finished_msg: None,
-                        ..
-                    })
-            );
+            || app.has_active_downloads()
+            || matches!(app.modal, Some(Modal::Resolution { loading: true, .. }));
 
         tokio::select! {
             Some(ev) = ev_rx.recv() => {
@@ -572,6 +580,11 @@ async fn main() {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         app.handle_key(key);
                         needs_redraw = true;
+                    }
+                    Event::Paste(text) => {
+                        if app.handle_paste(&text) {
+                            needs_redraw = true;
+                        }
                     }
                     Event::Mouse(mouse) => {
                         if app.handle_mouse(mouse, &last_areas) {
@@ -589,6 +602,11 @@ async fn main() {
                         Event::Key(key) if key.kind != KeyEventKind::Release => {
                             app.handle_key(key);
                             needs_redraw = true;
+                        }
+                        Event::Paste(text) => {
+                            if app.handle_paste(&text) {
+                                needs_redraw = true;
+                            }
                         }
                         Event::Mouse(mouse) => {
                             if app.handle_mouse(mouse, &last_areas) {

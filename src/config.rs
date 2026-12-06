@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::cookies::CookieSource;
-use crate::models::{FormatOption, SortMode};
+use crate::models::{FormatOption, SortMode, sanitize_text};
 
 pub const HISTORY_MAX: usize = 500;
 pub const CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024; // 200 MB
@@ -27,6 +27,10 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# yfyt configuration file
 
 # Automatically resume videos from their last watched position (default: true)
 # resume = true
+
+# Metadata icon style in preview pane: "auto" | "nerd" | "plain"
+# ("auto" uses plain icons on macOS Terminal.app / Linux TTY and Nerd Font icons elsewhere)
+# icons = "auto"
 
 # Force yt-dlp search backend instead of fast native InnerTube API
 # force_ytdlp_search = false
@@ -122,6 +126,39 @@ impl StringOrVec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconMode {
+    Auto,
+    Nerd,
+    Plain,
+}
+
+impl IconMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "nerd" | "nerdfont" => Ok(Self::Nerd),
+            "plain" | "unicode" | "ascii" | "none" => Ok(Self::Plain),
+            other => Err(format!(
+                "Invalid icons mode \"{other}\" (expected: auto, nerd, plain)"
+            )),
+        }
+    }
+
+    pub fn use_nerd_icons(self) -> bool {
+        match self {
+            Self::Nerd => true,
+            Self::Plain => false,
+            Self::Auto => {
+                let term_program = env::var("TERM_PROGRAM").unwrap_or_default();
+                let term = env::var("TERM").unwrap_or_default();
+                !(term_program.eq_ignore_ascii_case("Apple_Terminal")
+                    || matches!(term.as_str(), "linux" | "dumb" | "vt100"))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -129,6 +166,7 @@ struct FileConfig {
     sort: Option<String>,
     quality: Option<String>,
     resume: Option<bool>,
+    icons: Option<String>,
     force_ytdlp_search: Option<bool>,
     cache_dir: Option<String>,
     state_dir: Option<String>,
@@ -150,6 +188,7 @@ pub struct AppConfig {
     pub default_sort: SortMode,
     pub default_quality: DefaultQuality,
     pub resume: bool,
+    pub nerd_icons: bool,
     pub start_in_history: bool,
     pub initial_query: Option<String>,
     pub force_ytdlp_search: bool,
@@ -192,8 +231,9 @@ impl AppConfig {
         let mut cli_sort: Option<SortMode> = None;
         let mut cli_quality: Option<DefaultQuality> = None;
         let mut cli_resume: Option<bool> = None;
+        let mut cli_icons: Option<IconMode> = None;
         let mut cli_start_in_history = false;
-        let mut cli_force_ytdlp = false;
+        let mut cli_force_ytdlp: Option<bool> = None;
         let mut cli_cookies: Option<CookieSource> = None;
         let mut cli_cookies_disabled: Option<bool> = None;
         let mut cli_config_path: Option<PathBuf> = None;
@@ -204,6 +244,10 @@ impl AppConfig {
         while let Some(arg) = iter.next() {
             if parsing_flags {
                 match arg.as_str() {
+                    "--video" => {
+                        cli_mode = Some(LaunchMode::Default);
+                        continue;
+                    }
                     "--audio" => {
                         cli_mode = Some(LaunchMode::Audio);
                         continue;
@@ -216,12 +260,28 @@ impl AppConfig {
                         cli_start_in_history = true;
                         continue;
                     }
+                    "--resume" => {
+                        cli_resume = Some(true);
+                        continue;
+                    }
                     "--no-resume" => {
                         cli_resume = Some(false);
                         continue;
                     }
+                    "--plain-icons" => {
+                        cli_icons = Some(IconMode::Plain);
+                        continue;
+                    }
+                    "--nerd-icons" => {
+                        cli_icons = Some(IconMode::Nerd);
+                        continue;
+                    }
                     "--ytdlp" => {
-                        cli_force_ytdlp = true;
+                        cli_force_ytdlp = Some(true);
+                        continue;
+                    }
+                    "--no-ytdlp" => {
+                        cli_force_ytdlp = Some(false);
                         continue;
                     }
                     "--sort" => {
@@ -315,8 +375,14 @@ impl AppConfig {
                         cli_cookies_disabled = Some(false);
                         continue;
                     }
-                    s if s.starts_with("--") => {
-                        return Err(format!("Unknown flag: {s}"));
+                    s if s.starts_with("--")
+                        || (s.starts_with('-')
+                            && s.len() >= 2
+                            && s.as_bytes()[1].is_ascii_alphabetic()) =>
+                    {
+                        return Err(format!(
+                            "Unknown flag: {s} (use `--` before queries starting with `-`)"
+                        ));
                     }
                     _ => {
                         parsing_flags = false;
@@ -366,19 +432,30 @@ impl AppConfig {
             None => None,
         };
 
+        let file_icons = match file_cfg.icons.as_deref() {
+            Some(i) => Some(IconMode::parse(i)?),
+            None => None,
+        };
+
         let mode = cli_mode.or(file_mode).unwrap_or(LaunchMode::Default);
         let default_sort = cli_sort.or(file_sort).unwrap_or(SortMode::Newest);
         let default_quality = cli_quality.or(file_quality).unwrap_or(DefaultQuality::Ask);
         let resume = cli_resume.or(file_cfg.resume).unwrap_or(true);
-        let force_ytdlp_search = cli_force_ytdlp || file_cfg.force_ytdlp_search.unwrap_or(false);
+        let nerd_icons = cli_icons
+            .or(file_icons)
+            .unwrap_or(IconMode::Auto)
+            .use_nerd_icons();
+        let force_ytdlp_search = cli_force_ytdlp
+            .or(file_cfg.force_ytdlp_search)
+            .unwrap_or(false);
 
         let initial_query = {
             let joined = query_parts.join(" ");
-            let trimmed = joined.trim().to_string();
-            if trimmed.is_empty() {
+            let cleaned = sanitize_text(&joined);
+            if cleaned.is_empty() {
                 None
             } else {
-                Some(trimmed)
+                Some(cleaned)
             }
         };
 
@@ -438,6 +515,7 @@ impl AppConfig {
             default_sort,
             default_quality,
             resume,
+            nerd_icons,
             start_in_history: cli_start_in_history,
             initial_query,
             force_ytdlp_search,
@@ -501,13 +579,14 @@ impl AppConfig {
             );
         }
 
-        let has_clipboard = command_exists("wl-copy")
-            || command_exists("xclip")
-            || command_exists("xsel")
+        let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_clipboard = (has_wayland && command_exists("wl-copy"))
+            || (has_x11 && (command_exists("xclip") || command_exists("xsel")))
             || command_exists("pbcopy");
         if !has_clipboard {
             self.warnings.push(
-                "No clipboard CLI found (wl-copy/xclip/xsel/pbcopy). Using OSC 52 fallback for Ctrl+Y."
+                "No active clipboard CLI found (wl-copy/xclip/xsel/pbcopy). Using OSC 52 fallback for Ctrl+Y."
                     .into(),
             );
         }
@@ -842,16 +921,22 @@ pub fn print_help(bin_name: &str) {
     println!();
     println!("  \x1b[97mUsage:\x1b[0m  {bin_name} [options] [query | YouTube URL]");
     println!();
+    println!(
+        "  \x1b[90m--video\x1b[0m                       Play video on Enter (override config mode)"
+    );
     println!("  \x1b[90m--audio\x1b[0m                       Play audio only on Enter");
     println!("  \x1b[90m--download\x1b[0m                    Download video directly on Enter");
     println!(
         "  \x1b[90m--history\x1b[0m                     Open Watch History directly on startup"
     );
     println!(
-        "  \x1b[90m--no-resume\x1b[0m                   Start videos from 0:00 instead of resuming"
+        "  \x1b[90m--resume / --no-resume\x1b[0m        Resume from last watched position (or start at 0:00)"
     );
     println!(
-        "  \x1b[90m--ytdlp\x1b[0m                       Force yt-dlp search backend instead of InnerTube"
+        "  \x1b[90m--plain-icons / --nerd-icons\x1b[0m  Force plain Unicode or Nerd Font metadata icons"
+    );
+    println!(
+        "  \x1b[90m--ytdlp / --no-ytdlp\x1b[0m          Toggle yt-dlp search backend instead of InnerTube"
     );
     println!(
         "  \x1b[90m--sort <mode>\x1b[0m                 Default sort order (newest, relevance, views)"
@@ -878,23 +963,30 @@ pub fn print_help(bin_name: &str) {
         "  \x1b[90mEnter\x1b[0m       Play / resume video (or audio/download per mode/quality)"
     );
     println!("  \x1b[90mCtrl+R\x1b[0m      Always open resolution picker (with resume toggle)");
-    println!("  \x1b[90mCtrl+D\x1b[0m      Download video (select resolution)");
+    println!(
+        "  \x1b[90mCtrl+D\x1b[0m      Download video (select resolution; Esc/B runs in background)"
+    );
     println!("  \x1b[90mCtrl+A\x1b[0m      Download MP3 audio");
+    println!("  \x1b[90mCtrl+T\x1b[0m      Open Downloads manager / background transfers");
     println!("  \x1b[90mCtrl+Y\x1b[0m      Copy video URL to clipboard");
     println!("  \x1b[90mCtrl+O\x1b[0m      Cycle sort (Newest / Relevance / Views)");
     println!("  \x1b[90mCtrl+H\x1b[0m      Open Watch History (Continue Watching)");
     println!("  \x1b[90mCtrl+S\x1b[0m      New search or paste YouTube URL / playlist");
     println!("  \x1b[90mCtrl+L\x1b[0m      Load more results / playlist items");
     println!("  \x1b[90mF1 / ?\x1b[0m      Quick help overlay (? when filter/input is empty)");
-    println!("  \x1b[90mEsc\x1b[0m         Clear filter / Back to search / Quit");
+    println!("  \x1b[90mEsc\x1b[0m         Clear filter / Back to search");
+    println!("  \x1b[90mCtrl+C\x1b[0m      Quit");
     println!();
     println!("  \x1b[97mControls (Search):\x1b[0m");
     println!("  \x1b[90m↓ / ↑\x1b[0m       Navigate search history");
     println!("  \x1b[90m→ / Tab\x1b[0m     Accept ghost-text suggestion");
+    println!("  \x1b[90mCtrl+W / U\x1b[0m  Delete word / delete to start of line");
     println!("  \x1b[90mCtrl+H\x1b[0m      Open Watch History");
+    println!("  \x1b[90mCtrl+T\x1b[0m      Open Downloads manager / background transfers");
     println!("  \x1b[90mCtrl+X\x1b[0m      Delete selected history item (or Del)");
     println!("  \x1b[90mCtrl+K\x1b[0m      Clear all search history");
     println!("  \x1b[90mF1 / ?\x1b[0m      Quick help overlay (? when input is empty)");
+    println!("  \x1b[90mEsc / Ctrl+C\x1b[0m Back to results or Quit");
     println!();
     println!("  \x1b[97mEnvironment:\x1b[0m");
     println!("  \x1b[90mYFYT_CONFIG\x1b[0m               Path to config.toml");
@@ -1006,6 +1098,38 @@ mod tests {
         assert!(parse(&["bin", "--sort", "invalid"]).is_err());
         assert!(parse(&["bin", "--quality", "99p"]).is_err());
         assert!(parse(&["bin", "--config"]).is_err());
+
+        // Unknown short flags are rejected, while negative numbers and `-- -v` pass as queries
+        assert!(parse(&["bin", "-v"]).is_err());
+        assert!(parse(&["bin", "-a"]).is_err());
+        let Ok(CliOutcome::Run(neg_q)) = parse(&["bin", "-5", "degrees"]) else {
+            panic!("negative numbers should remain search queries");
+        };
+        assert_eq!(neg_q.initial_query.as_deref(), Some("-5 degrees"));
+        let Ok(CliOutcome::Run(esc_short)) = parse(&["bin", "--", "-v"]) else {
+            panic!("-- should allow -v as query");
+        };
+        assert_eq!(esc_short.initial_query.as_deref(), Some("-v"));
+
+        // Override flags (--video, --resume, --no-ytdlp, --plain-icons) + newline sanitization
+        let Ok(CliOutcome::Run(overrides)) = parse(&[
+            "bin",
+            "--audio",
+            "--video",
+            "--no-resume",
+            "--resume",
+            "--ytdlp",
+            "--no-ytdlp",
+            "--plain-icons",
+            "line1\nline2",
+        ]) else {
+            panic!("expected Run");
+        };
+        assert_eq!(overrides.mode, LaunchMode::Default);
+        assert!(overrides.resume);
+        assert!(!overrides.force_ytdlp_search);
+        assert!(!overrides.nerd_icons);
+        assert_eq!(overrides.initial_query.as_deref(), Some("line1 line2"));
     }
 
     #[test]

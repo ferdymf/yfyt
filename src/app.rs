@@ -22,9 +22,11 @@ use crate::cookies::{
     summarize_auth_error, summarize_cookie_read_error,
 };
 use crate::history::SearchHistory;
-use crate::models::{DownloadStage, FormatOption, SortMode, Video, format_duration_secs};
+use crate::models::{
+    DownloadStage, FormatOption, SortMode, Video, format_duration_secs, sanitize_text,
+};
 use crate::ui::RenderAreas;
-use crate::watch_history::WatchHistory;
+use crate::watch_history::{MIN_RESUME_SECS, WatchHistory};
 use crate::youtube::{
     DownloadEvent, DownloadKind, FormatFetchResult, YouTubeTarget, fetch_formats,
     fetch_playlist_innertube_page, fetch_playlist_or_channel_ytdlp, fetch_single_video,
@@ -77,8 +79,40 @@ pub enum PendingCookieAction {
 }
 
 #[derive(Debug)]
+pub struct DownloadJob {
+    pub id: u64,
+    pub video: Video,
+    pub kind: DownloadKind,
+    pub used_cookies: Option<CookieSource>,
+    pub stage: DownloadStage,
+    pub cancelling: bool,
+    pub finished_msg: Option<(ToastKind, String)>,
+    pub last_error: Option<String>,
+    pub cancel_tx: Option<oneshot::Sender<()>>,
+    pub task: Option<JoinHandle<()>>,
+}
+
+impl DownloadJob {
+    pub fn is_active(&self) -> bool {
+        self.finished_msg.is_none()
+    }
+
+    pub fn is_failed(&self) -> bool {
+        matches!(self.finished_msg, Some((ToastKind::Err, _)))
+    }
+
+    pub fn short_kind_label(&self) -> &str {
+        match &self.kind {
+            DownloadKind::AudioMp3 => "MP3",
+            DownloadKind::Video { label, .. } => label.split("  ·").next().unwrap_or(label),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum Modal {
     Resolution {
+        req_id: u64,
         video: Video,
         purpose: ResolutionPurpose,
         loading: bool,
@@ -92,16 +126,7 @@ pub enum Modal {
         task: Option<JoinHandle<()>>,
     },
     Download {
-        download_id: u64,
-        video: Video,
-        kind: DownloadKind,
-        used_cookies: Option<CookieSource>,
-        stage: DownloadStage,
-        cancelling: bool,
-        finished_msg: Option<(ToastKind, String)>,
-        last_error: Option<String>,
-        cancel_tx: Option<oneshot::Sender<()>>,
-        task: Option<JoinHandle<()>>,
+        selected: usize,
     },
     CookieConsent {
         action: PendingCookieAction,
@@ -116,6 +141,9 @@ pub enum Modal {
     },
     ConfirmClearWatchHistory {
         count: usize,
+    },
+    ConfirmQuitDownloads {
+        active_count: usize,
     },
     Help {
         scroll: usize,
@@ -208,6 +236,7 @@ pub enum AppMessage {
         video_id: String,
     },
     FormatsLoaded {
+        req_id: u64,
         video_id: String,
         result: FormatFetchResult,
         tried_cookies: Option<CookieSource>,
@@ -220,6 +249,7 @@ pub enum AppMessage {
         download_id: u64,
         event: DownloadEvent,
     },
+    ClipboardDone(Result<&'static str, String>),
 }
 
 pub struct App {
@@ -251,6 +281,7 @@ pub struct App {
     pub active_query: String,
     pub search_id: u64,
     pub download_id: u64,
+    pub format_req_id: u64,
     pub search_task: Option<JoinHandle<()>>,
     pub load_more_task: Option<JoinHandle<()>>,
     pub is_loading_more: bool,
@@ -285,6 +316,10 @@ pub struct App {
     pub session_cookie_source: Option<CookieSource>,
     pub auth_required_videos: HashSet<String>,
     pub probe_task: Option<JoinHandle<()>>,
+
+    // Background downloads manager (newest job first)
+    pub downloads: Vec<DownloadJob>,
+    pub downloads_unseen_done: bool,
 
     // UI polish
     pub spinner_tick: usize,
@@ -340,6 +375,7 @@ impl App {
             active_query: String::new(),
             search_id: 0,
             download_id: 0,
+            format_req_id: 0,
             search_task: None,
             load_more_task: None,
             is_loading_more: false,
@@ -368,6 +404,8 @@ impl App {
             session_cookie_source: None,
             auth_required_videos: HashSet::new(),
             probe_task: None,
+            downloads: Vec::new(),
+            downloads_unseen_done: false,
             spinner_tick: 0,
             toast: initial_toast,
         };
@@ -387,20 +425,44 @@ impl App {
         SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()]
     }
 
+    pub fn has_active_downloads(&self) -> bool {
+        self.downloads.iter().any(DownloadJob::is_active)
+    }
+
+    pub fn active_download_count(&self) -> usize {
+        self.downloads.iter().filter(|j| j.is_active()).count()
+    }
+
+    pub fn open_downloads_modal(&mut self) {
+        if self.downloads.is_empty() {
+            self.set_toast(
+                ToastKind::Info,
+                "No downloads yet — press Ctrl+D or Ctrl+A on a video.",
+                2,
+            );
+            return;
+        }
+        self.downloads_unseen_done = false;
+        self.modal = Some(Modal::Download { selected: 0 });
+    }
+
+    fn request_quit(&mut self) {
+        let active_count = self.active_download_count();
+        if active_count > 0 {
+            self.modal = Some(Modal::ConfirmQuitDownloads { active_count });
+        } else {
+            self.should_quit = true;
+        }
+    }
+
     pub fn on_tick(&mut self) -> bool {
         let mut changed = false;
         if self.is_searching
             || self.is_loading_more
             || self.probe_task.is_some()
             || !self.thumbs_in_flight.is_empty()
-            || matches!(
-                self.modal,
-                Some(Modal::Resolution { loading: true, .. })
-                    | Some(Modal::Download {
-                        finished_msg: None,
-                        ..
-                    })
-            )
+            || self.has_active_downloads()
+            || matches!(self.modal, Some(Modal::Resolution { loading: true, .. }))
         {
             self.spinner_tick = self.spinner_tick.wrapping_add(1);
             changed = true;
@@ -418,10 +480,10 @@ impl App {
         if self.config.cookies_disabled {
             return None;
         }
-        self.config
-            .explicit_cookies
+        // In-session browser selection takes precedence over a broken explicit CLI/config browser
+        self.session_cookie_source
             .clone()
-            .or_else(|| self.session_cookie_source.clone())
+            .or_else(|| self.config.explicit_cookies.clone())
             .or_else(|| self.saved_cookie_source.clone())
     }
 
@@ -429,8 +491,11 @@ impl App {
         if self.config.cookies_disabled {
             return None;
         }
-        if let Some(src) = &self.config.explicit_cookies {
-            return Some(src.clone());
+        if self.config.explicit_cookies.is_some() {
+            return self
+                .session_cookie_source
+                .clone()
+                .or_else(|| self.config.explicit_cookies.clone());
         }
         if self.auth_required_videos.contains(video_id) {
             return self
@@ -493,6 +558,8 @@ impl App {
         if let Some(handle) = self.probe_task.take() {
             handle.abort();
         }
+        // Invalidate any in-flight search/pagination messages already queued in `app_rx`
+        self.search_id = self.search_id.wrapping_add(1);
         self.is_searching = false;
         self.is_loading_more = false;
         self.continuation = None;
@@ -546,9 +613,10 @@ impl App {
     }
 
     /// Called right after `mpv` exits. Records Watch History & resume progress whenever playback
-    /// actually occurred, and probes for YouTube age-restriction / sign-in requirements on exit code 2.
+    /// actually occurred, probes for YouTube age-restriction / sign-in requirements on exit code 2,
+    /// and surfaces unexpected mpv exit failures cleanly as a toast.
     pub fn on_mpv_exit(&mut self, req: PlaybackRequest, outcome: PlaybackOutcome) {
-        if outcome.played || outcome.exit_code == Some(0) {
+        if outcome.played || outcome.eof {
             self.watch_history.record_playback(
                 &req.video,
                 outcome.position_secs,
@@ -560,7 +628,9 @@ impl App {
                 self.rebuild_filtered(Some(&req.video.id));
                 self.thumbs_dirty = true;
             }
-            if let Some(pos) = self.watch_history.resume_position(&req.video.id) {
+            if outcome.position_secs.is_some_and(|p| p >= MIN_RESUME_SECS)
+                && let Some(pos) = self.watch_history.resume_position(&req.video.id)
+            {
                 self.set_toast(
                     ToastKind::Info,
                     format!("Saved progress at {}", format_duration_secs(pos)),
@@ -571,38 +641,75 @@ impl App {
             }
         }
 
-        if outcome.exit_code != Some(2) || outcome.played {
+        if outcome.played {
             return;
         }
-        if req.cookie_source.is_some() {
-            self.set_toast(
-                ToastKind::Warn,
-                "Playback failed (mpv exit 2). Try another browser or check your connection.",
-                4,
-            );
-            return;
+
+        match outcome.exit_code {
+            Some(0) => {}
+            Some(2) => {
+                if let Some(tried) = req.cookie_source.clone() {
+                    if self.config.cookies_disabled {
+                        self.set_toast(
+                            ToastKind::Warn,
+                            "Playback failed (mpv exit 2; --no-cookies is active).",
+                            4,
+                        );
+                    } else {
+                        let note = format!(
+                            "{} cookies failed (mpv exit 2). Pick another browser or press X to forget.",
+                            tried.display_label()
+                        );
+                        self.open_cookie_consent_modal(
+                            PendingCookieAction::Play { req },
+                            "Playback failed with the selected browser cookies.".to_string(),
+                            Some(note),
+                        );
+                    }
+                    return;
+                }
+                if self.config.cookies_disabled {
+                    self.set_toast(
+                        ToastKind::Err,
+                        "Playback failed (mpv exit 2; --no-cookies is active).",
+                        4,
+                    );
+                    return;
+                }
+                if let Some(h) = self.probe_task.take() {
+                    h.abort();
+                }
+                self.set_toast(
+                    ToastKind::Info,
+                    "Playback failed — checking if video requires sign-in...",
+                    4,
+                );
+                let url = req.video.url.clone();
+                let js_args = self.config.ytdlp_js_args.clone();
+                let tx = self.tx.clone();
+                self.probe_task = Some(tokio::spawn(async move {
+                    let reason = probe_auth_required(&url, &js_args).await;
+                    let _ = tx.send(AppMessage::PlaybackAuthProbe {
+                        req: Box::new(req),
+                        reason,
+                    });
+                }));
+            }
+            Some(code) => {
+                self.set_toast(
+                    ToastKind::Err,
+                    format!("Playback failed (mpv exit {code}) — check mpv_args or connection."),
+                    4,
+                );
+            }
+            None => {
+                self.set_toast(
+                    ToastKind::Err,
+                    "Failed to start mpv — verify that mpv is installed and executable.",
+                    4,
+                );
+            }
         }
-        if self.config.cookies_disabled {
-            return;
-        }
-        if let Some(h) = self.probe_task.take() {
-            h.abort();
-        }
-        self.set_toast(
-            ToastKind::Info,
-            "Playback failed — checking if video requires sign-in...",
-            4,
-        );
-        let url = req.video.url.clone();
-        let js_args = self.config.ytdlp_js_args.clone();
-        let tx = self.tx.clone();
-        self.probe_task = Some(tokio::spawn(async move {
-            let reason = probe_auth_required(&url, &js_args).await;
-            let _ = tx.send(AppMessage::PlaybackAuthProbe {
-                req: Box::new(req),
-                reason,
-            });
-        }));
     }
 
     fn open_cookie_consent_modal(
@@ -1233,13 +1340,18 @@ impl App {
                 self.thumbs_failed.insert(video_id);
             }
             AppMessage::FormatsLoaded {
+                req_id,
                 video_id,
                 result,
                 tried_cookies,
             } => {
                 let is_matching_modal = matches!(
                     &self.modal,
-                    Some(Modal::Resolution { video, .. }) if video.id == video_id
+                    Some(Modal::Resolution {
+                        req_id: active_req_id,
+                        video,
+                        ..
+                    }) if *active_req_id == req_id && video.id == video_id
                 );
 
                 match result {
@@ -1251,8 +1363,11 @@ impl App {
                         if options.len() > 1 {
                             self.format_cache.insert(video_id.clone(), options.clone());
                         }
+                        let prepend_audio = self.config.mode == LaunchMode::Audio;
                         if let Some(Modal::Resolution {
+                            req_id: active_req_id,
                             video,
+                            purpose,
                             loading,
                             used_cookies,
                             options: modal_opts,
@@ -1260,11 +1375,19 @@ impl App {
                             task,
                             ..
                         }) = &mut self.modal
+                            && *active_req_id == req_id
                             && video.id == video_id
                         {
                             *loading = false;
                             *used_cookies = tried_cookies;
-                            *modal_opts = options;
+                            if prepend_audio && *purpose == ResolutionPurpose::Play {
+                                let mut with_audio = Vec::with_capacity(options.len() + 1);
+                                with_audio.push(FormatOption::audio_only());
+                                with_audio.extend(options);
+                                *modal_opts = with_audio;
+                            } else {
+                                *modal_opts = options;
+                            }
                             if *selected >= modal_opts.len() {
                                 *selected = 0;
                             }
@@ -1332,14 +1455,10 @@ impl App {
                         }
                     }
                     FormatFetchResult::Failed { reason } => {
-                        if let Some(Modal::Resolution {
-                            video,
-                            loading,
-                            task,
-                            ..
-                        }) = &mut self.modal
-                            && video.id == video_id
-                        {
+                        if !is_matching_modal {
+                            return;
+                        }
+                        if let Some(Modal::Resolution { loading, task, .. }) = &mut self.modal {
                             *loading = false;
                             *task = None;
                         }
@@ -1385,75 +1504,76 @@ impl App {
                 }
             }
             AppMessage::Download { download_id, event } => {
-                let mut dl_cookie_retry: Option<(Video, DownloadKind, CookieSource)> = None;
-                let mut dl_cookie_prompt: Option<(Video, DownloadKind, String, Option<String>)> =
-                    None;
+                let mut dl_cookie_retry: Option<(usize, Video, DownloadKind, CookieSource)> = None;
+                let mut dl_cookie_prompt: Option<(
+                    usize,
+                    Video,
+                    DownloadKind,
+                    String,
+                    Option<String>,
+                )> = None;
+                let mut bg_toast: Option<(ToastKind, String, u64)> = None;
+                let modal_open = matches!(self.modal, Some(Modal::Download { .. }));
+                let dl_dir = self.config.display_download_dir();
+                let cookies_disabled = self.config.cookies_disabled;
+                let smart_cookie = self.effective_smart_cookie();
 
-                if let Some(Modal::Download {
-                    download_id: active_id,
-                    video,
-                    kind,
-                    used_cookies,
-                    stage,
-                    cancelling,
-                    finished_msg,
-                    last_error,
-                    cancel_tx,
-                    task,
-                }) = &mut self.modal
-                    && *active_id == download_id
-                {
-                    let is_audio = matches!(kind, DownloadKind::AudioMp3);
-                    let dl_dir = self.config.display_download_dir();
+                if let Some(pos) = self.downloads.iter().position(|j| j.id == download_id) {
+                    let job = &mut self.downloads[pos];
+                    let is_audio = matches!(job.kind, DownloadKind::AudioMp3);
                     match event {
                         DownloadEvent::Progress(s) => {
-                            *stage = s;
+                            job.stage = s;
                         }
                         DownloadEvent::ErrorLine(e) => {
                             // Preserve an earlier cookie-decryption warning so downstream age-gate errors don't mask it
                             let keep_existing =
-                                last_error.as_deref().is_some_and(is_cookie_read_error)
+                                job.last_error.as_deref().is_some_and(is_cookie_read_error)
                                     && !is_cookie_read_error(&e);
                             if !keep_existing {
-                                *last_error = Some(e);
+                                job.last_error = Some(e);
                             }
                         }
-                        DownloadEvent::Finished { exit_code } => {
-                            *cancel_tx = None;
-                            *task = None;
-                            *cancelling = false;
+                        DownloadEvent::Finished {
+                            exit_code,
+                            saved_name,
+                        } => {
+                            job.cancel_tx = None;
+                            job.task = None;
+                            job.cancelling = false;
                             if exit_code == 0 {
-                                let label = if is_audio {
-                                    format!("Audio download complete → {dl_dir}")
-                                } else {
-                                    format!("Download complete → {dl_dir}")
+                                let label = match (is_audio, saved_name) {
+                                    (true, Some(name)) => format!("Saved: {name} → {dl_dir}"),
+                                    (false, Some(name)) => format!("Saved: {name} → {dl_dir}"),
+                                    (true, None) => format!("Audio download complete → {dl_dir}"),
+                                    (false, None) => format!("Download complete → {dl_dir}"),
                                 };
-                                *finished_msg = Some((ToastKind::Ok, label));
+                                job.finished_msg = Some((ToastKind::Ok, label.clone()));
+                                if !modal_open {
+                                    self.downloads_unseen_done = true;
+                                    bg_toast = Some((ToastKind::Ok, label, 4));
+                                }
                             } else {
-                                let err_str = last_error.as_deref().unwrap_or("");
-                                if !self.config.cookies_disabled
-                                    && used_cookies.is_none()
+                                let err_str = job.last_error.as_deref().unwrap_or("");
+                                if !cookies_disabled
+                                    && job.used_cookies.is_none()
                                     && is_auth_required_error(err_str)
                                 {
-                                    self.auth_required_videos.insert(video.id.clone());
-                                    if let Some(src) =
-                                        self.config.explicit_cookies.clone().or_else(|| {
-                                            self.session_cookie_source
-                                                .clone()
-                                                .or_else(|| self.saved_cookie_source.clone())
-                                        })
-                                    {
-                                        dl_cookie_retry = Some((video.clone(), kind.clone(), src));
+                                    self.auth_required_videos.insert(job.video.id.clone());
+                                    if let Some(src) = smart_cookie {
+                                        dl_cookie_retry =
+                                            Some((pos, job.video.clone(), job.kind.clone(), src));
                                     } else {
                                         dl_cookie_prompt = Some((
-                                            video.clone(),
-                                            kind.clone(),
+                                            pos,
+                                            job.video.clone(),
+                                            job.kind.clone(),
                                             summarize_auth_error(err_str),
                                             None,
                                         ));
                                     }
-                                } else if !self.config.cookies_disabled
-                                    && let Some(tried) = used_cookies.clone()
+                                } else if !cookies_disabled
+                                    && let Some(tried) = job.used_cookies.clone()
                                     && (is_cookie_read_error(err_str)
                                         || is_auth_required_error(err_str))
                                 {
@@ -1466,8 +1586,9 @@ impl App {
                                         )
                                     };
                                     dl_cookie_prompt = Some((
-                                        video.clone(),
-                                        kind.clone(),
+                                        pos,
+                                        job.video.clone(),
+                                        job.kind.clone(),
                                         "This video requires signed-in browser cookies."
                                             .to_string(),
                                         Some(note),
@@ -1478,46 +1599,109 @@ impl App {
                                     } else {
                                         format!("Download failed (exit: {exit_code}).")
                                     };
-                                    *finished_msg = Some((ToastKind::Err, label));
+                                    job.finished_msg = Some((ToastKind::Err, label));
+                                    if !modal_open {
+                                        self.downloads_unseen_done = true;
+                                        bg_toast = Some((
+                                            ToastKind::Err,
+                                            format!(
+                                                "Download failed: {} (Ctrl+T for details)",
+                                                job.video.title
+                                            ),
+                                            5,
+                                        ));
+                                    }
                                 }
                             }
                         }
                         DownloadEvent::Cancelled => {
-                            *cancel_tx = None;
-                            *task = None;
-                            *cancelling = false;
+                            job.cancel_tx = None;
+                            job.task = None;
+                            job.cancelling = false;
                             let label = if is_audio {
                                 "Audio download cancelled. Partial files removed.".to_string()
                             } else {
                                 "Download cancelled. Partial files removed.".to_string()
                             };
-                            *finished_msg = Some((ToastKind::Warn, label));
+                            job.finished_msg = Some((ToastKind::Warn, label.clone()));
+                            if !modal_open {
+                                bg_toast = Some((ToastKind::Warn, label, 3));
+                            }
                         }
                         DownloadEvent::SpawnFailed(e) => {
-                            *cancel_tx = None;
-                            *task = None;
-                            *cancelling = false;
-                            *finished_msg = Some((ToastKind::Err, e));
+                            job.cancel_tx = None;
+                            job.task = None;
+                            job.cancelling = false;
+                            job.finished_msg = Some((ToastKind::Err, e.clone()));
+                            if !modal_open {
+                                self.downloads_unseen_done = true;
+                                bg_toast = Some((ToastKind::Err, e, 4));
+                            }
                         }
                     }
                 }
 
-                if let Some((video, kind, src)) = dl_cookie_retry {
+                if let Some((pos, video, kind, src)) = dl_cookie_retry {
+                    if pos < self.downloads.len() {
+                        self.downloads.remove(pos);
+                    }
                     let lbl = src.display_label();
-                    self.start_download_with_cookies(video, kind, Some(src));
+                    self.start_download_with_cookies(video, kind, Some(src), modal_open);
                     self.set_toast(
                         ToastKind::Info,
                         format!("Age-restricted — retrying download with {lbl} cookies..."),
                         3,
                     );
-                } else if let Some((video, kind, reason, error_note)) = dl_cookie_prompt {
-                    self.open_cookie_consent_modal(
-                        PendingCookieAction::Download { video, kind },
-                        reason,
-                        error_note,
-                    );
+                } else if let Some((pos, video, kind, reason, error_note)) = dl_cookie_prompt {
+                    if self.modal.is_none() || modal_open {
+                        if pos < self.downloads.len() {
+                            self.downloads.remove(pos);
+                        }
+                        self.open_cookie_consent_modal(
+                            PendingCookieAction::Download { video, kind },
+                            reason,
+                            error_note,
+                        );
+                    } else if let Some(job) = self.downloads.get_mut(pos) {
+                        let title = job.video.title.clone();
+                        job.finished_msg = Some((
+                            ToastKind::Err,
+                            "Requires browser cookies — retry download from Browse.".to_string(),
+                        ));
+                        self.downloads_unseen_done = true;
+                        self.set_toast(
+                            ToastKind::Warn,
+                            format!("Download needs cookies: {title} (Ctrl+T)"),
+                            4,
+                        );
+                    }
+                } else if let Some((kind, msg, secs)) = bg_toast {
+                    self.set_toast(kind, msg, secs);
+                }
+
+                // Keep ConfirmQuitDownloads count fresh (or auto-dismiss once all downloads finish)
+                if matches!(self.modal, Some(Modal::ConfirmQuitDownloads { .. })) {
+                    let live = self.active_download_count();
+                    if live == 0 {
+                        self.modal = None;
+                    } else if let Some(Modal::ConfirmQuitDownloads { active_count }) =
+                        &mut self.modal
+                    {
+                        *active_count = live;
+                    }
                 }
             }
+            AppMessage::ClipboardDone(res) => match res {
+                Ok("OSC 52") => {
+                    self.set_toast(ToastKind::Ok, "URL copied via OSC 52.", 2);
+                }
+                Ok(_) => {
+                    self.set_toast(ToastKind::Ok, "URL copied to clipboard.", 2);
+                }
+                Err(e) => {
+                    self.set_toast(ToastKind::Err, e, 3);
+                }
+            },
         }
     }
 
@@ -1780,6 +1964,43 @@ impl App {
         }
     }
 
+    /// Handle terminal Bracketed Paste atomically so pasting URLs with trailing newlines
+    /// or leading `?` never auto-submits or accidentally triggers modal shortcuts.
+    pub fn handle_paste(&mut self, raw: &str) -> bool {
+        if self.modal.is_some() || (self.screen == Screen::Search && self.is_searching) {
+            return false;
+        }
+        let mut cleaned = sanitize_text(raw);
+        // Strip matching shell/markdown wrappers around pasted URLs (`<url>`, `"url"`, `'url'`)
+        if cleaned.len() >= 2
+            && ((cleaned.starts_with('<') && cleaned.ends_with('>'))
+                || (cleaned.starts_with('"') && cleaned.ends_with('"'))
+                || (cleaned.starts_with('\'') && cleaned.ends_with('\'')))
+        {
+            cleaned = cleaned[1..cleaned.len() - 1].trim().to_string();
+        }
+        if cleaned.is_empty() {
+            return false;
+        }
+        match self.screen {
+            Screen::Search => {
+                let byte_idx = char_to_byte_idx(&self.search_input, self.search_cursor);
+                self.search_input.insert_str(byte_idx, &cleaned);
+                self.search_cursor += cleaned.chars().count();
+                self.hist_idx = None;
+                self.hist_scroll_offset = 0;
+                self.search_error = None;
+                true
+            }
+            Screen::Browse => {
+                self.filter_input.push_str(&cleaned);
+                self.rebuild_filtered(None);
+                self.thumbs_dirty = true;
+                true
+            }
+        }
+    }
+
     pub fn sort_label(&self) -> &'static str {
         match self.sort_mode {
             SortMode::Relevance => match &self.browse_source {
@@ -1834,6 +2055,26 @@ impl App {
                 }
                 _ => return false,
             },
+            Some(Modal::Download { selected }) => {
+                let len = self.downloads.len();
+                match mouse.kind {
+                    MouseEventKind::ScrollDown => {
+                        if *selected + 1 < len {
+                            *selected += 1;
+                            return true;
+                        }
+                        return false;
+                    }
+                    MouseEventKind::ScrollUp => {
+                        if *selected > 0 {
+                            *selected -= 1;
+                            return true;
+                        }
+                        return false;
+                    }
+                    _ => return false,
+                }
+            }
             Some(Modal::Help { scroll }) => match mouse.kind {
                 MouseEventKind::ScrollDown => {
                     let next = (*scroll + 2).min(self.help_max_scroll);
@@ -1855,6 +2096,14 @@ impl App {
             },
             Some(_) => return false,
             None => {}
+        }
+
+        // Clicking the top-bar Progress Pill opens the Downloads manager directly
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && rect_contains(areas.download_pill_area, mouse.column, mouse.row)
+        {
+            self.open_downloads_modal();
+            return true;
         }
 
         match self.screen {
@@ -1895,6 +2144,7 @@ impl App {
                             self.selected = idx;
                             self.adjust_scroll();
                             self.thumbs_dirty = true;
+                            self.maybe_trigger_auto_load_more();
                         }
                         if is_double {
                             self.last_browse_click = None;
@@ -1914,8 +2164,20 @@ impl App {
             return false;
         }
         match mouse.kind {
-            MouseEventKind::ScrollDown => self.step_history_down(),
-            MouseEventKind::ScrollUp => self.step_history_up(),
+            MouseEventKind::ScrollDown => {
+                if rect_contains(history_area, mouse.column, mouse.row) {
+                    self.step_history_down()
+                } else {
+                    false
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if rect_contains(history_area, mouse.column, mouse.row) {
+                    self.step_history_up()
+                } else {
+                    false
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 if rect_contains(history_area, mouse.column, mouse.row) {
                     let vis = self.visible_history();
@@ -2057,6 +2319,8 @@ impl App {
                 if let Some(handle) = self.search_task.take() {
                     handle.abort();
                 }
+                // Invalidate any result already pushed into `app_rx` just before abort
+                self.search_id = self.search_id.wrapping_add(1);
                 self.is_searching = false;
                 self.set_toast(ToastKind::Warn, "Search cancelled.", 2);
             }
@@ -2078,12 +2342,15 @@ impl App {
             KeyCode::Char('h') if ctrl => {
                 self.open_watch_history();
             }
+            KeyCode::Char('t') if ctrl => {
+                self.open_downloads_modal();
+            }
             KeyCode::Char('c') if ctrl => {
-                self.should_quit = true;
+                self.request_quit();
             }
             KeyCode::Char('d') if ctrl => {
                 if self.search_input.is_empty() {
-                    self.should_quit = true;
+                    self.request_quit();
                 } else {
                     self.search_input.clear();
                     self.search_cursor = 0;
@@ -2115,13 +2382,18 @@ impl App {
                     self.screen = Screen::Browse;
                     self.thumbs_dirty = true;
                 } else {
-                    self.should_quit = true;
+                    self.request_quit();
                 }
             }
             KeyCode::Enter => {
                 let q = self.search_input.trim().to_string();
                 if q.is_empty() {
-                    self.should_quit = true;
+                    if !self.videos.is_empty() {
+                        self.screen = Screen::Browse;
+                        self.thumbs_dirty = true;
+                    } else {
+                        self.request_quit();
+                    }
                 } else {
                     self.start_search(q);
                 }
@@ -2288,6 +2560,9 @@ impl App {
             KeyCode::Char('h') if ctrl => {
                 self.open_watch_history();
             }
+            KeyCode::Char('t') if ctrl => {
+                self.open_downloads_modal();
+            }
             KeyCode::Char('x') if ctrl && self.browse_source == BrowseSource::WatchHistory => {
                 self.delete_selected_watch_history();
             }
@@ -2300,7 +2575,7 @@ impl App {
                 }
             }
             KeyCode::Char('c') if ctrl => {
-                self.should_quit = true;
+                self.request_quit();
             }
             KeyCode::Esc => {
                 if !self.filter_input.is_empty() {
@@ -2360,14 +2635,17 @@ impl App {
                     self.selected = self.filtered.len() - 1;
                     self.adjust_scroll();
                     self.thumbs_dirty = true;
+                    self.maybe_trigger_auto_load_more();
                 }
             }
             KeyCode::Char('y') if ctrl => {
                 if let Some(video) = self.selected_video().cloned() {
-                    match copy_to_clipboard(&video.url) {
-                        Ok(_) => self.set_toast(ToastKind::Ok, "URL copied to clipboard.", 2),
-                        Err(e) => self.set_toast(ToastKind::Err, e, 3),
-                    }
+                    let url = video.url;
+                    let tx = self.tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let res = copy_to_clipboard(&url);
+                        let _ = tx.send(AppMessage::ClipboardDone(res));
+                    });
                 }
             }
             KeyCode::Char('d') if ctrl => {
@@ -2393,15 +2671,27 @@ impl App {
             }
             KeyCode::Char('w') if ctrl => {
                 if !self.filter_input.is_empty() {
+                    let keep_id = self.selected_video().map(|v| v.id.clone());
                     let mut c = self.filter_input.chars().count();
                     delete_prev_word(&mut self.filter_input, &mut c);
-                    self.rebuild_filtered(None);
+                    let preserve = if self.filter_input.is_empty() {
+                        keep_id.as_deref()
+                    } else {
+                        None
+                    };
+                    self.rebuild_filtered(preserve);
                     self.thumbs_dirty = true;
                 }
             }
             KeyCode::Backspace => {
+                let keep_id = self.selected_video().map(|v| v.id.clone());
                 if self.filter_input.pop().is_some() {
-                    self.rebuild_filtered(None);
+                    let preserve = if self.filter_input.is_empty() {
+                        keep_id.as_deref()
+                    } else {
+                        None
+                    };
+                    self.rebuild_filtered(preserve);
                     self.thumbs_dirty = true;
                 }
             }
@@ -2422,9 +2712,23 @@ impl App {
         let mut launch_play: Option<PlaybackRequest> = None;
         let mut confirm_clear_history = false;
         let mut confirm_clear_watch_history = false;
+        let mut confirm_quit = false;
+        let mut open_downloads = false;
+        let mut dl_cancel_or_remove: Option<usize> = None;
+        let mut dl_clear_finished = false;
+        let mut dl_background_toast = false;
         let mut approve_cookie: Option<(PendingCookieAction, CookieSource, bool)> = None;
         let mut forget_saved_cookie = false;
         let help_max = self.help_max_scroll;
+        let downloads_len = self.downloads.len();
+        let has_active_dl = self.has_active_downloads();
+        let selected_dl_active = match self.modal {
+            Some(Modal::Download { selected }) => self
+                .downloads
+                .get(selected.min(downloads_len.saturating_sub(1)))
+                .is_some_and(DownloadJob::is_active),
+            _ => false,
+        };
 
         if let Some(modal) = &mut self.modal {
             match modal {
@@ -2440,7 +2744,13 @@ impl App {
                     task,
                     ..
                 } => match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => {
+                    KeyCode::Esc => {
+                        if let Some(h) = task.take() {
+                            h.abort();
+                        }
+                        close_modal = true;
+                    }
+                    KeyCode::Char('q') if !ctrl => {
                         if let Some(h) = task.take() {
                             h.abort();
                         }
@@ -2459,7 +2769,12 @@ impl App {
                     {
                         *resume_enabled = !*resume_enabled;
                     }
-                    KeyCode::Up | KeyCode::Char('k') => {
+                    KeyCode::Up => {
+                        if !options.is_empty() {
+                            *selected = selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Char('k') if !ctrl => {
                         if !options.is_empty() {
                             *selected = selected.saturating_sub(1);
                         }
@@ -2469,7 +2784,12 @@ impl App {
                             *selected = selected.saturating_sub(1);
                         }
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
+                    KeyCode::Down => {
+                        if *selected + 1 < options.len() {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Char('j') if !ctrl => {
                         if *selected + 1 < options.len() {
                             *selected += 1;
                         }
@@ -2501,9 +2821,17 @@ impl App {
                                 let start_secs = if *resume_enabled { *resume_secs } else { None };
                                 launch_play = Some(PlaybackRequest {
                                     video: video.clone(),
-                                    audio_only: false,
-                                    format: Some(chosen.ytdl_format),
-                                    format_label: Some(chosen.label),
+                                    audio_only: chosen.audio_only,
+                                    format: if chosen.audio_only {
+                                        None
+                                    } else {
+                                        Some(chosen.ytdl_format)
+                                    },
+                                    format_label: if chosen.audio_only {
+                                        None
+                                    } else {
+                                        Some(chosen.label)
+                                    },
                                     cookie_source: cookie_src,
                                     start_secs,
                                     from_url_timestamp: *from_url_timestamp && *resume_enabled,
@@ -2524,26 +2852,80 @@ impl App {
                     }
                     _ => {}
                 },
-                Modal::Download {
-                    cancelling,
-                    finished_msg,
-                    cancel_tx,
-                    ..
-                } => {
-                    if finished_msg.is_some() {
-                        if matches!(
-                            key.code,
-                            KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ') | KeyCode::Char('q')
-                        ) || (ctrl && key.code == KeyCode::Char('c'))
-                        {
+                Modal::Download { selected } => {
+                    if downloads_len > 0 && *selected >= downloads_len {
+                        *selected = downloads_len - 1;
+                    }
+                    match key.code {
+                        KeyCode::Esc => {
+                            close_modal = true;
+                            if has_active_dl {
+                                dl_background_toast = true;
+                            }
+                        }
+                        KeyCode::Char('b' | 'B' | 'q' | 'Q') if !ctrl => {
+                            close_modal = true;
+                            if has_active_dl {
+                                dl_background_toast = true;
+                            }
+                        }
+                        KeyCode::Char('t') if ctrl => {
+                            close_modal = true;
+                            if has_active_dl {
+                                dl_background_toast = true;
+                            }
+                        }
+                        KeyCode::Enter | KeyCode::Char(' ') if !has_active_dl => {
                             close_modal = true;
                         }
-                    } else if (matches!(key.code, KeyCode::Esc)
-                        || (ctrl && key.code == KeyCode::Char('c')))
-                        && let Some(tx) = cancel_tx.take()
-                    {
-                        *cancelling = true;
-                        let _ = tx.send(());
+                        KeyCode::Up => {
+                            *selected = selected.saturating_sub(1);
+                        }
+                        KeyCode::Char('k') if !ctrl => {
+                            *selected = selected.saturating_sub(1);
+                        }
+                        KeyCode::Char('p') if ctrl => {
+                            *selected = selected.saturating_sub(1);
+                        }
+                        KeyCode::Down => {
+                            if *selected + 1 < downloads_len {
+                                *selected += 1;
+                            }
+                        }
+                        KeyCode::Char('j') if !ctrl => {
+                            if *selected + 1 < downloads_len {
+                                *selected += 1;
+                            }
+                        }
+                        KeyCode::Char('n') if ctrl => {
+                            if *selected + 1 < downloads_len {
+                                *selected += 1;
+                            }
+                        }
+                        KeyCode::Home => {
+                            *selected = 0;
+                        }
+                        KeyCode::End => {
+                            if downloads_len > 0 {
+                                *selected = downloads_len - 1;
+                            }
+                        }
+                        KeyCode::Char('x' | 'X') if !ctrl => {
+                            if downloads_len > 0 {
+                                dl_cancel_or_remove = Some(*selected);
+                            }
+                        }
+                        KeyCode::Char('c') if ctrl => {
+                            if downloads_len > 0 && selected_dl_active {
+                                dl_cancel_or_remove = Some(*selected);
+                            } else {
+                                close_modal = true;
+                            }
+                        }
+                        KeyCode::Char('c' | 'C') if !ctrl => {
+                            dl_clear_finished = true;
+                        }
+                        _ => {}
                     }
                 }
                 Modal::CookieConsent {
@@ -2553,13 +2935,21 @@ impl App {
                     has_saved_pref,
                     ..
                 } => match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => {
+                    KeyCode::Esc => {
+                        close_modal = true;
+                    }
+                    KeyCode::Char('q') if !ctrl => {
                         close_modal = true;
                     }
                     KeyCode::Char('c') if ctrl => {
                         close_modal = true;
                     }
-                    KeyCode::Up | KeyCode::Char('k') => {
+                    KeyCode::Up => {
+                        if !browsers.is_empty() {
+                            *selected = selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Char('k') if !ctrl => {
                         if !browsers.is_empty() {
                             *selected = selected.saturating_sub(1);
                         }
@@ -2569,7 +2959,12 @@ impl App {
                             *selected = selected.saturating_sub(1);
                         }
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
+                    KeyCode::Down => {
+                        if *selected + 1 < browsers.len() {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Char('j') if !ctrl => {
                         if *selected + 1 < browsers.len() {
                             *selected += 1;
                         }
@@ -2608,11 +3003,14 @@ impl App {
                     _ => {}
                 },
                 Modal::ConfirmClearHistory { .. } => match key.code {
-                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    KeyCode::Char('y' | 'Y') if !ctrl => {
                         confirm_clear_history = true;
                         close_modal = true;
                     }
-                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                    KeyCode::Esc => {
+                        close_modal = true;
+                    }
+                    KeyCode::Char('n' | 'N' | 'q') if !ctrl => {
                         close_modal = true;
                     }
                     KeyCode::Char('c') if ctrl => {
@@ -2621,11 +3019,14 @@ impl App {
                     _ => {}
                 },
                 Modal::ConfirmClearWatchHistory { .. } => match key.code {
-                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    KeyCode::Char('y' | 'Y') if !ctrl => {
                         confirm_clear_watch_history = true;
                         close_modal = true;
                     }
-                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                    KeyCode::Esc => {
+                        close_modal = true;
+                    }
+                    KeyCode::Char('n' | 'N' | 'q') if !ctrl => {
                         close_modal = true;
                     }
                     KeyCode::Char('c') if ctrl => {
@@ -2633,23 +3034,49 @@ impl App {
                     }
                     _ => {}
                 },
+                Modal::ConfirmQuitDownloads { .. } => match key.code {
+                    KeyCode::Char('y' | 'Y') if !ctrl => {
+                        confirm_quit = true;
+                        close_modal = true;
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        confirm_quit = true;
+                        close_modal = true;
+                    }
+                    KeyCode::Char('t' | 'T') if !ctrl => {
+                        open_downloads = true;
+                    }
+                    KeyCode::Esc => {
+                        close_modal = true;
+                    }
+                    KeyCode::Char('n' | 'N' | 'q') if !ctrl => {
+                        close_modal = true;
+                    }
+                    _ => {}
+                },
                 Modal::Help { scroll } => match key.code {
-                    KeyCode::Esc
-                    | KeyCode::Char('q' | 'Q' | '?')
-                    | KeyCode::F(1)
-                    | KeyCode::Enter => {
+                    KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter => {
+                        close_modal = true;
+                    }
+                    KeyCode::Char('q' | 'Q' | '?') if !ctrl => {
                         close_modal = true;
                     }
                     KeyCode::Char('c') if ctrl => {
                         close_modal = true;
                     }
-                    KeyCode::Up | KeyCode::Char('k') => {
+                    KeyCode::Up => {
+                        *scroll = scroll.saturating_sub(1);
+                    }
+                    KeyCode::Char('k') if !ctrl => {
                         *scroll = scroll.saturating_sub(1);
                     }
                     KeyCode::Char('p') if ctrl => {
                         *scroll = scroll.saturating_sub(1);
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
+                    KeyCode::Down => {
+                        *scroll = (*scroll + 1).min(help_max);
+                    }
+                    KeyCode::Char('j') if !ctrl => {
                         *scroll = (*scroll + 1).min(help_max);
                     }
                     KeyCode::Char('n') if ctrl => {
@@ -2680,6 +3107,58 @@ impl App {
         }
         if close_modal {
             self.modal = None;
+        }
+        if dl_background_toast {
+            self.set_toast(
+                ToastKind::Info,
+                "Downloading in background — press Ctrl+T to view.",
+                3,
+            );
+        }
+        if let Some(idx) = dl_cancel_or_remove
+            && idx < self.downloads.len()
+        {
+            if self.downloads[idx].is_active() {
+                if let Some(tx) = self.downloads[idx].cancel_tx.take() {
+                    self.downloads[idx].cancelling = true;
+                    let _ = tx.send(());
+                }
+            } else {
+                self.downloads.remove(idx);
+                if self.downloads.is_empty() {
+                    self.modal = None;
+                } else if let Some(Modal::Download { selected }) = &mut self.modal {
+                    *selected = (*selected).min(self.downloads.len() - 1);
+                }
+            }
+        }
+        if dl_clear_finished {
+            let before = self.downloads.len();
+            self.downloads.retain(DownloadJob::is_active);
+            let cleared = before.saturating_sub(self.downloads.len());
+            if self.downloads.is_empty() {
+                self.modal = None;
+            } else if let Some(Modal::Download { selected }) = &mut self.modal {
+                *selected = (*selected).min(self.downloads.len() - 1);
+            }
+            if cleared > 0 {
+                let noun = if cleared == 1 {
+                    "download"
+                } else {
+                    "downloads"
+                };
+                self.set_toast(
+                    ToastKind::Ok,
+                    format!("Cleared {cleared} finished {noun}."),
+                    2,
+                );
+            }
+        }
+        if open_downloads {
+            self.open_downloads_modal();
+        }
+        if confirm_quit {
+            self.should_quit = true;
         }
         if confirm_clear_history {
             let removed = self.history.clear();
@@ -2754,7 +3233,7 @@ impl App {
                     self.pending_playback = Some(req);
                 }
                 PendingCookieAction::Download { video, kind } => {
-                    self.start_download_with_cookies(video, kind, Some(src));
+                    self.start_download_with_cookies(video, kind, Some(src), true);
                 }
             }
         }
@@ -2774,7 +3253,7 @@ impl App {
         }
         if let Some((video, kind, cookie_src)) = launch_download {
             let effective = cookie_src.or_else(|| self.cookie_for_video(&video.id));
-            self.start_download_with_cookies(video, kind, effective);
+            self.start_download_with_cookies(video, kind, effective, true);
         }
     }
 
@@ -2801,15 +3280,18 @@ impl App {
             self.selected = next;
             self.adjust_scroll();
             self.thumbs_dirty = true;
+            self.maybe_trigger_auto_load_more();
+        }
+    }
 
-            if self.filter_input.is_empty()
-                && !self.is_loading_more
-                && self.continuation.is_some()
-                && self.videos.len() < 150
-                && self.selected + 3 >= self.filtered.len()
-            {
-                self.load_more_results(false);
-            }
+    fn maybe_trigger_auto_load_more(&mut self) {
+        if self.filter_input.is_empty()
+            && !self.is_loading_more
+            && self.continuation.is_some()
+            && self.videos.len() < 150
+            && self.selected + 3 >= self.filtered.len()
+        {
+            self.load_more_results(false);
         }
     }
 
@@ -2824,7 +3306,18 @@ impl App {
             (None, false)
         };
         if let Some(cached) = self.format_cache.get(&video.id).cloned() {
+            self.format_req_id = self.format_req_id.wrapping_add(1);
+            let options =
+                if purpose == ResolutionPurpose::Play && self.config.mode == LaunchMode::Audio {
+                    let mut opts = Vec::with_capacity(cached.len() + 1);
+                    opts.push(FormatOption::audio_only());
+                    opts.extend(cached);
+                    opts
+                } else {
+                    cached
+                };
             self.modal = Some(Modal::Resolution {
+                req_id: self.format_req_id,
                 video,
                 purpose,
                 loading: false,
@@ -2833,7 +3326,7 @@ impl App {
                 resume_secs,
                 resume_enabled: resume_secs.is_some(),
                 from_url_timestamp,
-                options: cached,
+                options,
                 selected: 0,
                 task: None,
             });
@@ -2850,6 +3343,8 @@ impl App {
         cookie_source: Option<CookieSource>,
         custom_loading_msg: Option<String>,
     ) {
+        self.format_req_id = self.format_req_id.wrapping_add(1);
+        let req_id = self.format_req_id;
         let (resume_secs, from_url_timestamp) = if purpose == ResolutionPurpose::Play {
             self.resolve_start_secs(&video, false)
         } else {
@@ -2869,13 +3364,22 @@ impl App {
         let task = tokio::spawn(async move {
             let result = fetch_formats(&url, &js_args, tried.as_ref()).await;
             let _ = tx.send(AppMessage::FormatsLoaded {
+                req_id,
                 video_id: vid,
                 result,
                 tried_cookies: tried,
             });
         });
 
+        let initial_options =
+            if purpose == ResolutionPurpose::Play && self.config.mode == LaunchMode::Audio {
+                vec![FormatOption::audio_only(), FormatOption::best_auto()]
+            } else {
+                vec![FormatOption::best_auto()]
+            };
+
         self.modal = Some(Modal::Resolution {
+            req_id,
             video,
             purpose,
             loading: true,
@@ -2884,7 +3388,7 @@ impl App {
             resume_secs,
             resume_enabled: resume_secs.is_some(),
             from_url_timestamp,
-            options: vec![FormatOption::best_auto()],
+            options: initial_options,
             selected: 0,
             task: Some(task),
         });
@@ -2895,7 +3399,7 @@ impl App {
             h.abort();
         }
         let cookie_source = self.cookie_for_video(&video.id);
-        self.start_download_with_cookies(video, kind, cookie_source);
+        self.start_download_with_cookies(video, kind, cookie_source, true);
     }
 
     fn start_download_with_cookies(
@@ -2903,7 +3407,22 @@ impl App {
         video: Video,
         kind: DownloadKind,
         cookie_source: Option<CookieSource>,
+        open_modal: bool,
     ) {
+        // Deduplicate exact active download (same video + same format/MP3)
+        if let Some(existing_idx) = self.downloads.iter().position(|j| {
+            j.is_active() && j.video.id == video.id && same_download_kind(&j.kind, &kind)
+        }) {
+            self.downloads_unseen_done = false;
+            if open_modal {
+                self.modal = Some(Modal::Download {
+                    selected: existing_idx,
+                });
+            }
+            self.set_toast(ToastKind::Info, "Already downloading this item.", 2);
+            return;
+        }
+
         self.download_id = self.download_id.wrapping_add(1);
         let dl_id = self.download_id;
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -2938,17 +3457,39 @@ impl App {
             .await;
         });
 
-        self.modal = Some(Modal::Download {
-            download_id: dl_id,
-            video,
-            kind,
-            used_cookies: cookie_source,
-            stage: DownloadStage::Starting,
-            cancelling: false,
-            finished_msg: None,
-            last_error: None,
-            cancel_tx: Some(cancel_tx),
-            task: Some(task),
+        self.downloads.insert(
+            0,
+            DownloadJob {
+                id: dl_id,
+                video,
+                kind,
+                used_cookies: cookie_source,
+                stage: DownloadStage::Starting,
+                cancelling: false,
+                finished_msg: None,
+                last_error: None,
+                cancel_tx: Some(cancel_tx),
+                task: Some(task),
+            },
+        );
+        self.prune_old_finished_downloads();
+
+        if open_modal {
+            self.downloads_unseen_done = false;
+            self.modal = Some(Modal::Download { selected: 0 });
+        }
+    }
+
+    fn prune_old_finished_downloads(&mut self) {
+        const MAX_FINISHED_DOWNLOADS: usize = 20;
+        let mut finished_seen = 0usize;
+        self.downloads.retain(|j| {
+            if j.is_active() {
+                true
+            } else {
+                finished_seen += 1;
+                finished_seen <= MAX_FINISHED_DOWNLOADS
+            }
         });
     }
 
@@ -2962,30 +3503,41 @@ impl App {
         if let Some(h) = self.probe_task.take() {
             h.abort();
         }
-        if let Some(modal) = &mut self.modal {
-            match modal {
-                Modal::Resolution { task, .. } => {
-                    if let Some(h) = task.take() {
-                        h.abort();
-                    }
-                }
-                Modal::Download {
-                    cancel_tx, task, ..
-                } => {
-                    if let Some(tx) = cancel_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    if let Some(h) = task.take() {
-                        // Wait cleanly for yt-dlp SIGTERM + partial file cleanup before process exit
-                        let _ = tokio::time::timeout(Duration::from_millis(1500), h).await;
-                    }
-                }
-                Modal::CookieConsent { .. }
-                | Modal::ConfirmClearHistory { .. }
-                | Modal::ConfirmClearWatchHistory { .. }
-                | Modal::Help { .. } => {}
+        if let Some(Modal::Resolution { task, .. }) = &mut self.modal
+            && let Some(h) = task.take()
+        {
+            h.abort();
+        }
+
+        // Cleanly terminate ALL active background downloads and wait for partial staging dir cleanup
+        let mut handles: Vec<JoinHandle<()>> = Vec::new();
+        for job in &mut self.downloads {
+            if let Some(tx) = job.cancel_tx.take() {
+                job.cancelling = true;
+                let _ = tx.send(());
+            }
+            if let Some(h) = job.task.take() {
+                handles.push(h);
             }
         }
+        if !handles.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), async move {
+                for h in handles {
+                    let _ = h.await;
+                }
+            })
+            .await;
+        }
+    }
+}
+
+fn same_download_kind(a: &DownloadKind, b: &DownloadKind) -> bool {
+    match (a, b) {
+        (DownloadKind::AudioMp3, DownloadKind::AudioMp3) => true,
+        (DownloadKind::Video { format: fa, .. }, DownloadKind::Video { format: fb, .. }) => {
+            fa == fb
+        }
+        _ => false,
     }
 }
 
@@ -3210,6 +3762,7 @@ mod tests {
 
         // Single-option FormatsLoaded fallback must not poison format_cache
         app.handle_message(AppMessage::FormatsLoaded {
+            req_id: 1,
             video_id: "aaaaaaaaaaa".into(),
             result: FormatFetchResult::Ok(vec![FormatOption::best_auto()]),
             tried_cookies: None,
@@ -3217,6 +3770,7 @@ mod tests {
         assert!(!app.format_cache.contains_key("aaaaaaaaaaa"));
 
         app.handle_message(AppMessage::FormatsLoaded {
+            req_id: 1,
             video_id: "aaaaaaaaaaa".into(),
             result: FormatFetchResult::Ok(vec![
                 FormatOption::best_auto(),
@@ -3251,6 +3805,7 @@ mod tests {
 
         // 1. AuthRequired without saved cookies -> opens Modal::CookieConsent
         app.modal = Some(Modal::Resolution {
+            req_id: 1,
             video: video.clone(),
             purpose: ResolutionPurpose::Play,
             loading: true,
@@ -3264,6 +3819,7 @@ mod tests {
             task: None,
         });
         app.handle_message(AppMessage::FormatsLoaded {
+            req_id: 1,
             video_id: video.id.clone(),
             result: FormatFetchResult::AuthRequired {
                 reason: "Age-restricted".into(),
@@ -3367,6 +3923,7 @@ mod tests {
 
         // 4. If cookies WERE tried and STILL rejected -> reopens CookieConsent with error_note (no infinite loop!)
         app.modal = Some(Modal::Resolution {
+            req_id: 2,
             video: video.clone(),
             purpose: ResolutionPurpose::Play,
             loading: true,
@@ -3380,6 +3937,7 @@ mod tests {
             task: None,
         });
         app.handle_message(AppMessage::FormatsLoaded {
+            req_id: 2,
             video_id: video.id.clone(),
             result: FormatFetchResult::AuthRequired {
                 reason: "Age-restricted".into(),
@@ -3406,6 +3964,7 @@ mod tests {
         // 6. --no-cookies disables prompt and shows error toast instead
         app.config.cookies_disabled = true;
         app.modal = Some(Modal::Resolution {
+            req_id: 3,
             video: video.clone(),
             purpose: ResolutionPurpose::Play,
             loading: true,
@@ -3419,6 +3978,7 @@ mod tests {
             task: None,
         });
         app.handle_message(AppMessage::FormatsLoaded {
+            req_id: 3,
             video_id: video.id.clone(),
             result: FormatFetchResult::AuthRequired {
                 reason: "Age-restricted".into(),
@@ -3621,5 +4181,387 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&wh_path);
         let _ = std::fs::remove_file(tmp.with_extension("cookie_browser"));
+    }
+
+    #[test]
+    fn test_bugfix_regressions_races_cookies_paste_audio_and_modals() {
+        let (mut app, tmp) = make_app_with_history(&[]);
+        let wh_path = tmp.with_extension("watch_history.json");
+        let pref_path = tmp.with_extension("cookie_browser");
+
+        let v1 = Video {
+            id: "11111111111".into(),
+            title: "Alpha Video".into(),
+            channel: "Creator".into(),
+            duration: "10:00".into(),
+            is_live: false,
+            view_count: Some(500),
+            views_display: "500".into(),
+            age_display: "2 weeks ago".into(),
+            upload_ts: Some(1_700_000_000),
+            thumb_url: None,
+            url: "https://www.youtube.com/watch?v=11111111111".into(),
+            relevance_rank: 0,
+        };
+        let v2 = Video {
+            id: "22222222222".into(),
+            title: "Beta Video".into(),
+            channel: "Creator".into(),
+            duration: "12:00".into(),
+            is_live: false,
+            view_count: Some(800),
+            views_display: "800".into(),
+            age_display: "1 week ago".into(),
+            upload_ts: Some(1_701_000_000),
+            thumb_url: None,
+            url: "https://www.youtube.com/watch?v=22222222222".into(),
+            relevance_rank: 1,
+        };
+
+        // 1. open_watch_history() bumps search_id so stale SearchPageLoaded cannot pollute Watch History
+        app.watch_history
+            .record_playback(&v1, Some(120.0), Some(600.0), false);
+        app.search_id = 5;
+        app.open_watch_history();
+        assert_ne!(app.search_id, 5);
+        app.handle_message(AppMessage::SearchPageLoaded {
+            search_id: 5,
+            query: None,
+            videos: vec![v2.clone()],
+            continuation: Some(Continuation::Search {
+                query: "stale".into(),
+                token: "TOK".into(),
+            }),
+            is_first_page: false,
+            more_auto_pages: false,
+        });
+        assert_eq!(app.videos.len(), 1);
+        assert!(app.continuation.is_none());
+
+        // 2. Cancelling active search bumps search_id so stale DirectVideoLoaded cannot hijack or play
+        app.screen = Screen::Search;
+        app.is_searching = true;
+        let pre_cancel_id = app.search_id;
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.is_searching);
+        assert_ne!(app.search_id, pre_cancel_id);
+        app.handle_message(AppMessage::DirectVideoLoaded {
+            search_id: pre_cancel_id,
+            video: Box::new(v2.clone()),
+            start_secs: None,
+        });
+        assert_eq!(app.screen, Screen::Search);
+        assert!(app.pending_playback.is_none());
+
+        // 3. Stale FormatsLoaded(Failed) must NOT trigger toast or mutate unrelated modal
+        app.toast = None;
+        app.modal = None;
+        app.handle_message(AppMessage::FormatsLoaded {
+            req_id: 999,
+            video_id: v1.id.clone(),
+            result: FormatFetchResult::Failed {
+                reason: "stale failure".into(),
+            },
+            tried_cookies: None,
+        });
+        assert!(app.toast.is_none());
+
+        // 4. Session cookie override takes precedence over broken explicit_cookies
+        app.config.explicit_cookies = Some(CookieSource::from_browser_spec("chrome"));
+        app.session_cookie_source = Some(CookieSource::from_browser_spec("firefox"));
+        assert_eq!(
+            app.effective_smart_cookie(),
+            Some(CookieSource::from_browser_spec("firefox"))
+        );
+        assert_eq!(
+            app.cookie_for_video(&v1.id),
+            Some(CookieSource::from_browser_spec("firefox"))
+        );
+        app.config.explicit_cookies = None;
+        app.session_cookie_source = None;
+
+        // 5. on_mpv_exit: unplayed exit 0 does NOT pollute Watch History; exit 1 shows error toast;
+        //    exit 2 with tried cookie opens CookieConsent instead of dead-ending
+        let base_req = PlaybackRequest {
+            video: v2.clone(),
+            audio_only: true,
+            format: None,
+            format_label: None,
+            cookie_source: None,
+            start_secs: None,
+            from_url_timestamp: false,
+        };
+        app.on_mpv_exit(
+            base_req.clone(),
+            PlaybackOutcome {
+                exit_code: Some(0),
+                position_secs: None,
+                duration_secs: None,
+                eof: false,
+                played: false,
+            },
+        );
+        assert!(
+            app.watch_history.status(&v2.id).is_none(),
+            "closing mpv during buffering must not insert unplayed video into Watch History"
+        );
+
+        app.on_mpv_exit(
+            base_req.clone(),
+            PlaybackOutcome {
+                exit_code: Some(1),
+                position_secs: None,
+                duration_secs: None,
+                eof: false,
+                played: false,
+            },
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.kind == ToastKind::Err && t.message.contains("exit 1"))
+        );
+
+        let mut req_with_cookie = base_req;
+        req_with_cookie.cookie_source = Some(CookieSource::from_browser_spec("brave"));
+        app.on_mpv_exit(
+            req_with_cookie,
+            PlaybackOutcome {
+                exit_code: Some(2),
+                position_secs: None,
+                duration_secs: None,
+                eof: false,
+                played: false,
+            },
+        );
+        assert!(matches!(
+            app.modal,
+            Some(Modal::CookieConsent {
+                error_note: Some(_),
+                ..
+            })
+        ));
+        app.modal = None;
+
+        // 6. Bracketed paste strips newlines/wrappers and never triggers '?' Help or auto-submit
+        app.screen = Screen::Search;
+        app.search_input.clear();
+        app.search_cursor = 0;
+        assert!(app.handle_paste("?https://youtu.be/11111111111\n"));
+        assert!(app.modal.is_none());
+        assert!(!app.is_searching);
+        assert_eq!(app.search_input, "?https://youtu.be/11111111111");
+
+        app.search_input.clear();
+        app.search_cursor = 0;
+        assert!(app.handle_paste("<https://youtu.be/11111111111>\r\n"));
+        assert_eq!(app.search_input, "https://youtu.be/11111111111");
+
+        // 7. Empty Enter on Search returns to Browse when results exist instead of quitting
+        app.search_input.clear();
+        app.search_cursor = 0;
+        app.videos = vec![v1.clone(), v2.clone()];
+        app.rebuild_filtered(None);
+        app.should_quit = false;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.should_quit);
+        assert_eq!(app.screen, Screen::Browse);
+
+        // 8. Clearing filter via Backspace preserves selected video (consistent with Esc / Ctrl+U)
+        app.filter_input = "b".into();
+        app.rebuild_filtered(None);
+        assert_eq!(app.selected_video().unwrap().id, "22222222222");
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(app.filter_input.is_empty());
+        assert_eq!(app.selected_video().unwrap().id, "22222222222");
+
+        // 9. ConfirmClearWatchHistory requires bare 'y'/'Y', rejecting Enter and Ctrl+Y
+        app.modal = Some(Modal::ConfirmClearWatchHistory { count: 1 });
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.modal.is_some());
+        assert!(!app.watch_history.is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(app.modal.is_some());
+        assert!(!app.watch_history.is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+
+        // 10. --audio mode Ctrl+R opens picker with Audio-only option + [0] restart from 0:00
+        app.config.mode = LaunchMode::Audio;
+        app.videos = vec![v1.clone()];
+        app.rebuild_filtered(None);
+        app.format_cache
+            .insert(v1.id.clone(), vec![FormatOption::best_auto()]);
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(matches!(app.modal, Some(Modal::Resolution { .. })));
+        app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let audio_restart = app.pending_playback.take().expect("audio restart playback");
+        assert!(audio_restart.audio_only);
+        assert_eq!(audio_restart.start_secs, None);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&wh_path);
+        let _ = std::fs::remove_file(&pref_path);
+    }
+
+    #[test]
+    fn test_background_downloads_progress_pill_multi_queue_and_quit_guard() {
+        let (mut app, tmp) = make_app_with_history(&[]);
+        let wh_path = tmp.with_extension("watch_history.json");
+        let pref_path = tmp.with_extension("cookie_browser");
+
+        let v1 = Video {
+            id: "11111111111".into(),
+            title: "First Background Video".into(),
+            channel: "Creator".into(),
+            duration: "10:00".into(),
+            is_live: false,
+            view_count: Some(500),
+            views_display: "500".into(),
+            age_display: "2 weeks ago".into(),
+            upload_ts: Some(1_700_000_000),
+            thumb_url: None,
+            url: "https://www.youtube.com/watch?v=11111111111".into(),
+            relevance_rank: 0,
+        };
+        let v2 = Video {
+            id: "22222222222".into(),
+            title: "Second Audio Track".into(),
+            channel: "Creator".into(),
+            duration: "4:00".into(),
+            is_live: false,
+            view_count: Some(900),
+            views_display: "900".into(),
+            age_display: "1 week ago".into(),
+            upload_ts: Some(1_701_000_000),
+            thumb_url: None,
+            url: "https://www.youtube.com/watch?v=22222222222".into(),
+            relevance_rank: 1,
+        };
+
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+        app.downloads.push(DownloadJob {
+            id: 10,
+            video: v2.clone(),
+            kind: DownloadKind::AudioMp3,
+            used_cookies: None,
+            stage: DownloadStage::Starting,
+            cancelling: false,
+            finished_msg: None,
+            last_error: None,
+            cancel_tx: Some(tx2),
+            task: None,
+        });
+        app.downloads.push(DownloadJob {
+            id: 9,
+            video: v1.clone(),
+            kind: DownloadKind::Video {
+                format: "best".into(),
+                label: "1080p  · Full HD".into(),
+            },
+            used_cookies: None,
+            stage: DownloadStage::Starting,
+            cancelling: false,
+            finished_msg: None,
+            last_error: None,
+            cancel_tx: Some(tx1),
+            task: None,
+        });
+        app.screen = Screen::Browse;
+        app.videos = vec![v1, v2];
+        app.rebuild_filtered(None);
+        app.modal = Some(Modal::Download { selected: 0 });
+
+        // 1. Esc hides active downloads to background instead of cancelling them
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        assert_eq!(app.active_download_count(), 2);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.message.contains("background"))
+        );
+
+        // 2. Independent background progress updates & completion toast while modal is closed
+        app.handle_message(AppMessage::Download {
+            download_id: 9,
+            event: DownloadEvent::Progress(DownloadStage::Downloading {
+                percent: 45.0,
+                speed: "8.0MiB/s".into(),
+                eta: "00:15".into(),
+            }),
+        });
+        app.handle_message(AppMessage::Download {
+            download_id: 10,
+            event: DownloadEvent::Finished {
+                exit_code: 0,
+                saved_name: Some("Second Audio Track.mp3".into()),
+            },
+        });
+        assert_eq!(app.active_download_count(), 1);
+        assert!(app.downloads_unseen_done);
+        assert!(app.toast.as_ref().is_some_and(
+            |t| t.kind == ToastKind::Ok && t.message.contains("Second Audio Track.mp3")
+        ));
+
+        // 3. Clicking the top-bar Progress Pill opens Downloads modal & clears unseen flag
+        let areas = RenderAreas {
+            list_area: Rect::default(),
+            history_area: Rect::default(),
+            download_pill_area: Rect::new(50, 0, 18, 1),
+        };
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 55,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(app.handle_mouse(click, &areas));
+        assert!(matches!(app.modal, Some(Modal::Download { selected: 0 })));
+        assert!(!app.downloads_unseen_done);
+
+        // 4. 'C' clears finished downloads while keeping the active job running
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.downloads.len(), 1);
+        assert_eq!(app.downloads[0].id, 9);
+
+        // 5. 'B' sends back to background; Ctrl+C triggers ConfirmQuitDownloads guard
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!app.should_quit);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ConfirmQuitDownloads { active_count: 1 })
+        ));
+
+        // 'T' jumps from ConfirmQuitDownloads straight to Downloads manager
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Some(Modal::Download { selected: 0 })));
+
+        // 'X' cancels the active download cleanly
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(app.downloads[0].cancelling);
+        assert!(rx1.try_recv().is_ok());
+
+        // ConfirmQuitDownloads auto-dismisses cleanly if the last active download finishes
+        app.modal = Some(Modal::ConfirmQuitDownloads { active_count: 1 });
+        app.handle_message(AppMessage::Download {
+            download_id: 9,
+            event: DownloadEvent::Cancelled,
+        });
+        assert!(app.modal.is_none());
+
+        // ConfirmQuitDownloads 'Y' confirms exit when active downloads exist
+        app.modal = Some(Modal::ConfirmQuitDownloads { active_count: 1 });
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(app.should_quit);
+        assert!(app.modal.is_none());
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&wh_path);
+        let _ = std::fs::remove_file(&pref_path);
     }
 }

@@ -5,6 +5,23 @@ All notable changes to `yfyt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-07
+
+### Added
+- **Background Downloads & Progress Pill**:
+  - Downloads now run as independent managed jobs (`DownloadJob`), allowing multiple concurrent MKV video (`Ctrl+D`) and MP3 audio (`Ctrl+A`) downloads while continuing to browse or play videos in `mpv`.
+  - Press `Esc` or `B` inside the Downloads modal to minimize active transfers to the background, and track live progress from the clickable top-bar **Progress Pill** (`⠋ ↓ 62% · 12.4MiB/s [Ctrl+T]`, adapting smoothly down to 80-column terminals) with completion/error toasts.
+  - Press `Ctrl+T` (or click the Progress Pill) anytime to open the Downloads manager (`↑/↓` select, `X`/`Ctrl+C` cancel active or remove finished, `C` clear finished), with automatic duplicate active-download detection and a live **Active Downloads** confirmation guard if you attempt to quit while transfers are running.
+- **Bracketed Paste Support**: Enables terminal `EnableBracketedPaste` / `DisableBracketedPaste` so pasting URLs containing newlines, `<...>` wrappers, or leading `?` inserts atomically without auto-submitting or opening Help.
+- **Metadata Icon Fallback & CLI Override Flags**: Added `icons = "auto" | "nerd" | "plain"` in `config.toml` (auto-falling back to plain Unicode on macOS `Apple_Terminal` and Linux TTY) plus `--plain-icons`, `--nerd-icons`, `--video`, `--resume`, and `--no-ytdlp` CLI flags.
+
+### Fixed
+- **Safe Isolated Download Staging & Collision Disambiguation**: Each download now stages temporary files in a unique `.yfyt-dl-<pid>-<seq>/` directory inside `download_dir`, guaranteeing cancellation can never delete unrelated user files, while atomically moving completed media with non-clobbering ` (2)` suffixes on filename collisions.
+- **Vertical Video (YouTube Shorts) Resolution Handling**: Uses the short edge `min(w, h)` when parsing `yt-dlp -F` formats and aspect-ratio-aware format selectors so `1080x1920` Shorts are labeled `1080p · Full HD` and never downgraded to 480p.
+- **State-Machine & Cookie Reliability**: Incremented `search_id` on `open_watch_history()` and search cancel, added `req_id` to `FormatsLoaded` to drop stale error toasts, prioritized in-session browser selection over broken `explicit_cookies`, and reopened `CookieConsent` when `mpv` fails with exit code 2 using saved cookies.
+- **Watch History & `mpv` Feedback**: Stopped unplayed buffering quits (`played == false`) from polluting Watch History, preserved prior resume/`✓ Completed` progress when closing within `< 5s`, dynamically recomputed `age_display` from `upload_ts`, surfaced non-zero/spawn `mpv` failures as error toasts, and added `♪ Audio only (bestaudio)` + `[0]` restart-from-`0:00` in `--audio` mode's `Ctrl+R` picker.
+- **Responsive UI, Async Clipboard & Input Polish**: Pinned `[?]`/`[F1] Help` and `[Esc]` on the right edge of the footer so they never clip on 80–120 col terminals, eliminated horizontal title column jitter while scrolling past watched badges, moved `Ctrl+Y` clipboard copying off the main thread with `tmux`/`screen` OSC 52 passthrough, guarded destructive clear modals to require `Y`, returned empty `Enter` on Search to existing Browse results instead of quitting, and prevented orphaned combining marks in horizontally scrolled inputs.
+
 ## [0.3.1] - 2026-12-06
 
 ### Added
