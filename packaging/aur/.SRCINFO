@@ -1,0 +1,24 @@
+pkgbase = yfyt-bin
+	pkgdesc = Minimalist, fast YouTube TUI & CLI written in Rust
+	pkgver = 0.3.0
+	pkgrel = 1
+	url = https://github.com/ferdymf/yfyt
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	depends = glibc
+	depends = yt-dlp
+	depends = mpv
+	optdepends = deno: JavaScript runtime for full yt-dlp YouTube formats (recommended)
+	optdepends = ffmpeg: video+audio merging (Ctrl+D) and MP3 conversion (Ctrl+A)
+	optdepends = wl-clipboard: Wayland clipboard support (Ctrl+Y)
+	optdepends = xclip: X11 clipboard support (Ctrl+Y)
+	provides = yfyt
+	conflicts = yfyt
+	options = !strip
+	source_x86_64 = yfyt-bin-0.3.0-x86_64.tar.gz::https://github.com/ferdymf/yfyt/releases/download/v0.3.0/yfyt-v0.3.0-linux-x86_64.tar.gz
+	sha256sums_x86_64 = eb67de8bebf33ea2cbfd0fee47c5c5c27aa2bd213ec79cc5fe6301b87a3d9e52
+	source_aarch64 = yfyt-bin-0.3.0-aarch64.tar.gz::https://github.com/ferdymf/yfyt/releases/download/v0.3.0/yfyt-v0.3.0-linux-arm64.tar.gz
+	sha256sums_aarch64 = cbcddd86ec3bc98607f961aa0dfb1200bf116a5589692b58ef9a582433756599
+
+pkgname = yfyt-bin

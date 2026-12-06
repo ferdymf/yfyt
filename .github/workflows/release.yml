@@ -97,7 +97,13 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           NOTES_FILE="$(mktemp)"
           cat > "$NOTES_FILE" <<EOF
-          ## Prebuilt Binaries
+          ## Quick Install (Linux & macOS)
+
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version ${TAG}
+          \`\`\`
+
+          ## Manual Prebuilt Binaries
 
           Download the archive for your platform below, extract it, and place \`yfyt\` somewhere on your \`PATH\` (e.g. \`~/.local/bin\`):
 
@@ -107,7 +113,7 @@ jobs:
           install -Dm755 yfyt-${TAG}-linux-x86_64/yfyt ~/.local/bin/yfyt
           \`\`\`
 
-          Verify checksums with \`sha256sum -c SHA256SUMS.txt\`.
+          Verify checksums with \`sha256sum -c SHA256SUMS.txt\` (or \`shasum -a 256 -c SHA256SUMS.txt\` on macOS).
           EOF
 
           gh release create "$TAG" \

@@ -37,3 +37,13 @@ jobs:
 
       - name: Run unit & UI tests
         run: cargo test --locked
+
+      - name: Validate installer & packaging scripts
+        run: |
+          sh -n install.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -s sh install.sh
+          fi
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c Formula/yfyt.rb
+          fi

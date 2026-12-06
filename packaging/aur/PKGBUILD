@@ -1,0 +1,39 @@
+# Maintainer: ferdymf <https://github.com/ferdymf>
+pkgname=yfyt-bin
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Minimalist, fast YouTube TUI & CLI written in Rust"
+arch=('x86_64' 'aarch64')
+url="https://github.com/ferdymf/yfyt"
+license=('MIT')
+depends=('glibc' 'yt-dlp' 'mpv')
+optdepends=(
+  'deno: JavaScript runtime for full yt-dlp YouTube formats (recommended)'
+  'ffmpeg: video+audio merging (Ctrl+D) and MP3 conversion (Ctrl+A)'
+  'wl-clipboard: Wayland clipboard support (Ctrl+Y)'
+  'xclip: X11 clipboard support (Ctrl+Y)'
+)
+provides=('yfyt')
+conflicts=('yfyt')
+options=('!strip')
+
+source_x86_64=("${pkgname}-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/yfyt-v${pkgver}-linux-x86_64.tar.gz")
+source_aarch64=("${pkgname}-${pkgver}-aarch64.tar.gz::${url}/releases/download/v${pkgver}/yfyt-v${pkgver}-linux-arm64.tar.gz")
+
+sha256sums_x86_64=('eb67de8bebf33ea2cbfd0fee47c5c5c27aa2bd213ec79cc5fe6301b87a3d9e52')
+sha256sums_aarch64=('cbcddd86ec3bc98607f961aa0dfb1200bf116a5589692b58ef9a582433756599')
+
+package() {
+  local _arch_dir
+  case "$CARCH" in
+    x86_64)  _arch_dir="linux-x86_64" ;;
+    aarch64) _arch_dir="linux-arm64" ;;
+    *)       return 1 ;;
+  esac
+
+  cd "${srcdir}/yfyt-v${pkgver}-${_arch_dir}"
+  install -Dm755 yfyt "${pkgdir}/usr/bin/yfyt"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  install -Dm644 CHANGELOG.md "${pkgdir}/usr/share/doc/${pkgname}/CHANGELOG.md"
+}

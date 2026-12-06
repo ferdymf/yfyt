@@ -101,9 +101,48 @@ brew install yt-dlp mpv ffmpeg deno
 
 ## Installation
 
-### Prebuilt Binaries (Linux & macOS — no Rust required)
+### Quick Install (Linux & macOS — Recommended, no Rust required)
 
-Download the latest release archive (`x86_64` or `arm64` for Linux & macOS) from [**GitHub Releases**](https://github.com/ferdymf/yfyt/releases/latest):
+Auto-detects Linux/macOS (`x86_64` or `arm64`, including native Apple Silicon under Rosetta), verifies `SHA256SUMS.txt`, and installs to `~/.local/bin/yfyt`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh
+```
+
+Optional installer flags:
+```bash
+# Install a specific version:
+curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.3.0
+
+# Install system-wide (e.g. /usr/local/bin):
+curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sudo sh -s -- --dir /usr/local/bin
+
+# Uninstall:
+curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --uninstall
+```
+
+### Homebrew (macOS & Linux)
+
+Installs `yfyt` together with its runtime dependencies (`yt-dlp`, `mpv`, `ffmpeg`, `deno`):
+
+```bash
+brew tap ferdymf/yfyt https://github.com/ferdymf/yfyt
+brew install yfyt
+```
+
+### Arch Linux (`PKGBUILD`)
+
+Build and install the prebuilt binary package (`yfyt-bin`, supports `x86_64` & `aarch64`):
+
+```bash
+git clone https://github.com/ferdymf/yfyt.git
+cd yfyt/packaging/aur
+makepkg -si
+```
+
+### Manual Prebuilt Binaries
+
+Download the latest release archive (`linux`/`macos`, `x86_64`/`arm64`) from [**GitHub Releases**](https://github.com/ferdymf/yfyt/releases/latest):
 
 ```bash
 # Example (Linux x86_64 — adjust os & arch for your platform):
