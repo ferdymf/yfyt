@@ -111,17 +111,28 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
         if has_firefox_profile(&app_support.join("Firefox")) {
             push_unique("Firefox", "firefox".to_string(), "recommended");
         }
-        for (label, rel) in [("Zen Browser", "zen"), ("LibreWolf", "librewolf")] {
+        for (label, rel) in [
+            ("Zen Browser", "zen"),
+            ("LibreWolf", "librewolf"),
+            ("Floorp", "Floorp"),
+            ("Waterfox", "Waterfox"),
+        ] {
             let dir = app_support.join(rel);
             if has_firefox_profile(&dir) {
                 push_unique(label, format!("firefox:{}", dir.display()), "recommended");
             }
         }
 
-        // Chromium family
+        // Brave variants (Brave-Browser, Brave-Origin, Brave-Browser-Beta, Nightly, etc.)
+        scan_brave_dir(
+            &app_support.join("BraveSoftware"),
+            "uses Keychain",
+            &mut push_unique,
+        );
+
+        // Chromium family (native yt-dlp specs)
         for (label, spec, rel) in [
             ("Google Chrome", "chrome", "Google/Chrome"),
-            ("Brave", "brave", "BraveSoftware/Brave-Browser"),
             ("Chromium", "chromium", "Chromium"),
             ("Vivaldi", "vivaldi", "Vivaldi"),
             ("Microsoft Edge", "edge", "Microsoft Edge"),
@@ -130,6 +141,25 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
         ] {
             if has_chromium_profile(&app_support.join(rel)) {
                 push_unique(label, spec.to_string(), "uses Keychain");
+            }
+        }
+
+        // Chromium variants & forks (explicit profile path)
+        for (label, browser_key, rel) in [
+            ("Google Chrome Beta", "chrome", "Google/Chrome Beta"),
+            ("Google Chrome Dev", "chrome", "Google/Chrome Dev"),
+            ("Google Chrome Canary", "chrome", "Google/Chrome Canary"),
+            ("Microsoft Edge Beta", "edge", "Microsoft Edge Beta"),
+            ("Microsoft Edge Dev", "edge", "Microsoft Edge Dev"),
+            ("Thorium", "chromium", "Thorium"),
+            ("Helium", "chromium", "net.imput.helium"),
+        ] {
+            if let Some(profile_dir) = find_chromium_profile_subdir(&app_support.join(rel)) {
+                push_unique(
+                    label,
+                    format!("{browser_key}:{}", profile_dir.display()),
+                    "uses Keychain",
+                );
             }
         }
 
@@ -168,12 +198,26 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
                 "Zen Browser (Flatpak)",
                 home.join(".var/app/app.zen_browser.zen/.zen"),
             ),
+            (
+                "Zen Browser (Flatpak)",
+                home.join(".var/app/app.zen_browser.zen/config/zen"),
+            ),
             ("LibreWolf", home.join(".librewolf")),
+            ("LibreWolf", cfg.join("librewolf")),
             (
                 "LibreWolf (Flatpak)",
                 home.join(".var/app/io.gitlab.librewolf-community/.librewolf"),
             ),
             ("Floorp", home.join(".floorp")),
+            ("Floorp", cfg.join("floorp")),
+            (
+                "Floorp (Flatpak)",
+                home.join(".var/app/one.ablaze.floorp/.floorp"),
+            ),
+            ("Waterfox", home.join(".waterfox")),
+            ("Waterfox", cfg.join("waterfox")),
+            ("Mullvad Browser", home.join(".mullvad/mullvadbrowser")),
+            ("Cachy Browser", home.join(".cachy")),
         ];
         for (label, dir) in ff_forks {
             if has_firefox_profile(&dir) {
@@ -181,9 +225,15 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
             }
         }
 
-        // 3. Chromium family (native paths supported directly by yt-dlp)
+        // 3. Brave variants under $XDG_CONFIG_HOME/BraveSoftware/ (Brave-Browser, Brave-Origin, Beta, Nightly, etc.)
+        scan_brave_dir(
+            &cfg.join("BraveSoftware"),
+            "may use keyring",
+            &mut push_unique,
+        );
+
+        // 4. Chromium family (native paths supported directly by yt-dlp)
         for (label, spec, rel) in [
-            ("Brave", "brave", "BraveSoftware/Brave-Browser"),
             ("Google Chrome", "chrome", "google-chrome"),
             ("Chromium", "chromium", "chromium"),
             ("Vivaldi", "vivaldi", "vivaldi"),
@@ -196,7 +246,52 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
             }
         }
 
-        // 4. Chromium Flatpaks (yt-dlp expects the profile subdir so dirname() finds Local State)
+        // 5. Chromium variants & forks (yt-dlp expects the profile subdir so dirname() finds Local State)
+        let chromium_variants = [
+            (
+                "Google Chrome Beta",
+                "chrome",
+                cfg.join("google-chrome-beta"),
+            ),
+            (
+                "Google Chrome Dev",
+                "chrome",
+                cfg.join("google-chrome-unstable"),
+            ),
+            (
+                "Google Chrome Canary",
+                "chrome",
+                cfg.join("google-chrome-canary"),
+            ),
+            ("Vivaldi Snapshot", "vivaldi", cfg.join("vivaldi-snapshot")),
+            (
+                "Microsoft Edge Beta",
+                "edge",
+                cfg.join("microsoft-edge-beta"),
+            ),
+            ("Microsoft Edge Dev", "edge", cfg.join("microsoft-edge-dev")),
+            ("Opera Beta", "opera", cfg.join("opera-beta")),
+            ("Opera Developer", "opera", cfg.join("opera-developer")),
+            ("Thorium", "chromium", cfg.join("thorium")),
+            ("Helium", "chromium", cfg.join("helium")),
+            ("Helium", "chromium", cfg.join("net.imput.helium")),
+            (
+                "Ungoogled Chromium",
+                "chromium",
+                cfg.join("ungoogled-chromium"),
+            ),
+        ];
+        for (label, browser_key, base_dir) in chromium_variants {
+            if let Some(profile_dir) = find_chromium_profile_subdir(&base_dir) {
+                push_unique(
+                    label,
+                    format!("{browser_key}:{}", profile_dir.display()),
+                    "may use keyring",
+                );
+            }
+        }
+
+        // 6. Chromium Flatpaks
         let chromium_flatpaks = [
             (
                 "Brave (Flatpak)",
@@ -213,6 +308,16 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
                 "chromium",
                 home.join(".var/app/org.chromium.Chromium/config/chromium"),
             ),
+            (
+                "Vivaldi (Flatpak)",
+                "vivaldi",
+                home.join(".var/app/com.vivaldi.Vivaldi/config/vivaldi"),
+            ),
+            (
+                "Microsoft Edge (Flatpak)",
+                "edge",
+                home.join(".var/app/com.microsoft.Edge/config/microsoft-edge"),
+            ),
         ];
         for (label, browser_key, base_dir) in chromium_flatpaks {
             if let Some(profile_dir) = find_chromium_profile_subdir(&base_dir) {
@@ -226,6 +331,52 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
     }
 
     found
+}
+
+/// Dynamically detect all Brave channels inside `BraveSoftware/` (Brave-Browser, Brave-Origin,
+/// Brave-Browser-Beta, Brave-Browser-Nightly, etc.).
+fn scan_brave_dir(
+    brave_root: &Path,
+    note: &'static str,
+    push_unique: &mut impl FnMut(&str, String, &'static str),
+) {
+    // Check standard Brave-Browser first so yt-dlp's native `"brave"` spec is preferred
+    if has_chromium_profile(&brave_root.join("Brave-Browser")) {
+        push_unique("Brave", "brave".to_string(), note);
+    }
+
+    let Ok(entries) = fs::read_dir(brave_root) else {
+        return;
+    };
+    let mut subdirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_dir() {
+                return None;
+            }
+            let name = e.file_name().to_str()?.to_string();
+            if name == "Brave-Browser" {
+                return None;
+            }
+            Some((name, p))
+        })
+        .collect();
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, dir) in subdirs {
+        if let Some(profile_dir) = find_chromium_profile_subdir(&dir) {
+            let label = match name.as_str() {
+                "Brave-Origin" => "Brave Origin".to_string(),
+                "Brave-Browser-Beta" => "Brave Beta".to_string(),
+                "Brave-Browser-Nightly" => "Brave Nightly".to_string(),
+                "Brave-Origin-Beta" => "Brave Origin Beta".to_string(),
+                "Brave-Origin-Nightly" => "Brave Origin Nightly".to_string(),
+                other => other.replace('-', " "),
+            };
+            push_unique(&label, format!("brave:{}", profile_dir.display()), note);
+        }
+    }
 }
 
 fn has_firefox_profile(dir: &Path) -> bool {
@@ -252,28 +403,47 @@ fn has_chromium_profile(dir: &Path) -> bool {
         || dir.join("Cookies").is_file()
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Find the active Chromium profile subdirectory (`Default` or `Profile N`) by choosing the one
+/// with the most recently modified `Cookies` database metadata (never reading cookie contents).
 fn find_chromium_profile_subdir(base_dir: &Path) -> Option<PathBuf> {
     if !has_chromium_profile(base_dir) {
         return None;
     }
-    let default_dir = base_dir.join("Default");
-    if default_dir.is_dir() {
-        return Some(default_dir);
+    // Opera stores Cookies directly at the root directory without profile subdirs
+    if base_dir.join("Cookies").is_file() && !base_dir.join("Default").is_dir() {
+        return Some(base_dir.to_path_buf());
     }
+
     let entries = fs::read_dir(base_dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut fallback_default: Option<PathBuf> = None;
+
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir()
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with("Profile "))
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if name != "Default" && !name.starts_with("Profile ") {
+            continue;
+        }
+        if name == "Default" {
+            fallback_default = Some(p.clone());
+        }
+        let cookie_mtime = fs::metadata(p.join("Network/Cookies"))
+            .or_else(|_| fs::metadata(p.join("Cookies")))
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if let Some(mtime) = cookie_mtime
+            && best.as_ref().is_none_or(|(prev, _)| mtime > *prev)
         {
-            return Some(p);
+            best = Some((mtime, p));
         }
     }
-    None
+
+    best.map(|(_, p)| p).or(fallback_default)
 }
 
 /// Convert a `yt-dlp --cookies-from-browser` spec into a clean display label.
@@ -287,6 +457,51 @@ pub fn pretty_browser_label(spec: &str) -> String {
     }
     if lower.contains("floorp") {
         return "Floorp".to_string();
+    }
+    if lower.contains("waterfox") {
+        return "Waterfox".to_string();
+    }
+    if lower.contains("mullvad") {
+        return "Mullvad Browser".to_string();
+    }
+    if lower.contains(".cachy") {
+        return "Cachy Browser".to_string();
+    }
+    if lower.contains("brave-origin-nightly") {
+        return "Brave Origin Nightly".to_string();
+    }
+    if lower.contains("brave-origin-beta") {
+        return "Brave Origin Beta".to_string();
+    }
+    if lower.contains("brave-origin") {
+        return "Brave Origin".to_string();
+    }
+    if lower.contains("brave-browser-beta") {
+        return "Brave Beta".to_string();
+    }
+    if lower.contains("brave-browser-nightly") {
+        return "Brave Nightly".to_string();
+    }
+    if lower.contains("thorium") {
+        return "Thorium".to_string();
+    }
+    if lower.contains("helium") {
+        return "Helium".to_string();
+    }
+    if lower.contains("ungoogled-chromium") {
+        return "Ungoogled Chromium".to_string();
+    }
+    if lower.contains("vivaldi-snapshot") {
+        return "Vivaldi Snapshot".to_string();
+    }
+    if lower.contains("google-chrome-beta") || lower.contains("chrome beta") {
+        return "Google Chrome Beta".to_string();
+    }
+    if lower.contains("google-chrome-unstable") || lower.contains("chrome dev") {
+        return "Google Chrome Dev".to_string();
+    }
+    if lower.contains("google-chrome-canary") || lower.contains("chrome canary") {
+        return "Google Chrome Canary".to_string();
     }
     let base = spec
         .split([':', '+'])
@@ -453,6 +668,11 @@ mod tests {
         let zen = CookieSource::from_browser_spec("firefox:/home/user/.zen");
         assert_eq!(zen.display_label(), "Zen Browser");
 
+        let brave_origin = CookieSource::from_browser_spec(
+            "brave:/home/user/.config/BraveSoftware/Brave-Origin/Default",
+        );
+        assert_eq!(brave_origin.display_label(), "Brave Origin");
+
         let file = CookieSource::File(PathBuf::from("/tmp/my dir/cookies.txt"));
         assert_eq!(file.display_label(), "cookies.txt");
         assert_eq!(
@@ -542,6 +762,12 @@ mod tests {
         let brave_dir = cfg.join("BraveSoftware/Brave-Browser");
         fs::create_dir_all(brave_dir.join("Default")).unwrap();
 
+        let brave_origin_dir = cfg.join("BraveSoftware/Brave-Origin");
+        fs::create_dir_all(brave_origin_dir.join("Default")).unwrap();
+
+        let thorium_dir = cfg.join("thorium");
+        fs::create_dir_all(thorium_dir.join("Default")).unwrap();
+
         let flatpak_chrome = tmp.join(".var/app/com.google.Chrome/config/google-chrome");
         fs::create_dir_all(flatpak_chrome.join("Default")).unwrap();
         fs::write(flatpak_chrome.join("Local State"), "{}").unwrap();
@@ -553,13 +779,28 @@ mod tests {
         let labels: Vec<&str> = detected.iter().map(|b| b.label.as_str()).collect();
         assert_eq!(
             labels,
-            vec!["Firefox", "Zen Browser", "Brave", "Google Chrome (Flatpak)"]
+            vec![
+                "Firefox",
+                "Zen Browser",
+                "Brave",
+                "Brave Origin",
+                "Thorium",
+                "Google Chrome (Flatpak)"
+            ]
         );
         assert_eq!(detected[0].spec, "firefox");
         assert_eq!(detected[1].spec, format!("firefox:{}", zen_dir.display()));
         assert_eq!(detected[2].spec, "brave");
         assert_eq!(
             detected[3].spec,
+            format!("brave:{}", brave_origin_dir.join("Default").display())
+        );
+        assert_eq!(
+            detected[4].spec,
+            format!("chromium:{}", thorium_dir.join("Default").display())
+        );
+        assert_eq!(
+            detected[5].spec,
             format!("chrome:{}", flatpak_chrome.join("Default").display())
         );
 

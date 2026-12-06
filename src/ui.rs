@@ -702,7 +702,7 @@ fn render_video_list(frame: &mut Frame, app: &App, area: Rect) {
     let num_w: usize = app.filtered.len().max(10).to_string().len();
     let prefix_w: usize = 2 + num_w + 2; // "▶ " + index + "  "
     let show_duration = list_w >= 62;
-    let dur_col: usize = if show_duration { 7 } else { 0 }; // e.g. "  12:34" or " ● LIVE"
+    let dur_col: usize = if show_duration { 8 } else { 0 }; // e.g. "10:59:12" or "  ● LIVE"
     let ch_cap: usize = if list_w >= 74 {
         22
     } else if list_w >= 54 {
@@ -1643,7 +1643,7 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
             }
 
             let privacy = truncate_width(
-                "Cookies are never stored by yfyt — passed directly to yt-dlp/mpv.",
+                "Cookies stay local — forwarded directly to yt-dlp/mpv.",
                 chunks[4].width as usize,
             );
             frame.render_widget(
