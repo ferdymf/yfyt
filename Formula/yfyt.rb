@@ -1,30 +1,30 @@
 class Yfyt < Formula
   desc "Minimalist, fast YouTube TUI & CLI written in Rust"
   homepage "https://github.com/ferdymf/yfyt"
-  version "0.3.0"
+  version "0.3.1"
   license "MIT"
 
   on_macos do
     on_arm do
       url "https://github.com/ferdymf/yfyt/releases/download/v#{version}/yfyt-v#{version}-macos-arm64.tar.gz"
-      sha256 "23e1d3d420ca5da6dcc4e66d4bb33315cc203d65980d4e7af9ad68ea2790fc01"
+      sha256 "b42ea6f3ee7bccb04e06290f62242437199ef690c12c8ed789a6dbb9faaf6161"
     end
 
     on_intel do
       url "https://github.com/ferdymf/yfyt/releases/download/v#{version}/yfyt-v#{version}-macos-x86_64.tar.gz"
-      sha256 "6258ad46d4058feb6e54c5791f95db346a72b541e8f1833b8f6e203482710434"
+      sha256 "28fa8eea866cd05625067e70a7db784156beb04a030c2357c3d513955b3b22df"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/ferdymf/yfyt/releases/download/v#{version}/yfyt-v#{version}-linux-arm64.tar.gz"
-      sha256 "cbcddd86ec3bc98607f961aa0dfb1200bf116a5589692b58ef9a582433756599"
+      sha256 "e2343e5426f0a504ae94f28d04d51dd8801fb22644a99c61d151ae95e1826071"
     end
 
     on_intel do
       url "https://github.com/ferdymf/yfyt/releases/download/v#{version}/yfyt-v#{version}-linux-x86_64.tar.gz"
-      sha256 "eb67de8bebf33ea2cbfd0fee47c5c5c27aa2bd213ec79cc5fe6301b87a3d9e52"
+      sha256 "a9da6ee3124143ba21ae8cf6e8a188a0f3a7a23b88c7debefe27e4aacc7f03db"
     end
   end
 
