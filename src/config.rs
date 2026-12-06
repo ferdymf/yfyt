@@ -2,6 +2,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::cookies::CookieSource;
+
 pub const HISTORY_MAX: usize = 500;
 pub const CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024; // 200 MB
 pub const CACHE_EVICT_COUNT: usize = 20;
@@ -18,9 +20,12 @@ pub struct AppConfig {
     pub cache_dir: PathBuf,
     pub download_dir: PathBuf,
     pub history_file: PathBuf,
+    pub cookie_pref_file: PathBuf,
     pub mode: LaunchMode,
     pub initial_query: Option<String>,
     pub force_ytdlp_search: bool,
+    pub explicit_cookies: Option<CookieSource>,
+    pub cookies_disabled: bool,
     pub ytdlp_js_args: Vec<String>,
     pub mpv_js_args: Vec<String>,
     pub mpv_extra_args: Vec<String>,
@@ -29,7 +34,7 @@ pub struct AppConfig {
 
 #[derive(Debug)]
 pub enum CliOutcome {
-    Run(AppConfig),
+    Run(Box<AppConfig>),
     Help,
     Version,
 }
@@ -41,10 +46,12 @@ impl AppConfig {
 
         let mut mode = LaunchMode::Default;
         let mut force_ytdlp_search = false;
+        let mut cli_cookies: Option<CookieSource> = None;
+        let mut cookies_disabled = false;
         let mut query_parts: Vec<String> = Vec::new();
         let mut parsing_flags = true;
 
-        for arg in iter {
+        while let Some(arg) = iter.next() {
             if parsing_flags {
                 match arg.as_str() {
                     "--audio" => {
@@ -59,10 +66,49 @@ impl AppConfig {
                         force_ytdlp_search = true;
                         continue;
                     }
+                    "--cookies-from-browser" => {
+                        let Some(val) = iter.next().filter(|v| !v.trim().is_empty()) else {
+                            return Err("--cookies-from-browser requires a browser name (e.g. firefox, brave, chrome)".into());
+                        };
+                        cli_cookies = Some(CookieSource::from_browser_spec(&val));
+                        cookies_disabled = false;
+                        continue;
+                    }
+                    "--cookies" => {
+                        let Some(val) = iter.next().filter(|v| !v.trim().is_empty()) else {
+                            return Err("--cookies requires a path to a cookies.txt file".into());
+                        };
+                        cli_cookies = Some(CookieSource::File(PathBuf::from(val)));
+                        cookies_disabled = false;
+                        continue;
+                    }
+                    "--no-cookies" => {
+                        cookies_disabled = true;
+                        cli_cookies = None;
+                        continue;
+                    }
                     "--help" | "-h" => return Ok(CliOutcome::Help),
                     "--version" | "-V" => return Ok(CliOutcome::Version),
                     "--" => {
                         parsing_flags = false;
+                        continue;
+                    }
+                    s if s.starts_with("--cookies-from-browser=") => {
+                        let val = s.trim_start_matches("--cookies-from-browser=").trim();
+                        if val.is_empty() {
+                            return Err("--cookies-from-browser requires a browser name (e.g. firefox, brave, chrome)".into());
+                        }
+                        cli_cookies = Some(CookieSource::from_browser_spec(val));
+                        cookies_disabled = false;
+                        continue;
+                    }
+                    s if s.starts_with("--cookies=") => {
+                        let val = s.trim_start_matches("--cookies=").trim();
+                        if val.is_empty() {
+                            return Err("--cookies requires a path to a cookies.txt file".into());
+                        }
+                        cli_cookies = Some(CookieSource::File(PathBuf::from(val)));
+                        cookies_disabled = false;
                         continue;
                     }
                     s if s.starts_with("--") => {
@@ -94,23 +140,33 @@ impl AppConfig {
         let state_dir = resolve_state_dir(&home);
         let download_dir = resolve_download_dir(&home);
         let history_file = state_dir.join("search_history");
+        let cookie_pref_file = state_dir.join("cookie_browser");
+
+        let explicit_cookies = if cookies_disabled {
+            None
+        } else {
+            cli_cookies.or_else(resolve_env_cookies)
+        };
 
         let mpv_extra_args = env::var("YFYT_MPV_ARGS")
             .map(|s| split_shell_args(&s))
             .unwrap_or_default();
 
-        Ok(CliOutcome::Run(Self {
+        Ok(CliOutcome::Run(Box::new(Self {
             cache_dir,
             download_dir,
             history_file,
+            cookie_pref_file,
             mode,
             initial_query,
             force_ytdlp_search,
+            explicit_cookies,
+            cookies_disabled,
             ytdlp_js_args: Vec::new(),
             mpv_js_args: Vec::new(),
             mpv_extra_args,
             warnings: Vec::new(),
-        }))
+        })))
     }
 
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
@@ -263,6 +319,19 @@ fn non_empty_env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn resolve_env_cookies() -> Option<CookieSource> {
+    if let Ok(browser) = env::var("YFYT_COOKIES_FROM_BROWSER") {
+        let trimmed = browser.trim();
+        if !trimmed.is_empty() {
+            return Some(CookieSource::from_browser_spec(trimmed));
+        }
+    }
+    if let Some(path) = non_empty_env_path("YFYT_COOKIES") {
+        return Some(CookieSource::File(path));
+    }
+    None
+}
+
 fn resolve_cache_dir(home: &Path) -> PathBuf {
     if let Some(dir) = non_empty_env_path("YFYT_CACHE_DIR") {
         return dir;
@@ -351,13 +420,22 @@ pub fn print_help(bin_name: &str) {
     println!();
     println!("  \x1b[1;97myfyt\x1b[0m  —  Minimalist YouTube CLI & TUI (Rust)");
     println!();
-    println!("  \x1b[97mUsage:\x1b[0m  {bin_name} [--audio|--download|--ytdlp] [query]");
+    println!("  \x1b[97mUsage:\x1b[0m  {bin_name} [options] [query]");
     println!();
-    println!("  \x1b[90m--audio\x1b[0m     Play audio only on Enter");
-    println!("  \x1b[90m--download\x1b[0m  Download video directly on Enter");
-    println!("  \x1b[90m--ytdlp\x1b[0m     Force yt-dlp search backend instead of fast InnerTube");
-    println!("  \x1b[90m--help\x1b[0m      Show this help");
-    println!("  \x1b[90m--version\x1b[0m   Show version");
+    println!("  \x1b[90m--audio\x1b[0m                       Play audio only on Enter");
+    println!("  \x1b[90m--download\x1b[0m                    Download video directly on Enter");
+    println!(
+        "  \x1b[90m--ytdlp\x1b[0m                       Force yt-dlp search backend instead of InnerTube"
+    );
+    println!(
+        "  \x1b[90m--cookies-from-browser <name>\x1b[0m Use browser cookies (e.g. firefox, brave, chrome)"
+    );
+    println!("  \x1b[90m--cookies <file>\x1b[0m              Use Netscape cookies.txt file");
+    println!(
+        "  \x1b[90m--no-cookies\x1b[0m                  Disable saved cookie preference & prompts"
+    );
+    println!("  \x1b[90m--help\x1b[0m                        Show this help");
+    println!("  \x1b[90m--version\x1b[0m                     Show version");
     println!();
     println!("  \x1b[97mControls (Browse):\x1b[0m");
     println!("  \x1b[90mEnter\x1b[0m       Play video (or audio/download per mode)");
@@ -376,10 +454,18 @@ pub fn print_help(bin_name: &str) {
     println!("  \x1b[90mCtrl+K\x1b[0m      Clear all search history");
     println!();
     println!("  \x1b[97mEnvironment:\x1b[0m");
-    println!("  \x1b[90mYFYT_CACHE_DIR\x1b[0m     Override thumbnail cache directory");
-    println!("  \x1b[90mYFYT_STATE_DIR\x1b[0m     Override search history directory");
-    println!("  \x1b[90mYFYT_DOWNLOAD_DIR\x1b[0m  Override download directory");
-    println!("  \x1b[90mYFYT_MPV_ARGS\x1b[0m      Extra flags passed to mpv (supports quotes)");
+    println!("  \x1b[90mYFYT_CACHE_DIR\x1b[0m            Override thumbnail cache directory");
+    println!(
+        "  \x1b[90mYFYT_STATE_DIR\x1b[0m            Override state directory (history & cookie pref)"
+    );
+    println!("  \x1b[90mYFYT_DOWNLOAD_DIR\x1b[0m         Override download directory");
+    println!(
+        "  \x1b[90mYFYT_MPV_ARGS\x1b[0m             Extra flags passed to mpv (supports quotes)"
+    );
+    println!(
+        "  \x1b[90mYFYT_COOKIES_FROM_BROWSER\x1b[0m Browser for YouTube cookies (e.g. firefox)"
+    );
+    println!("  \x1b[90mYFYT_COOKIES\x1b[0m              Path to cookies.txt file");
     println!();
 }
 
@@ -422,6 +508,37 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(cfg3.initial_query, None);
+
+        // Cookie flags
+        let Ok(CliOutcome::Run(cfg4)) =
+            parse(&["bin", "--cookies-from-browser", "firefox", "query"])
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            cfg4.explicit_cookies,
+            Some(CookieSource::from_browser_spec("firefox"))
+        );
+        assert_eq!(cfg4.initial_query.as_deref(), Some("query"));
+
+        let Ok(CliOutcome::Run(cfg5)) = parse(&["bin", "--cookies=/tmp/c.txt", "test"]) else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            cfg5.explicit_cookies,
+            Some(CookieSource::File(PathBuf::from("/tmp/c.txt")))
+        );
+
+        let Ok(CliOutcome::Run(cfg6)) =
+            parse(&["bin", "--cookies-from-browser=brave", "--no-cookies"])
+        else {
+            panic!("expected Run");
+        };
+        assert!(cfg6.cookies_disabled);
+        assert_eq!(cfg6.explicit_cookies, None);
+
+        assert!(parse(&["bin", "--cookies-from-browser"]).is_err());
+        assert!(parse(&["bin", "--cookies="]).is_err());
     }
 
     #[test]

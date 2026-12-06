@@ -9,6 +9,10 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::cookies::{
+    CookieSource, is_auth_required_error, is_cookie_read_error, summarize_auth_error,
+    summarize_cookie_read_error,
+};
 use crate::models::{
     DownloadStage, FormatOption, Video, format_age_from_ts, format_duration_secs, format_views,
     is_valid_video_id, parse_published_text_to_ts, parse_views_text, parse_yyyymmdd_to_ts,
@@ -464,32 +468,101 @@ pub async fn search_ytdlp(query: &str, ytdlp_js_args: &[String]) -> Result<Vec<V
     Ok(videos)
 }
 
+#[derive(Debug, Clone)]
+pub enum FormatFetchResult {
+    Ok(Vec<FormatOption>),
+    AuthRequired { reason: String },
+    CookieReadFailed { reason: String },
+    Failed { reason: String },
+}
+
 /// Fetch available non-AV1 video resolutions via `yt-dlp -F` for broad hardware-decode compatibility.
-pub async fn fetch_formats(url: &str, ytdlp_js_args: &[String]) -> Vec<FormatOption> {
+pub async fn fetch_formats(
+    url: &str,
+    ytdlp_js_args: &[String],
+    cookie_source: Option<&CookieSource>,
+) -> FormatFetchResult {
     let mut cmd = Command::new("yt-dlp");
     cmd.args(["-F", "--no-warnings", "--socket-timeout", "15"])
-        .args(ytdlp_js_args)
-        .arg(url)
+        .args(ytdlp_js_args);
+    if let Some(src) = cookie_source {
+        cmd.args(src.ytdlp_args());
+    }
+    cmd.arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut options = vec![FormatOption::best_auto()];
-
-    let Ok(output) = cmd.output().await else {
-        return options;
+    let output = match cmd.output().await {
+        Ok(o) => o,
+        Err(e) => {
+            return FormatFetchResult::Failed {
+                reason: format!("Failed to run yt-dlp: {e}"),
+            };
+        }
     };
+
     if !output.status.success() {
-        return options;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(src) = cookie_source
+            && is_cookie_read_error(&stderr)
+        {
+            return FormatFetchResult::CookieReadFailed {
+                reason: summarize_cookie_read_error(&stderr, &src.display_label()),
+            };
+        }
+        if is_auth_required_error(&stderr) {
+            return FormatFetchResult::AuthRequired {
+                reason: summarize_auth_error(&stderr),
+            };
+        }
+        let first_err = stderr
+            .lines()
+            .find(|l| l.trim_start().starts_with("ERROR:"))
+            .map(sanitize_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Could not fetch resolutions; falling back to Best (auto).".into());
+        return FormatFetchResult::Failed { reason: first_err };
     }
 
+    let mut options = vec![FormatOption::best_auto()];
     let stdout = String::from_utf8_lossy(&output.stdout);
     let heights = parse_ytdlp_format_heights(&stdout);
     for h in heights.into_iter().rev() {
         options.push(FormatOption::for_height(h));
     }
-    options
+    FormatFetchResult::Ok(options)
+}
+
+/// Probe whether a failed direct playback (e.g. `mpv --no-video` exit code 2) was caused by
+/// YouTube age-restriction / sign-in requirement.
+pub async fn probe_auth_required(url: &str, ytdlp_js_args: &[String]) -> Option<String> {
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args([
+        "--simulate",
+        "--skip-download",
+        "--no-warnings",
+        "--socket-timeout",
+        "10",
+    ])
+    .args(ytdlp_js_args)
+    .arg(url)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let output = cmd.output().await.ok()?;
+    if output.status.success() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if is_auth_required_error(&stderr) {
+        Some(summarize_auth_error(&stderr))
+    } else {
+        None
+    }
 }
 
 pub fn parse_ytdlp_format_heights(output: &str) -> BTreeSet<u32> {
@@ -629,6 +702,7 @@ pub async fn run_download(
     kind: DownloadKind,
     download_dir: PathBuf,
     ytdlp_js_args: Vec<String>,
+    cookie_source: Option<CookieSource>,
     tx: mpsc::UnboundedSender<DownloadEvent>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
@@ -671,6 +745,9 @@ pub async fn run_download(
         "postprocess:PROG:post|%(progress.status)s",
     ])
     .args(&ytdlp_js_args);
+    if let Some(src) = &cookie_source {
+        cmd.args(src.ytdlp_args());
+    }
 
     match &kind {
         DownloadKind::Video { format, .. } => {
@@ -975,7 +1052,9 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
 
         // 2. Verify live format fetching (`yt-dlp -F`)
         let url = "https://www.youtube.com/watch?v=5C_HPTJg5ek";
-        let formats = fetch_formats(url, &[]).await;
+        let FormatFetchResult::Ok(formats) = fetch_formats(url, &[], None).await else {
+            panic!("expected FormatFetchResult::Ok");
+        };
         println!(
             "fetch_formats returned {} options: {:?}",
             formats.len(),
@@ -1003,6 +1082,7 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
                 },
                 dl_dir,
                 vec![],
+                None,
                 tx,
                 cancel_rx,
             )

@@ -16,11 +16,17 @@ use tokio::task::JoinHandle;
 use crate::cache::load_or_fetch_thumbnail;
 use crate::clipboard::copy_to_clipboard;
 use crate::config::{AppConfig, LaunchMode};
+use crate::cookies::{
+    CookieSource, DetectedBrowser, clear_saved_cookie_source, detect_system_browsers,
+    is_auth_required_error, is_cookie_read_error, load_saved_cookie_source, save_cookie_source,
+    summarize_auth_error, summarize_cookie_read_error,
+};
 use crate::history::SearchHistory;
 use crate::models::{DownloadStage, FormatOption, SortMode, Video};
 use crate::ui::RenderAreas;
 use crate::youtube::{
-    DownloadEvent, DownloadKind, fetch_formats, run_download, search_innertube_page, search_ytdlp,
+    DownloadEvent, DownloadKind, FormatFetchResult, fetch_formats, probe_auth_required,
+    run_download, search_innertube_page, search_ytdlp,
 };
 
 pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -38,12 +44,29 @@ pub enum ResolutionPurpose {
     Download,
 }
 
+#[derive(Debug, Clone)]
+pub enum PendingCookieAction {
+    Resolution {
+        video: Video,
+        purpose: ResolutionPurpose,
+    },
+    Play {
+        req: PlaybackRequest,
+    },
+    Download {
+        video: Video,
+        kind: DownloadKind,
+    },
+}
+
 #[derive(Debug)]
 pub enum Modal {
     Resolution {
         video: Video,
         purpose: ResolutionPurpose,
         loading: bool,
+        loading_msg: String,
+        used_cookies: Option<CookieSource>,
         options: Vec<FormatOption>,
         selected: usize,
         task: Option<JoinHandle<()>>,
@@ -52,12 +75,21 @@ pub enum Modal {
         download_id: u64,
         video: Video,
         kind: DownloadKind,
+        used_cookies: Option<CookieSource>,
         stage: DownloadStage,
         cancelling: bool,
         finished_msg: Option<(ToastKind, String)>,
         last_error: Option<String>,
         cancel_tx: Option<oneshot::Sender<()>>,
         task: Option<JoinHandle<()>>,
+    },
+    CookieConsent {
+        action: PendingCookieAction,
+        reason: String,
+        error_note: Option<String>,
+        browsers: Vec<DetectedBrowser>,
+        selected: usize,
+        has_saved_pref: bool,
     },
     ConfirmClearHistory {
         count: usize,
@@ -88,10 +120,12 @@ pub struct FilteredEntry {
 
 #[derive(Debug, Clone)]
 pub struct PlaybackRequest {
+    pub video_id: String,
     pub url: String,
     pub audio_only: bool,
     pub format: Option<String>,
     pub format_label: Option<String>,
+    pub cookie_source: Option<CookieSource>,
 }
 
 pub enum AppMessage {
@@ -125,7 +159,12 @@ pub enum AppMessage {
     },
     FormatsLoaded {
         video_id: String,
-        options: Vec<FormatOption>,
+        result: FormatFetchResult,
+        tried_cookies: Option<CookieSource>,
+    },
+    PlaybackAuthProbe {
+        req: PlaybackRequest,
+        reason: Option<String>,
     },
     Download {
         download_id: u64,
@@ -186,6 +225,12 @@ pub struct App {
     thumb_sem: Arc<Semaphore>,
     pub format_cache: HashMap<String, Vec<FormatOption>>,
 
+    // On-demand browser cookie state (for age-restricted / sign-in-required videos)
+    pub saved_cookie_source: Option<CookieSource>,
+    pub session_cookie_source: Option<CookieSource>,
+    pub auth_required_videos: HashSet<String>,
+    pub probe_task: Option<JoinHandle<()>>,
+
     // UI polish
     pub spinner_tick: usize,
     pub toast: Option<Toast>,
@@ -199,6 +244,11 @@ impl App {
         tx: mpsc::UnboundedSender<AppMessage>,
     ) -> Self {
         let history = SearchHistory::load(config.history_file.clone());
+        let saved_cookie_source = if config.cookies_disabled {
+            None
+        } else {
+            load_saved_cookie_source(&config.cookie_pref_file)
+        };
         let initial_toast = if config.warnings.is_empty() {
             None
         } else {
@@ -252,6 +302,10 @@ impl App {
             thumbs_dirty: false,
             thumb_sem: Arc::new(Semaphore::new(6)),
             format_cache: HashMap::new(),
+            saved_cookie_source,
+            session_cookie_source: None,
+            auth_required_videos: HashSet::new(),
+            probe_task: None,
             spinner_tick: 0,
             toast: initial_toast,
         };
@@ -273,6 +327,7 @@ impl App {
         let mut changed = false;
         if self.is_searching
             || self.is_loading_more
+            || self.probe_task.is_some()
             || !self.thumbs_in_flight.is_empty()
             || matches!(
                 self.modal,
@@ -293,6 +348,81 @@ impl App {
             changed = true;
         }
         changed
+    }
+
+    pub fn effective_smart_cookie(&self) -> Option<CookieSource> {
+        if self.config.cookies_disabled {
+            return None;
+        }
+        self.config
+            .explicit_cookies
+            .clone()
+            .or_else(|| self.session_cookie_source.clone())
+            .or_else(|| self.saved_cookie_source.clone())
+    }
+
+    pub fn cookie_for_video(&self, video_id: &str) -> Option<CookieSource> {
+        if self.config.cookies_disabled {
+            return None;
+        }
+        if let Some(src) = &self.config.explicit_cookies {
+            return Some(src.clone());
+        }
+        if self.auth_required_videos.contains(video_id) {
+            return self
+                .session_cookie_source
+                .clone()
+                .or_else(|| self.saved_cookie_source.clone());
+        }
+        None
+    }
+
+    /// Called right after `mpv` exits. If direct playback (e.g. `--audio` mode) failed with
+    /// exit code 2 without cookies, asynchronously probes whether the failure was due to
+    /// YouTube age-restriction / sign-in requirements so we can prompt or auto-retry cleanly.
+    pub fn on_mpv_exit(&mut self, req: PlaybackRequest, exit_code: Option<i32>) {
+        if exit_code != Some(2) || req.cookie_source.is_some() || self.config.cookies_disabled {
+            return;
+        }
+        if let Some(h) = self.probe_task.take() {
+            h.abort();
+        }
+        self.set_toast(
+            ToastKind::Info,
+            "Playback failed — checking if video requires sign-in...",
+            4,
+        );
+        let url = req.url.clone();
+        let js_args = self.config.ytdlp_js_args.clone();
+        let tx = self.tx.clone();
+        self.probe_task = Some(tokio::spawn(async move {
+            let reason = probe_auth_required(&url, &js_args).await;
+            let _ = tx.send(AppMessage::PlaybackAuthProbe { req, reason });
+        }));
+    }
+
+    fn open_cookie_consent_modal(
+        &mut self,
+        action: PendingCookieAction,
+        reason: String,
+        error_note: Option<String>,
+    ) {
+        let browsers = detect_system_browsers();
+        let selected = self
+            .effective_smart_cookie()
+            .and_then(|cur| match cur {
+                CookieSource::Browser { spec, .. } => browsers.iter().position(|b| b.spec == spec),
+                CookieSource::File(_) => None,
+            })
+            .unwrap_or(0);
+        self.modal = Some(Modal::CookieConsent {
+            action,
+            reason,
+            error_note,
+            browsers,
+            selected,
+            has_saved_pref: self.saved_cookie_source.is_some(),
+        });
     }
 
     pub fn set_toast(&mut self, kind: ToastKind, msg: impl Into<String>, secs: u64) {
@@ -377,6 +507,9 @@ impl App {
             handle.abort();
         }
         if let Some(handle) = self.load_more_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.probe_task.take() {
             handle.abort();
         }
 
@@ -632,40 +765,169 @@ impl App {
                 self.thumbs_in_flight.remove(&video_id);
                 self.thumbs_failed.insert(video_id);
             }
-            AppMessage::FormatsLoaded { video_id, options } => {
-                // Only cache successful multi-option lookups so transient errors don't stick
-                if options.len() > 1 {
-                    self.format_cache.insert(video_id.clone(), options.clone());
-                }
-                if let Some(Modal::Resolution {
-                    video,
-                    loading,
-                    options: modal_opts,
-                    selected,
-                    task,
-                    ..
-                }) = &mut self.modal
-                    && video.id == video_id
-                {
-                    *loading = false;
-                    *modal_opts = options;
-                    if *selected >= modal_opts.len() {
-                        *selected = 0;
+            AppMessage::FormatsLoaded {
+                video_id,
+                result,
+                tried_cookies,
+            } => {
+                let is_matching_modal = matches!(
+                    &self.modal,
+                    Some(Modal::Resolution { video, .. }) if video.id == video_id
+                );
+
+                match result {
+                    FormatFetchResult::Ok(options) => {
+                        if tried_cookies.is_some() {
+                            self.auth_required_videos.insert(video_id.clone());
+                        }
+                        // Only cache successful multi-option lookups so transient errors don't stick
+                        if options.len() > 1 {
+                            self.format_cache.insert(video_id.clone(), options.clone());
+                        }
+                        if let Some(Modal::Resolution {
+                            video,
+                            loading,
+                            used_cookies,
+                            options: modal_opts,
+                            selected,
+                            task,
+                            ..
+                        }) = &mut self.modal
+                            && video.id == video_id
+                        {
+                            *loading = false;
+                            *used_cookies = tried_cookies;
+                            *modal_opts = options;
+                            if *selected >= modal_opts.len() {
+                                *selected = 0;
+                            }
+                            *task = None;
+                        }
                     }
-                    *task = None;
+                    FormatFetchResult::AuthRequired { reason } => {
+                        self.auth_required_videos.insert(video_id.clone());
+                        if !is_matching_modal {
+                            return;
+                        }
+                        let Some(Modal::Resolution { video, purpose, .. }) = self.modal.take()
+                        else {
+                            return;
+                        };
+                        if self.config.cookies_disabled {
+                            self.set_toast(
+                                ToastKind::Err,
+                                format!("{reason} (--no-cookies is active)"),
+                                4,
+                            );
+                        } else if tried_cookies.is_none()
+                            && let Some(src) = self.effective_smart_cookie()
+                        {
+                            let msg = format!(
+                                "Age-restricted — retrying with {} cookies...",
+                                src.display_label()
+                            );
+                            self.open_resolution_modal_with_cookies(
+                                video,
+                                purpose,
+                                Some(src),
+                                Some(msg),
+                            );
+                        } else {
+                            let error_note = tried_cookies.map(|tried| {
+                                format!(
+                                    "{} cookies were rejected (not signed in / unverified age). Try another browser.",
+                                    tried.display_label()
+                                )
+                            });
+                            self.open_cookie_consent_modal(
+                                PendingCookieAction::Resolution { video, purpose },
+                                reason,
+                                error_note,
+                            );
+                        }
+                    }
+                    FormatFetchResult::CookieReadFailed { reason } => {
+                        if !is_matching_modal {
+                            return;
+                        }
+                        let Some(Modal::Resolution { video, purpose, .. }) = self.modal.take()
+                        else {
+                            return;
+                        };
+                        if self.config.cookies_disabled {
+                            self.set_toast(ToastKind::Err, reason, 4);
+                        } else {
+                            self.open_cookie_consent_modal(
+                                PendingCookieAction::Resolution { video, purpose },
+                                "This video requires signed-in browser cookies.".to_string(),
+                                Some(reason),
+                            );
+                        }
+                    }
+                    FormatFetchResult::Failed { reason } => {
+                        if let Some(Modal::Resolution {
+                            video,
+                            loading,
+                            task,
+                            ..
+                        }) = &mut self.modal
+                            && video.id == video_id
+                        {
+                            *loading = false;
+                            *task = None;
+                        }
+                        self.set_toast(ToastKind::Warn, reason, 4);
+                    }
+                }
+            }
+            AppMessage::PlaybackAuthProbe { mut req, reason } => {
+                self.probe_task = None;
+                let Some(reason) = reason else {
+                    self.set_toast(
+                        ToastKind::Err,
+                        "Playback failed (video unavailable or network error).",
+                        3,
+                    );
+                    return;
+                };
+                self.auth_required_videos.insert(req.video_id.clone());
+                if self.config.cookies_disabled {
+                    self.set_toast(
+                        ToastKind::Err,
+                        format!("{reason} (--no-cookies is active)"),
+                        4,
+                    );
+                    return;
+                }
+                if let Some(src) = self.effective_smart_cookie() {
+                    let lbl = src.display_label();
+                    req.cookie_source = Some(src);
+                    self.pending_playback = Some(req);
+                    self.set_toast(
+                        ToastKind::Info,
+                        format!("Age-restricted — retrying playback with {lbl} cookies..."),
+                        3,
+                    );
+                } else {
+                    self.open_cookie_consent_modal(PendingCookieAction::Play { req }, reason, None);
                 }
             }
             AppMessage::Download { download_id, event } => {
+                let mut dl_cookie_retry: Option<(Video, DownloadKind, CookieSource)> = None;
+                let mut dl_cookie_prompt: Option<(Video, DownloadKind, String, Option<String>)> =
+                    None;
+
                 if let Some(Modal::Download {
                     download_id: active_id,
+                    video,
+                    kind,
+                    used_cookies,
                     stage,
                     cancelling,
                     finished_msg,
                     last_error,
                     cancel_tx,
                     task,
-                    kind,
-                    ..
                 }) = &mut self.modal
                     && *active_id == download_id
                 {
@@ -690,12 +952,56 @@ impl App {
                                 };
                                 *finished_msg = Some((ToastKind::Ok, label));
                             } else {
-                                let label = if is_audio {
-                                    format!("Audio download failed (exit: {exit_code}).")
+                                let err_str = last_error.as_deref().unwrap_or("");
+                                if !self.config.cookies_disabled
+                                    && used_cookies.is_none()
+                                    && is_auth_required_error(err_str)
+                                {
+                                    self.auth_required_videos.insert(video.id.clone());
+                                    if let Some(src) =
+                                        self.config.explicit_cookies.clone().or_else(|| {
+                                            self.session_cookie_source
+                                                .clone()
+                                                .or_else(|| self.saved_cookie_source.clone())
+                                        })
+                                    {
+                                        dl_cookie_retry = Some((video.clone(), kind.clone(), src));
+                                    } else {
+                                        dl_cookie_prompt = Some((
+                                            video.clone(),
+                                            kind.clone(),
+                                            summarize_auth_error(err_str),
+                                            None,
+                                        ));
+                                    }
+                                } else if !self.config.cookies_disabled
+                                    && let Some(tried) = used_cookies.clone()
+                                    && (is_cookie_read_error(err_str)
+                                        || is_auth_required_error(err_str))
+                                {
+                                    let note = if is_cookie_read_error(err_str) {
+                                        summarize_cookie_read_error(err_str, &tried.display_label())
+                                    } else {
+                                        format!(
+                                            "{} cookies were rejected (not signed in / unverified age). Try another browser.",
+                                            tried.display_label()
+                                        )
+                                    };
+                                    dl_cookie_prompt = Some((
+                                        video.clone(),
+                                        kind.clone(),
+                                        "This video requires signed-in browser cookies."
+                                            .to_string(),
+                                        Some(note),
+                                    ));
                                 } else {
-                                    format!("Download failed (exit: {exit_code}).")
-                                };
-                                *finished_msg = Some((ToastKind::Err, label));
+                                    let label = if is_audio {
+                                        format!("Audio download failed (exit: {exit_code}).")
+                                    } else {
+                                        format!("Download failed (exit: {exit_code}).")
+                                    };
+                                    *finished_msg = Some((ToastKind::Err, label));
+                                }
                             }
                         }
                         DownloadEvent::Cancelled => {
@@ -716,6 +1022,22 @@ impl App {
                             *finished_msg = Some((ToastKind::Err, e));
                         }
                     }
+                }
+
+                if let Some((video, kind, src)) = dl_cookie_retry {
+                    let lbl = src.display_label();
+                    self.start_download_with_cookies(video, kind, Some(src));
+                    self.set_toast(
+                        ToastKind::Info,
+                        format!("Age-restricted — retrying download with {lbl} cookies..."),
+                        3,
+                    );
+                } else if let Some((video, kind, reason, error_note)) = dl_cookie_prompt {
+                    self.open_cookie_consent_modal(
+                        PendingCookieAction::Download { video, kind },
+                        reason,
+                        error_note,
+                    );
                 }
             }
         }
@@ -982,12 +1304,11 @@ impl App {
 
     /// Returns `true` only if UI state changed (avoids redrawing on MouseMoved!).
     pub fn handle_mouse(&mut self, mouse: MouseEvent, areas: &RenderAreas) -> bool {
-        // Handle scroll inside Resolution modal
-        if let Some(Modal::Resolution {
-            options, selected, ..
-        }) = &mut self.modal
-        {
-            match mouse.kind {
+        // Handle scroll inside Resolution & CookieConsent modals
+        match &mut self.modal {
+            Some(Modal::Resolution {
+                options, selected, ..
+            }) => match mouse.kind {
                 MouseEventKind::ScrollDown => {
                     if *selected + 1 < options.len() {
                         *selected += 1;
@@ -1003,10 +1324,28 @@ impl App {
                     return false;
                 }
                 _ => return false,
-            }
-        }
-        if self.modal.is_some() {
-            return false;
+            },
+            Some(Modal::CookieConsent {
+                browsers, selected, ..
+            }) => match mouse.kind {
+                MouseEventKind::ScrollDown => {
+                    if *selected + 1 < browsers.len() {
+                        *selected += 1;
+                        return true;
+                    }
+                    return false;
+                }
+                MouseEventKind::ScrollUp => {
+                    if *selected > 0 {
+                        *selected -= 1;
+                        return true;
+                    }
+                    return false;
+                }
+                _ => return false,
+            },
+            Some(_) => return false,
+            None => {}
         }
 
         match self.screen {
@@ -1360,11 +1699,14 @@ impl App {
         if let Some(video) = self.selected_video().cloned() {
             match self.config.mode {
                 LaunchMode::Audio => {
+                    let cookie_source = self.cookie_for_video(&video.id);
                     self.pending_playback = Some(PlaybackRequest {
+                        video_id: video.id,
                         url: video.url,
                         audio_only: true,
                         format: None,
                         format_label: None,
+                        cookie_source,
                     });
                 }
                 LaunchMode::Download => {
@@ -1498,15 +1840,18 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
         let mut close_modal = false;
-        let mut launch_download: Option<(Video, DownloadKind)> = None;
+        let mut launch_download: Option<(Video, DownloadKind, Option<CookieSource>)> = None;
         let mut launch_play: Option<PlaybackRequest> = None;
         let mut confirm_clear_history = false;
+        let mut approve_cookie: Option<(PendingCookieAction, CookieSource, bool)> = None;
+        let mut forget_saved_cookie = false;
 
         if let Some(modal) = &mut self.modal {
             match modal {
                 Modal::Resolution {
                     video,
                     purpose,
+                    used_cookies,
                     options,
                     selected,
                     task,
@@ -1560,13 +1905,16 @@ impl App {
                             .get(*selected)
                             .cloned()
                             .unwrap_or_else(FormatOption::best_auto);
+                        let cookie_src = used_cookies.clone();
                         match *purpose {
                             ResolutionPurpose::Play => {
                                 launch_play = Some(PlaybackRequest {
+                                    video_id: video.id.clone(),
                                     url: video.url.clone(),
                                     audio_only: false,
                                     format: Some(chosen.ytdl_format),
                                     format_label: Some(chosen.label),
+                                    cookie_source: cookie_src,
                                 });
                             }
                             ResolutionPurpose::Download => {
@@ -1576,6 +1924,7 @@ impl App {
                                         format: chosen.ytdl_format,
                                         label: chosen.label,
                                     },
+                                    cookie_src,
                                 ));
                             }
                         }
@@ -1605,6 +1954,67 @@ impl App {
                         let _ = tx.send(());
                     }
                 }
+                Modal::CookieConsent {
+                    action,
+                    browsers,
+                    selected,
+                    has_saved_pref,
+                    ..
+                } => match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        close_modal = true;
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        close_modal = true;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if !browsers.is_empty() {
+                            *selected = selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Char('p') if ctrl => {
+                        if !browsers.is_empty() {
+                            *selected = selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *selected + 1 < browsers.len() {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Char('n') if ctrl => {
+                        if *selected + 1 < browsers.len() {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Home => {
+                        *selected = 0;
+                    }
+                    KeyCode::End => {
+                        if !browsers.is_empty() {
+                            *selected = browsers.len() - 1;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(browser) = browsers.get(*selected) {
+                            approve_cookie =
+                                Some((action.clone(), browser.to_cookie_source(), false));
+                        }
+                        close_modal = true;
+                    }
+                    KeyCode::Char('s' | 'S') if !ctrl => {
+                        if let Some(browser) = browsers.get(*selected) {
+                            approve_cookie =
+                                Some((action.clone(), browser.to_cookie_source(), true));
+                            close_modal = true;
+                        }
+                    }
+                    KeyCode::Char('x' | 'X') if !ctrl && *has_saved_pref => {
+                        *has_saved_pref = false;
+                        forget_saved_cookie = true;
+                    }
+                    _ => {}
+                },
                 Modal::ConfirmClearHistory { .. } => match key.code {
                     KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
                         confirm_clear_history = true;
@@ -1621,6 +2031,12 @@ impl App {
             }
         }
 
+        if forget_saved_cookie {
+            let _ = clear_saved_cookie_source(&self.config.cookie_pref_file);
+            self.saved_cookie_source = None;
+            self.session_cookie_source = None;
+            self.set_toast(ToastKind::Ok, "Cleared saved cookie browser preference.", 3);
+        }
         if close_modal {
             self.modal = None;
         }
@@ -1641,11 +2057,58 @@ impl App {
                 3,
             );
         }
-        if let Some(req) = launch_play {
+        if let Some((action, src, save_pref)) = approve_cookie {
+            let lbl = src.display_label();
+            self.session_cookie_source = Some(src.clone());
+            if save_pref {
+                if save_cookie_source(&self.config.cookie_pref_file, &src).is_ok() {
+                    self.saved_cookie_source = Some(src.clone());
+                    self.set_toast(
+                        ToastKind::Ok,
+                        format!("Saved {lbl} for age-restricted videos."),
+                        3,
+                    );
+                } else {
+                    self.set_toast(
+                        ToastKind::Warn,
+                        format!("Using {lbl} for this session (could not save preference)."),
+                        3,
+                    );
+                }
+            } else {
+                self.set_toast(
+                    ToastKind::Info,
+                    format!("Using {lbl} cookies for this session."),
+                    2,
+                );
+            }
+            match action {
+                PendingCookieAction::Resolution { video, purpose } => {
+                    self.open_resolution_modal_with_cookies(
+                        video,
+                        purpose,
+                        Some(src),
+                        Some(format!("Fetching formats with {lbl} cookies...")),
+                    );
+                }
+                PendingCookieAction::Play { mut req } => {
+                    req.cookie_source = Some(src);
+                    self.pending_playback = Some(req);
+                }
+                PendingCookieAction::Download { video, kind } => {
+                    self.start_download_with_cookies(video, kind, Some(src));
+                }
+            }
+        }
+        if let Some(mut req) = launch_play {
+            if req.cookie_source.is_none() {
+                req.cookie_source = self.cookie_for_video(&req.video_id);
+            }
             self.pending_playback = Some(req);
         }
-        if let Some((video, kind)) = launch_download {
-            self.start_download(video, kind);
+        if let Some((video, kind, cookie_src)) = launch_download {
+            let effective = cookie_src.or_else(|| self.cookie_for_video(&video.id));
+            self.start_download_with_cookies(video, kind, effective);
         }
     }
 
@@ -1682,11 +2145,14 @@ impl App {
     }
 
     fn open_resolution_modal(&mut self, video: Video, purpose: ResolutionPurpose) {
+        let used_cookies = self.cookie_for_video(&video.id);
         if let Some(cached) = self.format_cache.get(&video.id).cloned() {
             self.modal = Some(Modal::Resolution {
                 video,
                 purpose,
                 loading: false,
+                loading_msg: String::new(),
+                used_cookies,
                 options: cached,
                 selected: 0,
                 task: None,
@@ -1694,16 +2160,33 @@ impl App {
             return;
         }
 
+        self.open_resolution_modal_with_cookies(video, purpose, used_cookies, None);
+    }
+
+    fn open_resolution_modal_with_cookies(
+        &mut self,
+        video: Video,
+        purpose: ResolutionPurpose,
+        cookie_source: Option<CookieSource>,
+        custom_loading_msg: Option<String>,
+    ) {
         let vid = video.id.clone();
         let url = video.url.clone();
         let js_args = self.config.ytdlp_js_args.clone();
         let tx = self.tx.clone();
+        let tried = cookie_source.clone();
+
+        let loading_msg = custom_loading_msg.unwrap_or_else(|| match &cookie_source {
+            Some(src) => format!("Fetching formats ({} cookies)...", src.display_label()),
+            None => "Fetching available formats...".to_string(),
+        });
 
         let task = tokio::spawn(async move {
-            let options = fetch_formats(&url, &js_args).await;
+            let result = fetch_formats(&url, &js_args, tried.as_ref()).await;
             let _ = tx.send(AppMessage::FormatsLoaded {
                 video_id: vid,
-                options,
+                result,
+                tried_cookies: tried,
             });
         });
 
@@ -1711,6 +2194,8 @@ impl App {
             video,
             purpose,
             loading: true,
+            loading_msg,
+            used_cookies: cookie_source,
             options: vec![FormatOption::best_auto()],
             selected: 0,
             task: Some(task),
@@ -1718,6 +2203,16 @@ impl App {
     }
 
     fn start_download(&mut self, video: Video, kind: DownloadKind) {
+        let cookie_source = self.cookie_for_video(&video.id);
+        self.start_download_with_cookies(video, kind, cookie_source);
+    }
+
+    fn start_download_with_cookies(
+        &mut self,
+        video: Video,
+        kind: DownloadKind,
+        cookie_source: Option<CookieSource>,
+    ) {
         self.download_id = self.download_id.wrapping_add(1);
         let dl_id = self.download_id;
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -1737,15 +2232,26 @@ impl App {
         let download_dir = self.config.download_dir.clone();
         let js_args = self.config.ytdlp_js_args.clone();
         let kind_clone = kind.clone();
+        let cookie_clone = cookie_source.clone();
 
         let task = tokio::spawn(async move {
-            run_download(url, kind_clone, download_dir, js_args, dl_tx, cancel_rx).await;
+            run_download(
+                url,
+                kind_clone,
+                download_dir,
+                js_args,
+                cookie_clone,
+                dl_tx,
+                cancel_rx,
+            )
+            .await;
         });
 
         self.modal = Some(Modal::Download {
             download_id: dl_id,
             video,
             kind,
+            used_cookies: cookie_source,
             stage: DownloadStage::Starting,
             cancelling: false,
             finished_msg: None,
@@ -1760,6 +2266,9 @@ impl App {
             h.abort();
         }
         if let Some(h) = self.load_more_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.probe_task.take() {
             h.abort();
         }
         if let Some(modal) = &mut self.modal {
@@ -1780,7 +2289,7 @@ impl App {
                         let _ = tokio::time::timeout(Duration::from_millis(1500), h).await;
                     }
                 }
-                Modal::ConfirmClearHistory { .. } => {}
+                Modal::CookieConsent { .. } | Modal::ConfirmClearHistory { .. } => {}
             }
         }
     }
@@ -1839,8 +2348,9 @@ mod tests {
             panic!();
         };
         cfg.history_file = tmp.clone();
+        cfg.cookie_pref_file = tmp.with_extension("cookie_browser");
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut app = App::new(cfg, build_http_client(), Picker::halfblocks(), tx);
+        let mut app = App::new(*cfg, build_http_client(), Picker::halfblocks(), tx);
         for &e in entries.iter().rev() {
             app.history.add(e);
         }
@@ -2004,16 +2514,213 @@ mod tests {
         // Single-option FormatsLoaded fallback must not poison format_cache
         app.handle_message(AppMessage::FormatsLoaded {
             video_id: "aaaaaaaaaaa".into(),
-            options: vec![FormatOption::best_auto()],
+            result: FormatFetchResult::Ok(vec![FormatOption::best_auto()]),
+            tried_cookies: None,
         });
         assert!(!app.format_cache.contains_key("aaaaaaaaaaa"));
 
         app.handle_message(AppMessage::FormatsLoaded {
             video_id: "aaaaaaaaaaa".into(),
-            options: vec![FormatOption::best_auto(), FormatOption::for_height(1080)],
+            result: FormatFetchResult::Ok(vec![
+                FormatOption::best_auto(),
+                FormatOption::for_height(1080),
+            ]),
+            tried_cookies: None,
         });
         assert_eq!(app.format_cache["aaaaaaaaaaa"].len(), 2);
 
-        let _ = std::fs::remove_file(tmp);
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("cookie_browser"));
+    }
+
+    #[test]
+    fn test_cookie_consent_modal_flow_session_save_forget_and_no_loop() {
+        let (mut app, tmp) = make_app_with_history(&[]);
+        let pref_path = tmp.with_extension("cookie_browser");
+        let video = Video {
+            id: "age12345678".into(),
+            title: "Age Restricted Video".into(),
+            channel: "Creator".into(),
+            duration: "4:20".into(),
+            is_live: false,
+            view_count: Some(1000),
+            views_display: "1.0K".into(),
+            age_display: "1 year ago".into(),
+            upload_ts: Some(1_700_000_000),
+            thumb_url: None,
+            url: "https://www.youtube.com/watch?v=age12345678".into(),
+            relevance_rank: 0,
+        };
+
+        // 1. AuthRequired without saved cookies -> opens Modal::CookieConsent
+        app.modal = Some(Modal::Resolution {
+            video: video.clone(),
+            purpose: ResolutionPurpose::Play,
+            loading: true,
+            loading_msg: "Fetching available formats...".into(),
+            used_cookies: None,
+            options: vec![FormatOption::best_auto()],
+            selected: 0,
+            task: None,
+        });
+        app.handle_message(AppMessage::FormatsLoaded {
+            video_id: video.id.clone(),
+            result: FormatFetchResult::AuthRequired {
+                reason: "Age-restricted".into(),
+            },
+            tried_cookies: None,
+        });
+        assert!(matches!(app.modal, Some(Modal::CookieConsent { .. })));
+        assert!(app.auth_required_videos.contains(&video.id));
+
+        // 2. Inject mock detected browsers & approve for session only (Enter) on Play action
+        app.modal = Some(Modal::CookieConsent {
+            action: PendingCookieAction::Play {
+                req: PlaybackRequest {
+                    video_id: video.id.clone(),
+                    url: video.url.clone(),
+                    audio_only: true,
+                    format: None,
+                    format_label: None,
+                    cookie_source: None,
+                },
+            },
+            reason: "Age-restricted".into(),
+            error_note: None,
+            browsers: vec![
+                DetectedBrowser {
+                    label: "Firefox".into(),
+                    spec: "firefox".into(),
+                    note: "recommended",
+                },
+                DetectedBrowser {
+                    label: "Brave".into(),
+                    spec: "brave".into(),
+                    note: "may use keyring",
+                },
+            ],
+            selected: 0,
+            has_saved_pref: false,
+        });
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        assert_eq!(
+            app.session_cookie_source,
+            Some(CookieSource::from_browser_spec("firefox"))
+        );
+        assert!(app.saved_cookie_source.is_none());
+        assert!(
+            !pref_path.exists(),
+            "session-only consent must not write to disk"
+        );
+        let pb = app
+            .pending_playback
+            .take()
+            .expect("expected playback launch");
+        assert_eq!(
+            pb.cookie_source,
+            Some(CookieSource::from_browser_spec("firefox"))
+        );
+
+        // 3. Approve with 'S' (Remember) persists browser spec to disk
+        app.modal = Some(Modal::CookieConsent {
+            action: PendingCookieAction::Play {
+                req: PlaybackRequest {
+                    video_id: video.id.clone(),
+                    url: video.url.clone(),
+                    audio_only: true,
+                    format: None,
+                    format_label: None,
+                    cookie_source: None,
+                },
+            },
+            reason: "Age-restricted".into(),
+            error_note: None,
+            browsers: vec![
+                DetectedBrowser {
+                    label: "Firefox".into(),
+                    spec: "firefox".into(),
+                    note: "recommended",
+                },
+                DetectedBrowser {
+                    label: "Brave".into(),
+                    spec: "brave".into(),
+                    note: "may use keyring",
+                },
+            ],
+            selected: 1,
+            has_saved_pref: false,
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert_eq!(
+            app.saved_cookie_source,
+            Some(CookieSource::from_browser_spec("brave"))
+        );
+        assert_eq!(
+            load_saved_cookie_source(&pref_path),
+            Some(CookieSource::from_browser_spec("brave"))
+        );
+        app.pending_playback = None;
+
+        // 4. If cookies WERE tried and STILL rejected -> reopens CookieConsent with error_note (no infinite loop!)
+        app.modal = Some(Modal::Resolution {
+            video: video.clone(),
+            purpose: ResolutionPurpose::Play,
+            loading: true,
+            loading_msg: "Retrying...".into(),
+            used_cookies: Some(CookieSource::from_browser_spec("brave")),
+            options: vec![FormatOption::best_auto()],
+            selected: 0,
+            task: None,
+        });
+        app.handle_message(AppMessage::FormatsLoaded {
+            video_id: video.id.clone(),
+            result: FormatFetchResult::AuthRequired {
+                reason: "Age-restricted".into(),
+            },
+            tried_cookies: Some(CookieSource::from_browser_spec("brave")),
+        });
+        match &app.modal {
+            Some(Modal::CookieConsent {
+                error_note: Some(note),
+                has_saved_pref,
+                ..
+            }) => {
+                assert!(note.contains("Brave"));
+                assert!(*has_saved_pref);
+            }
+            other => panic!("expected CookieConsent with error_note, got {other:?}"),
+        }
+
+        // 5. Pressing 'X' forgets saved preference cleanly
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(app.saved_cookie_source.is_none());
+        assert!(!pref_path.exists());
+
+        // 6. --no-cookies disables prompt and shows error toast instead
+        app.config.cookies_disabled = true;
+        app.modal = Some(Modal::Resolution {
+            video: video.clone(),
+            purpose: ResolutionPurpose::Play,
+            loading: true,
+            loading_msg: String::new(),
+            used_cookies: None,
+            options: vec![FormatOption::best_auto()],
+            selected: 0,
+            task: None,
+        });
+        app.handle_message(AppMessage::FormatsLoaded {
+            video_id: video.id.clone(),
+            result: FormatFetchResult::AuthRequired {
+                reason: "Age-restricted".into(),
+            },
+            tried_cookies: None,
+        });
+        assert!(app.modal.is_none());
+        assert!(app.toast.as_ref().unwrap().message.contains("--no-cookies"));
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&pref_path);
     }
 }

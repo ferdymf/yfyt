@@ -5,6 +5,13 @@ All notable changes to `yfyt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Native on-demand age-restricted / sign-in-required video handling: detects initialized local browser profiles across Linux & macOS (Firefox incl. XDG/Flatpak/Snap, Zen, LibreWolf, Floorp, Brave, Chrome, Chromium, Vivaldi, Edge, Opera, Safari) and shows an explicit confirmation modal (`Enter` for session only, `S` to save browser name, `X` to forget, `Esc` to cancel) without ever reading or storing cookie data in `yfyt`.
+- Smart automatic retry with browser cookies across resolution fetching (`yt-dlp -F`), video/MP3 downloads (`Ctrl+D`/`Ctrl+A`), and direct playback (`mpv` / `--audio` mode).
+- Explicit CLI flags (`--cookies-from-browser`, `--cookies`, `--no-cookies`) and environment variables (`YFYT_COOKIES_FROM_BROWSER`, `YFYT_COOKIES`).
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

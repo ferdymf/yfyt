@@ -36,6 +36,7 @@
   - Streams live MKV video (`Ctrl+D`) or MP3 audio (`Ctrl+A`) downloads with a smooth braille progress bar (`⣿` / `⣀`).
   - Pressing `Esc` or `Ctrl+C` cleanly sends `SIGTERM` to `yt-dlp` and removes all newly created partial/temp files (`.part`, `.ytdl`, `.temp`) without touching existing downloads.
 - **Responsive Monochrome Layout**: Automatically adapts across wide split-pane monitors (`>= 100` cols), standard `80×24` terminals (`72–99` cols, keeping thumbnail previews visible), and narrow tiling-WM splits (`< 72` cols), with Unicode/CJK/emoji-accurate column alignment and full mouse click, double-click, and scroll support.
+- **On-Demand Age-Restricted Video Support**: Normal browsing and playback stay 100% cookie-free; when YouTube requires an age-verified / signed-in account, `yfyt` detects local browser profiles (Firefox, Zen, LibreWolf, Brave, Chrome, Chromium, Vivaldi, Edge, Opera, Safari) and asks for explicit confirmation (`Enter` for session only, `S` to remember the browser name, `Esc` to cancel). `yfyt` never reads or stores cookie data itself — it forwards `--cookies-from-browser` directly to `yt-dlp` and `mpv`.
 - **Cross-Platform Friendly**: Follows XDG Base Directory paths on Linux and native paths on macOS, respects your `~/.config/mpv/mpv.conf`, supports `wl-copy`, `xclip`, `xsel`, `pbcopy`, and falls back to OSC 52 terminal clipboard.
 
 ---
@@ -126,14 +127,17 @@ alias yt='yfyt'
 ## Usage
 
 ```bash
-yfyt                         # Open interactive search screen
-yfyt "rust programming"      # Search directly
-yfyt --audio "lofi beats"    # Default Enter plays audio only via mpv
-yfyt --download "tutorial"   # Default Enter opens download resolution picker
-yfyt --ytdlp "query"         # Force yt-dlp search backend instead of InnerTube
-yfyt -- --query-with-dashes  # Pass queries beginning with "--"
-yfyt --help                  # Show CLI help & environment variables
-yfyt --version               # Print version
+yfyt                                     # Open interactive search screen
+yfyt "rust programming"                  # Search directly
+yfyt --audio "lofi beats"                # Default Enter plays audio only via mpv
+yfyt --download "tutorial"               # Default Enter opens download resolution picker
+yfyt --ytdlp "query"                     # Force yt-dlp search backend instead of InnerTube
+yfyt --cookies-from-browser firefox "q"  # Explicitly use browser cookies for playback/downloads
+yfyt --cookies ~/cookies.txt "q"         # Explicitly use a Netscape cookies.txt file
+yfyt --no-cookies "q"                    # Disable saved cookie preference & prompts
+yfyt -- --query-with-dashes              # Pass queries beginning with "--"
+yfyt --help                              # Show CLI help & environment variables
+yfyt --version                           # Print version
 ```
 
 > Note: `--audio` and `--download` only change what plain `Enter` does — explicit shortcuts (`Ctrl+D`, `Ctrl+A`, `Ctrl+Y`) always keep their dedicated actions.
@@ -173,11 +177,12 @@ yfyt --version               # Print version
 | `Esc` | Clear filter (first press) / back to Search |
 | `Ctrl+C` | Quit |
 
-### Modals (Resolution / Download / Clear History)
+### Modals (Resolution / Download / Cookie Consent / Clear History)
 | Key | Action |
 |---|---|
-| `↑` / `↓` / `j` / `k` / `Home` / `End` / `Ctrl+P` / `Ctrl+N` | Move resolution selection |
-| `Enter` | Confirm selection (or skip loading to `Best (auto)`) |
+| `↑` / `↓` / `j` / `k` / `Home` / `End` / `Ctrl+P` / `Ctrl+N` | Move selection |
+| `Enter` | Confirm selection (skip loading to `Best (auto)`, or allow browser cookies for this session) |
+| `S` / `X` *(Cookie Consent modal)* | Remember selected browser preference / forget saved preference |
 | `Esc` / `Ctrl+C` | Cancel modal or cancel active download & clean partial files |
 
 ---
@@ -187,9 +192,11 @@ yfyt --version               # Print version
 | Variable | Linux Default | macOS Default | Purpose |
 |---|---|---|---|
 | `YFYT_CACHE_DIR` | `$XDG_CACHE_HOME/yfyt` (`~/.cache/yfyt`) | `~/Library/Caches/yfyt` | Thumbnail disk cache |
-| `YFYT_STATE_DIR` | `$XDG_STATE_HOME/yfyt` (`~/.local/state/yfyt`) | `~/Library/Application Support/yfyt` | Search history (`search_history`) |
+| `YFYT_STATE_DIR` | `$XDG_STATE_HOME/yfyt` (`~/.local/state/yfyt`) | `~/Library/Application Support/yfyt` | Search history & saved cookie browser name |
 | `YFYT_DOWNLOAD_DIR` | `$XDG_VIDEOS_DIR/yfyt` (`~/Videos/yfyt`) | `~/Movies/yfyt` | Video & MP3 downloads |
 | `YFYT_MPV_ARGS` | *(empty)* | *(empty)* | Extra flags passed to `mpv` (supports quotes) |
+| `YFYT_COOKIES_FROM_BROWSER` | *(empty)* | *(empty)* | Default browser for YouTube cookies (e.g. `firefox`) |
+| `YFYT_COOKIES` | *(empty)* | *(empty)* | Path to a Netscape `cookies.txt` file |
 
 Example custom `mpv` flags (e.g. for Arch Linux + PipeWire + VA-API):
 
@@ -211,6 +218,7 @@ export YFYT_MPV_ARGS="--hwdec=vaapi --vo=gpu --ao=pipewire --audio-buffer=0.2"
 | [`src/history.rs`](src/history.rs) | Deduplicated MRU search history (`0600` atomic writes), prefix autosuggestion |
 | [`src/models.rs`](src/models.rs) | Data models, view/duration/age formatters, control-char sanitizer, braille progress bar renderer |
 | [`src/config.rs`](src/config.rs) | CLI flag parser, XDG/macOS path resolution, dependency & JS runtime auto-detection |
+| [`src/cookies.rs`](src/cookies.rs) | Cross-platform browser profile detection, auth-error classification, and `yt-dlp`/`mpv` cookie forwarding |
 | [`src/clipboard.rs`](src/clipboard.rs) | Wayland (`wl-copy`), X11 (`xclip`/`xsel`), macOS (`pbcopy`), and OSC 52 clipboard support |
 
 ---
@@ -220,6 +228,7 @@ export YFYT_MPV_ARGS="--hwdec=vaapi --vo=gpu --ao=pipewire --audio-buffer=0.2"
 - **Missing resolutions or `yt-dlp` format warnings**: Install `deno` (recommended) or `node` — `yfyt` detects them automatically and passes `--js-runtimes` to `yt-dlp` and `mpv`.
 - **Icons show as boxes (`□`)**: Configure your terminal to use a [Nerd Font](https://www.nerdfonts.com/) (e.g. JetBrainsMono Nerd Font, FiraCode Nerd Font).
 - **Hardware decoding issues in `mpv`**: By default `yfyt` passes `--hwdec=auto-safe` and respects `~/.config/mpv/mpv.conf`. Override via `YFYT_MPV_ARGS="--hwdec=no"` or your preferred backend.
+- **Age-restricted / sign-in required videos**: `yfyt` automatically detects age-restricted videos and prompts to use your local browser's cookies via `yt-dlp` / `mpv`. On Linux, **Firefox** works out of the box without keyring decryption; Chromium/Brave require an unlocked OS keyring (or pass `--cookies /path/to/cookies.txt`). On macOS, Safari requires Full Disk Access for your terminal.
 - **InnerTube search fails or returns unexpected results**: Run with `yfyt --ytdlp "<query>"` (note that `yfyt` already falls back to `yt-dlp` automatically on network/schema errors).
 
 ---

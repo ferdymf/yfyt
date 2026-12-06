@@ -1093,11 +1093,13 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
             video,
             purpose,
             loading,
+            loading_msg,
+            used_cookies,
             options,
             selected,
             ..
         } => {
-            let popup_w = area.width.saturating_sub(4).clamp(32, 54);
+            let popup_w = area.width.saturating_sub(4).clamp(32, 56);
             let list_rows = if *loading {
                 3u16
             } else {
@@ -1108,9 +1110,15 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
 
             frame.render_widget(Clear, rect);
 
-            let title_badge = match purpose {
-                ResolutionPurpose::Play => " Resolution ❯ ",
-                ResolutionPurpose::Download => " Download Resolution ❯ ",
+            let title_badge = match (purpose, used_cookies) {
+                (ResolutionPurpose::Play, Some(src)) => {
+                    format!(" Resolution · {} cookies ❯ ", src.display_label())
+                }
+                (ResolutionPurpose::Download, Some(src)) => {
+                    format!(" Download · {} cookies ❯ ", src.display_label())
+                }
+                (ResolutionPurpose::Play, None) => " Resolution ❯ ".to_string(),
+                (ResolutionPurpose::Download, None) => " Download Resolution ❯ ".to_string(),
             };
 
             let block = Block::default()
@@ -1164,6 +1172,13 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
             );
 
             if *loading {
+                let status_text = if loading_msg.is_empty() {
+                    "Fetching available formats..."
+                } else {
+                    loading_msg.as_str()
+                };
+                let clipped_status =
+                    truncate_width(status_text, chunks[2].width.saturating_sub(3) as usize);
                 let lines = vec![
                     Line::default(),
                     Line::from(vec![
@@ -1171,10 +1186,7 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
                             format!("{}  ", app.spinner_char()),
                             Style::default().fg(Color::DarkGray),
                         ),
-                        Span::styled(
-                            "Fetching available formats...",
-                            Style::default().fg(Color::White),
-                        ),
+                        Span::styled(clipped_status, Style::default().fg(Color::White)),
                     ]),
                 ];
                 frame.render_widget(Paragraph::new(lines), chunks[2]);
@@ -1233,6 +1245,7 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
         Modal::Download {
             video,
             kind,
+            used_cookies,
             stage,
             cancelling,
             finished_msg,
@@ -1245,9 +1258,15 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
 
             frame.render_widget(Clear, rect);
 
-            let title_text = match kind {
-                DownloadKind::Video { .. } => " ↓ Download Video ",
-                DownloadKind::AudioMp3 => " ♪ Download MP3 ",
+            let title_text = match (kind, used_cookies) {
+                (DownloadKind::Video { .. }, Some(src)) => {
+                    format!(" ↓ Download Video · {} cookies ", src.display_label())
+                }
+                (DownloadKind::AudioMp3, Some(src)) => {
+                    format!(" ♪ Download MP3 · {} cookies ", src.display_label())
+                }
+                (DownloadKind::Video { .. }, None) => " ↓ Download Video ".to_string(),
+                (DownloadKind::AudioMp3, None) => " ♪ Download MP3 ".to_string(),
             };
 
             let block = Block::default()
@@ -1459,6 +1478,200 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
                     chunks[6],
                 );
             }
+        }
+        Modal::CookieConsent {
+            reason,
+            error_note,
+            browsers,
+            selected,
+            has_saved_pref,
+            ..
+        } => {
+            let popup_w = area.width.saturating_sub(4).clamp(44, 66);
+            let inner_w_est = popup_w.saturating_sub(4) as usize;
+            let reason_rows =
+                estimate_wrapped_lines(reason, inner_w_est.saturating_sub(3)).clamp(1, 2) as u16;
+            let err_rows = error_note.as_deref().map_or(0, |e| {
+                estimate_wrapped_lines(e, inner_w_est.saturating_sub(3)).clamp(1, 2) as u16
+            });
+            let list_rows = if browsers.is_empty() {
+                3u16
+            } else {
+                (browsers.len() as u16).clamp(1, 6)
+            };
+            let popup_h =
+                (reason_rows + err_rows + list_rows + 7).min(area.height.saturating_sub(2));
+            let rect = centered_rect(popup_w, popup_h, area);
+
+            frame.render_widget(Clear, rect);
+
+            let block = Block::default()
+                .title(Span::styled(
+                    " ⚠ Sign-In / Age-Restricted Video ",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::Gray));
+
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+
+            if inner.width < 16 || inner.height < 6 {
+                return;
+            }
+
+            let pad_area = Rect {
+                x: inner.x + 1,
+                y: inner.y,
+                width: inner.width.saturating_sub(2),
+                height: inner.height,
+            };
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(reason_rows), // Explanation
+                    Constraint::Length(err_rows),    // Optional previous cookie error
+                    Constraint::Length(1),           // Divider
+                    Constraint::Min(1),              // Browser list / fallback help
+                    Constraint::Length(1),           // Privacy reassurance
+                    Constraint::Length(1),           // Key hints
+                ])
+                .split(pad_area);
+
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        "⚠  ",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(reason.as_str(), Style::default().fg(Color::White)),
+                ]))
+                .wrap(Wrap { trim: true }),
+                chunks[0],
+            );
+
+            if let Some(err) = error_note {
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            "✗  ",
+                            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(err.as_str(), Style::default().fg(Color::Red)),
+                    ]))
+                    .wrap(Wrap { trim: true }),
+                    chunks[1],
+                );
+            }
+
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "─".repeat(chunks[2].width as usize),
+                    Style::default().fg(Color::DarkGray),
+                )),
+                chunks[2],
+            );
+
+            if browsers.is_empty() {
+                let help_lines = vec![
+                    Line::from(Span::styled(
+                        "No initialized browser profile detected on this device.",
+                        Style::default().fg(Color::Gray),
+                    )),
+                    Line::from(vec![
+                        Span::styled("Pass ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            "--cookies-from-browser <name>",
+                            Style::default().fg(Color::White),
+                        ),
+                        Span::styled(" or ", Style::default().fg(Color::DarkGray)),
+                        Span::styled("--cookies <file>", Style::default().fg(Color::White)),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("or set ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            "YFYT_COOKIES_FROM_BROWSER",
+                            Style::default().fg(Color::Gray),
+                        ),
+                        Span::styled(" / ", Style::default().fg(Color::DarkGray)),
+                        Span::styled("YFYT_COOKIES", Style::default().fg(Color::Gray)),
+                    ]),
+                ];
+                frame.render_widget(Paragraph::new(help_lines), chunks[3]);
+            } else {
+                let max_vis = (chunks[3].height as usize).max(1);
+                let scroll_start = selected.saturating_sub(max_vis - 1);
+                let mut lines = Vec::with_capacity(browsers.len().min(max_vis));
+                for (i, browser) in browsers.iter().enumerate().skip(scroll_start).take(max_vis) {
+                    let is_sel = i == *selected;
+                    let mut spans = if is_sel {
+                        vec![
+                            Span::styled(
+                                "▶ ",
+                                Style::default()
+                                    .fg(Color::White)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                browser.label.as_str(),
+                                Style::default()
+                                    .fg(Color::White)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ]
+                    } else {
+                        vec![
+                            Span::raw("  "),
+                            Span::styled(browser.label.as_str(), Style::default().fg(Color::Gray)),
+                        ]
+                    };
+                    if !browser.note.is_empty() {
+                        spans.push(Span::styled(
+                            format!("  ·  {}", browser.note),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
+                }
+                frame.render_widget(Paragraph::new(lines), chunks[3]);
+            }
+
+            let privacy = truncate_width(
+                "Cookies are never stored by yfyt — passed directly to yt-dlp/mpv.",
+                chunks[4].width as usize,
+            );
+            frame.render_widget(
+                Paragraph::new(Span::styled(privacy, Style::default().fg(Color::DarkGray))),
+                chunks[4],
+            );
+
+            let hints = if browsers.is_empty() {
+                vec![
+                    Span::styled("[Esc]", Style::default().fg(Color::DarkGray)),
+                    Span::styled(" Close", Style::default().fg(Color::Gray)),
+                ]
+            } else {
+                let mut h = vec![
+                    Span::styled("[Enter]", Style::default().fg(Color::DarkGray)),
+                    Span::styled(" Session   ", Style::default().fg(Color::White)),
+                    Span::styled("[S]", Style::default().fg(Color::DarkGray)),
+                    Span::styled(" Remember   ", Style::default().fg(Color::Gray)),
+                ];
+                if *has_saved_pref {
+                    h.push(Span::styled("[X]", Style::default().fg(Color::DarkGray)));
+                    h.push(Span::styled(" Forget   ", Style::default().fg(Color::Gray)));
+                }
+                h.push(Span::styled("[Esc]", Style::default().fg(Color::DarkGray)));
+                h.push(Span::styled(" Cancel", Style::default().fg(Color::Gray)));
+                h
+            };
+            frame.render_widget(Paragraph::new(Line::from(hints)), chunks[5]);
         }
         Modal::ConfirmClearHistory { count } => {
             let popup_w = area.width.saturating_sub(4).clamp(36, 52);
@@ -1724,7 +1937,7 @@ mod tests {
             panic!("expected Run");
         };
         let (tx, _rx) = mpsc::unbounded_channel::<AppMessage>();
-        App::new(cfg, build_http_client(), Picker::halfblocks(), tx)
+        App::new(*cfg, build_http_client(), Picker::halfblocks(), tx)
     }
 
     fn render_to_string(app: &mut App, w: u16, h: u16) -> String {
@@ -1826,6 +2039,8 @@ mod tests {
             video: vid.clone(),
             purpose: ResolutionPurpose::Play,
             loading: false,
+            loading_msg: String::new(),
+            used_cookies: None,
             options: vec![FormatOption::best_auto(), FormatOption::for_height(1080)],
             selected: 1,
             task: None,
@@ -1837,11 +2052,12 @@ mod tests {
         // 5. Download progress modal with braille bar
         app.modal = Some(Modal::Download {
             download_id: 1,
-            video: vid,
+            video: vid.clone(),
             kind: DownloadKind::Video {
                 format: "best".into(),
                 label: "1080p  · Full HD".into(),
             },
+            used_cookies: None,
             stage: DownloadStage::Downloading {
                 percent: 62.5,
                 speed: "12.4MiB/s".into(),
@@ -1858,7 +2074,36 @@ mod tests {
         assert!(s4.contains("12.4MiB/s"));
         assert!(s4.contains('⣿'));
 
-        // 6. Horizontal scroll window keeps long inputs & Unicode cursors visible
+        // 6. Cookie consent modal (age-restricted video)
+        app.modal = Some(Modal::CookieConsent {
+            action: crate::app::PendingCookieAction::Resolution {
+                video: vid,
+                purpose: ResolutionPurpose::Play,
+            },
+            reason: "This video is age-restricted and requires an age-verified YouTube account."
+                .into(),
+            error_note: None,
+            browsers: vec![
+                crate::cookies::DetectedBrowser {
+                    label: "Firefox".into(),
+                    spec: "firefox".into(),
+                    note: "recommended",
+                },
+                crate::cookies::DetectedBrowser {
+                    label: "Brave".into(),
+                    spec: "brave".into(),
+                    note: "may use keyring",
+                },
+            ],
+            selected: 0,
+            has_saved_pref: false,
+        });
+        let s5 = render_to_string(&mut app, 100, 28);
+        assert!(s5.contains("Age-Restricted"));
+        assert!(s5.contains("Firefox"));
+        assert!(s5.contains("Remember"));
+
+        // 7. Horizontal scroll window keeps long inputs & Unicode cursors visible
         let (vis, col) = visible_input_window("abcdefghijklmnopqrstuvwxyz", 26, 10);
         assert_eq!(vis, "qrstuvwxyz");
         assert_eq!(col, 10);

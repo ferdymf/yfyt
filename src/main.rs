@@ -2,6 +2,7 @@ mod app;
 mod cache;
 mod clipboard;
 mod config;
+mod cookies;
 mod history;
 mod models;
 mod ui;
@@ -114,7 +115,7 @@ fn enter_tui() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
     init
 }
 
-fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) {
+fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) -> Option<i32> {
     let url = &req.url;
     let sep = "─".repeat(url.len() + 3);
     println!();
@@ -123,12 +124,24 @@ fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) {
     println!("  \x1b[90m{sep}\x1b[0m");
     println!();
 
+    let cookie_args = req
+        .cookie_source
+        .as_ref()
+        .map(cookies::CookieSource::mpv_args)
+        .unwrap_or_default();
+    let cookie_suffix = req
+        .cookie_source
+        .as_ref()
+        .map(|s| format!("  \x1b[90m·  {} cookies\x1b[0m", s.display_label()))
+        .unwrap_or_default();
+
     let mut cmd = StdCommand::new("mpv");
     if req.audio_only {
-        println!("  \x1b[1;97m♪\x1b[0m  \x1b[90mPlaying audio...\x1b[0m");
+        println!("  \x1b[1;97m♪\x1b[0m  \x1b[90mPlaying audio...\x1b[0m{cookie_suffix}");
         println!();
         cmd.args(["--no-video", "--ytdl-format=bestaudio"])
             .args(&config.mpv_js_args)
+            .args(&cookie_args)
             .args(&config.mpv_extra_args)
             .arg(url);
     } else {
@@ -137,20 +150,24 @@ fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) {
             .format
             .as_deref()
             .unwrap_or("bestvideo[vcodec!*=av01]+bestaudio/best");
-        println!("  \x1b[1;97m▶\x1b[0m  Playing  \x1b[90m·\x1b[0m  \x1b[97m{label}\x1b[0m");
+        println!(
+            "  \x1b[1;97m▶\x1b[0m  Playing  \x1b[90m·\x1b[0m  \x1b[97m{label}\x1b[0m{cookie_suffix}"
+        );
         println!();
         cmd.arg("--hwdec=auto-safe")
             .arg(format!("--ytdl-format={fmt}"))
             .args(&config.mpv_js_args)
+            .args(&cookie_args)
             .args(&config.mpv_extra_args)
             .arg(url);
     }
 
-    let _ = cmd
-        .stdin(Stdio::inherit())
+    cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .status();
+        .status()
+        .ok()
+        .and_then(|s| s.code())
 }
 
 #[tokio::main]
@@ -172,7 +189,7 @@ async fn main() {
             println!("yfyt {}", env!("CARGO_PKG_VERSION"));
             return;
         }
-        Ok(CliOutcome::Run(cfg)) => cfg,
+        Ok(CliOutcome::Run(cfg)) => *cfg,
         Err(err) => {
             eprintln!("  \x1b[1;31m✗\x1b[0m  {err}");
             std::process::exit(1);
@@ -268,8 +285,10 @@ async fn main() {
             restore_terminal();
 
             let cfg_clone = app.config.clone();
-            let mpv_task = tokio::task::spawn_blocking(move || run_mpv_playback(&req, &cfg_clone));
-            let _ = mpv_task.await;
+            let req_for_mpv = req.clone();
+            let mpv_task =
+                tokio::task::spawn_blocking(move || run_mpv_playback(&req_for_mpv, &cfg_clone));
+            let exit_code = mpv_task.await.ok().flatten();
 
             if let Some(ref mut si) = sigint {
                 while si.recv().now_or_never_noop() {}
@@ -283,12 +302,14 @@ async fn main() {
             }
             input_reader = InputReader::start(ev_tx.clone());
             app.reset_protocols_after_mpv();
+            app.on_mpv_exit(req, exit_code);
             needs_redraw = true;
             continue;
         }
 
         let is_animating = app.is_searching
             || app.is_loading_more
+            || app.probe_task.is_some()
             || app.toast.is_some()
             || !app.thumbs_in_flight.is_empty()
             || matches!(
