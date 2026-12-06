@@ -103,9 +103,9 @@ brew install yt-dlp mpv ffmpeg deno
 Download the latest release archive (`x86_64` or `arm64` for Linux & macOS) from [**GitHub Releases**](https://github.com/ferdymf/yfyt/releases/latest):
 
 ```bash
-# Example (Linux x86_64 — adjust target & version for your platform):
-tar -xzf yfyt-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
-install -Dm755 yfyt-v0.2.0-x86_64-unknown-linux-gnu/yfyt ~/.local/bin/yfyt
+# Example (Linux x86_64 — adjust os & arch for your platform):
+tar -xzf yfyt-v0.2.0-linux-x86_64.tar.gz
+install -Dm755 yfyt-v0.2.0-linux-x86_64/yfyt ~/.local/bin/yfyt
 ```
 
 ### Install directly with Cargo
