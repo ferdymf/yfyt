@@ -1,6 +1,6 @@
 # Maintainer: ferdymf <https://github.com/ferdymf>
 pkgname=yfyt-bin
-pkgver=0.4.0
+pkgver=0.4.1
 pkgrel=1
 pkgdesc="Minimalist, fast YouTube TUI & CLI written in Rust"
 arch=('x86_64' 'aarch64')
@@ -20,8 +20,8 @@ options=('!strip')
 source_x86_64=("${pkgname}-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/yfyt-v${pkgver}-linux-x86_64.tar.gz")
 source_aarch64=("${pkgname}-${pkgver}-aarch64.tar.gz::${url}/releases/download/v${pkgver}/yfyt-v${pkgver}-linux-arm64.tar.gz")
 
-sha256sums_x86_64=('251cfeddb9ba41905c1814ff6fb34d123740ab94fce31b7684b5ba5cd2afb4d8')
-sha256sums_aarch64=('9b86d65ef06d0333db302bc372e47c36e8f34ff5c6bafd9fff96757c783692a7')
+sha256sums_x86_64=('c665acd4d67847adcddee8724a98bfb45da19b82aa55453d87ffdcf85a5ad21f')
+sha256sums_aarch64=('c3e19bce611c706c409cda899212f299df0b264f81dbe4d929dd87a7d45359c3')
 
 package() {
   local _arch_dir
