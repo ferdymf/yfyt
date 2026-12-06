@@ -5,12 +5,18 @@ All notable changes to `yfyt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-06
 
 ### Added
+- Optional TOML configuration file (`~/.config/yfyt/config.toml` on Linux, `~/Library/Application Support/yfyt/config.toml` on macOS, or `--config` / `YFYT_CONFIG`) with `yfyt --init-config` starter generator and strict unknown-key validation.
+- Configurable default sort order (`sort` / `--sort`) and default playback/download quality (`quality` / `--quality`, skipping the resolution picker when set; `Ctrl+R` always opens the picker on demand).
+- Automated GitHub Releases workflow (`.github/workflows/release.yml`) building stripped prebuilt binaries + `SHA256SUMS.txt` for Linux (`x86_64`, `aarch64`) and macOS (`aarch64`, `x86_64`).
 - Native on-demand age-restricted / sign-in-required video handling: detects initialized local browser profiles across Linux & macOS (Firefox incl. XDG/Flatpak/Snap, Zen, LibreWolf, Floorp, Waterfox, Brave & Brave Origin/Beta/Nightly, Chrome, Chromium, Thorium, Helium, Vivaldi, Edge, Opera, Safari) and shows an explicit confirmation modal (`Enter` for session only, `S` to save browser name, `X` to forget, `Esc` to cancel) without ever reading or storing cookie data in `yfyt`.
 - Smart automatic retry with browser cookies across resolution fetching (`yt-dlp -F`), video/MP3 downloads (`Ctrl+D`/`Ctrl+A`), and direct playback (`mpv` / `--audio` mode).
 - Explicit CLI flags (`--cookies-from-browser`, `--cookies`, `--no-cookies`) and environment variables (`YFYT_COOKIES_FROM_BROWSER`, `YFYT_COOKIES`).
+
+### Fixed
+- Fuzzy filter selection now resets to the top match when editing the filter query, failed `yt-dlp -F` lookups no longer poison the format cache, download cancellation terminates the full `yt-dlp`/`ffmpeg` process group without deleting pre-existing `.part` files, and clipboard commands use a 500 ms timeout so they never freeze the TUI.
 
 ## [0.1.0] - 2026-12-06
 

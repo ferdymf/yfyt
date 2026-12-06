@@ -259,6 +259,7 @@ impl App {
             })
         };
 
+        let default_sort = config.default_sort;
         let mut app = Self {
             config,
             http_client,
@@ -285,7 +286,7 @@ impl App {
             is_loading_more: false,
             continuation: None,
             videos: Vec::new(),
-            sort_mode: SortMode::Newest,
+            sort_mode: default_sort,
             filter_input: String::new(),
             filtered: Vec::new(),
             selected: 0,
@@ -1734,10 +1735,32 @@ impl App {
                     });
                 }
                 LaunchMode::Download => {
-                    self.open_resolution_modal(video, ResolutionPurpose::Download);
+                    if let Some(opt) = self.config.default_quality.to_format_option() {
+                        self.start_download(
+                            video,
+                            DownloadKind::Video {
+                                format: opt.ytdl_format,
+                                label: opt.label,
+                            },
+                        );
+                    } else {
+                        self.open_resolution_modal(video, ResolutionPurpose::Download);
+                    }
                 }
                 LaunchMode::Default => {
-                    self.open_resolution_modal(video, ResolutionPurpose::Play);
+                    if let Some(opt) = self.config.default_quality.to_format_option() {
+                        let cookie_source = self.cookie_for_video(&video.id);
+                        self.pending_playback = Some(PlaybackRequest {
+                            video_id: video.id,
+                            url: video.url,
+                            audio_only: false,
+                            format: Some(opt.ytdl_format),
+                            format_label: Some(opt.label),
+                            cookie_source,
+                        });
+                    } else {
+                        self.open_resolution_modal(video, ResolutionPurpose::Play);
+                    }
                 }
             }
         }
@@ -1765,6 +1788,11 @@ impl App {
             }
             KeyCode::Char('s') if ctrl => {
                 self.open_search_screen();
+            }
+            KeyCode::Char('r') if ctrl => {
+                if let Some(video) = self.selected_video().cloned() {
+                    self.open_resolution_modal(video, ResolutionPurpose::Play);
+                }
             }
             KeyCode::Char('o') if ctrl => {
                 let keep_id = self.selected_video().map(|v| v.id.clone());
@@ -2377,7 +2405,9 @@ mod tests {
                 .unwrap()
                 .subsec_nanos()
         ));
-        let CliOutcome::Run(mut cfg) = AppConfig::from_args(["yfyt".into()]).unwrap() else {
+        let CliOutcome::Run(mut cfg) =
+            AppConfig::from_args_no_default_config(["yfyt".into()]).unwrap()
+        else {
             panic!();
         };
         cfg.history_file = tmp.clone();
@@ -2773,6 +2803,20 @@ mod tests {
             Some(Modal::ConfirmClearHistory { count: 3 })
         ));
         assert!(app.pending_playback.is_none());
+
+        // 8. Default quality skips resolution picker on Enter and launches playback directly
+        app.modal = None;
+        app.config.default_quality = crate::config::DefaultQuality::Height(1080);
+        app.videos = vec![video.clone()];
+        app.rebuild_filtered(None);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        let direct_pb = app
+            .pending_playback
+            .take()
+            .expect("direct playback expected");
+        assert_eq!(direct_pb.format_label.as_deref(), Some("1080p  · Full HD"));
+        assert!(!direct_pb.audio_only);
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&pref_path);

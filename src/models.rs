@@ -41,6 +41,17 @@ impl SortMode {
             SortMode::Views => "Views",
         }
     }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "newest" | "date" => Ok(SortMode::Newest),
+            "relevance" => Ok(SortMode::Relevance),
+            "views" => Ok(SortMode::Views),
+            other => Err(format!(
+                "Invalid sort mode \"{other}\" (expected: newest, relevance, views)"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

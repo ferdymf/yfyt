@@ -1,18 +1,138 @@
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
+
 use crate::cookies::CookieSource;
+use crate::models::{FormatOption, SortMode};
 
 pub const HISTORY_MAX: usize = 500;
 pub const CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024; // 200 MB
 pub const CACHE_EVICT_COUNT: usize = 20;
+
+pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# yfyt configuration file
+# Precedence: CLI flags > Environment variables (YFYT_*) > config.toml > defaults
+
+# Default launch mode on Enter: "default" | "audio" | "download"
+# mode = "default"
+
+# Default sort order on Browse screen: "newest" | "relevance" | "views"
+# sort = "newest"
+
+# Default video quality on Enter (skips resolution picker when set; Ctrl+R still opens picker):
+# "ask" (default) | "best" | "2160" | "1440" | "1080" | "720" | "480" | "360"
+# quality = "ask"
+
+# Force yt-dlp search backend instead of fast native InnerTube API
+# force_ytdlp_search = false
+
+# Override default directories (supports leading "~/")
+# cache_dir = "~/.cache/yfyt"
+# state_dir = "~/.local/state/yfyt"
+# download_dir = "~/Videos/yfyt"
+
+# Extra flags passed to mpv (TOML array or shell-quoted string)
+# mpv_args = ["--hwdec=vaapi", "--ao=pipewire"]
+
+# Browser cookie settings for age-restricted / sign-in-required videos:
+# cookies_from_browser = "firefox"
+# cookies_file = "~/.config/yt-dlp/cookies.txt"
+# disable_cookies = false
+"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchMode {
     Default,
     Audio,
     Download,
+}
+
+impl LaunchMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "default" | "video" | "play" => Ok(Self::Default),
+            "audio" => Ok(Self::Audio),
+            "download" => Ok(Self::Download),
+            other => Err(format!(
+                "Invalid mode \"{other}\" (expected: default, audio, download)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultQuality {
+    /// Open the interactive resolution picker on Enter (default).
+    Ask,
+    /// Play/download Best (auto) immediately without waiting for `yt-dlp -F`.
+    Best,
+    /// Play/download up to this resolution height (e.g. 1080, 720, 2160).
+    Height(u32),
+}
+
+impl DefaultQuality {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let lower = s.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "ask" | "prompt" => Ok(Self::Ask),
+            "best" | "auto" => Ok(Self::Best),
+            "4k" => Ok(Self::Height(2160)),
+            "2k" => Ok(Self::Height(1440)),
+            _ => {
+                let digits = lower.strip_suffix('p').unwrap_or(&lower);
+                if let Ok(h) = digits.parse::<u32>()
+                    && (144..=4320).contains(&h)
+                {
+                    return Ok(Self::Height(h));
+                }
+                Err(format!(
+                    "Invalid quality \"{s}\" (expected: ask, best, 2160, 1440, 1080, 720, 480, 360)"
+                ))
+            }
+        }
+    }
+
+    pub fn to_format_option(self) -> Option<FormatOption> {
+        match self {
+            Self::Ask => None,
+            Self::Best => Some(FormatOption::best_auto()),
+            Self::Height(h) => Some(FormatOption::for_height(h)),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StringOrVec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrVec {
+    fn into_args(self) -> Vec<String> {
+        match self {
+            Self::One(s) => split_shell_args(&s),
+            Self::Many(v) => v.into_iter().filter(|s| !s.is_empty()).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    mode: Option<String>,
+    sort: Option<String>,
+    quality: Option<String>,
+    force_ytdlp_search: Option<bool>,
+    cache_dir: Option<String>,
+    state_dir: Option<String>,
+    download_dir: Option<String>,
+    mpv_args: Option<StringOrVec>,
+    cookies_from_browser: Option<String>,
+    cookies_file: Option<String>,
+    disable_cookies: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -22,6 +142,8 @@ pub struct AppConfig {
     pub history_file: PathBuf,
     pub cookie_pref_file: PathBuf,
     pub mode: LaunchMode,
+    pub default_sort: SortMode,
+    pub default_quality: DefaultQuality,
     pub initial_query: Option<String>,
     pub force_ytdlp_search: bool,
     pub explicit_cookies: Option<CookieSource>,
@@ -35,19 +157,38 @@ pub struct AppConfig {
 #[derive(Debug)]
 pub enum CliOutcome {
     Run(Box<AppConfig>),
+    InitConfig(PathBuf),
     Help,
     Version,
 }
 
 impl AppConfig {
     pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOutcome, String> {
+        Self::from_args_inner(args, true)
+    }
+
+    #[cfg(test)]
+    pub fn from_args_no_default_config<I: IntoIterator<Item = String>>(
+        args: I,
+    ) -> Result<CliOutcome, String> {
+        Self::from_args_inner(args, false)
+    }
+
+    fn from_args_inner<I: IntoIterator<Item = String>>(
+        args: I,
+        allow_default_config: bool,
+    ) -> Result<CliOutcome, String> {
         let mut iter = args.into_iter();
         let _bin = iter.next(); // program name
 
-        let mut mode = LaunchMode::Default;
-        let mut force_ytdlp_search = false;
+        let mut cli_mode: Option<LaunchMode> = None;
+        let mut cli_sort: Option<SortMode> = None;
+        let mut cli_quality: Option<DefaultQuality> = None;
+        let mut cli_force_ytdlp = false;
         let mut cli_cookies: Option<CookieSource> = None;
-        let mut cookies_disabled = false;
+        let mut cli_cookies_disabled: Option<bool> = None;
+        let mut cli_config_path: Option<PathBuf> = None;
+        let mut init_config = false;
         let mut query_parts: Vec<String> = Vec::new();
         let mut parsing_flags = true;
 
@@ -55,15 +196,43 @@ impl AppConfig {
             if parsing_flags {
                 match arg.as_str() {
                     "--audio" => {
-                        mode = LaunchMode::Audio;
+                        cli_mode = Some(LaunchMode::Audio);
                         continue;
                     }
                     "--download" => {
-                        mode = LaunchMode::Download;
+                        cli_mode = Some(LaunchMode::Download);
                         continue;
                     }
                     "--ytdlp" => {
-                        force_ytdlp_search = true;
+                        cli_force_ytdlp = true;
+                        continue;
+                    }
+                    "--sort" => {
+                        let Some(val) = iter.next().filter(|v| !v.trim().is_empty()) else {
+                            return Err("--sort requires a value (newest, relevance, views)".into());
+                        };
+                        cli_sort = Some(SortMode::parse(&val)?);
+                        continue;
+                    }
+                    "--quality" => {
+                        let Some(val) = iter.next().filter(|v| !v.trim().is_empty()) else {
+                            return Err(
+                                "--quality requires a value (ask, best, 2160, 1440, 1080, 720, ...)"
+                                    .into(),
+                            );
+                        };
+                        cli_quality = Some(DefaultQuality::parse(&val)?);
+                        continue;
+                    }
+                    "--config" => {
+                        let Some(val) = iter.next().filter(|v| !v.trim().is_empty()) else {
+                            return Err("--config requires a path to a config.toml file".into());
+                        };
+                        cli_config_path = Some(PathBuf::from(val));
+                        continue;
+                    }
+                    "--init-config" => {
+                        init_config = true;
                         continue;
                     }
                     "--cookies-from-browser" => {
@@ -71,7 +240,7 @@ impl AppConfig {
                             return Err("--cookies-from-browser requires a browser name (e.g. firefox, brave, chrome)".into());
                         };
                         cli_cookies = Some(CookieSource::from_browser_spec(&val));
-                        cookies_disabled = false;
+                        cli_cookies_disabled = Some(false);
                         continue;
                     }
                     "--cookies" => {
@@ -79,11 +248,11 @@ impl AppConfig {
                             return Err("--cookies requires a path to a cookies.txt file".into());
                         };
                         cli_cookies = Some(CookieSource::File(PathBuf::from(val)));
-                        cookies_disabled = false;
+                        cli_cookies_disabled = Some(false);
                         continue;
                     }
                     "--no-cookies" => {
-                        cookies_disabled = true;
+                        cli_cookies_disabled = Some(true);
                         cli_cookies = None;
                         continue;
                     }
@@ -93,13 +262,31 @@ impl AppConfig {
                         parsing_flags = false;
                         continue;
                     }
+                    s if s.starts_with("--sort=") => {
+                        let val = s.trim_start_matches("--sort=");
+                        cli_sort = Some(SortMode::parse(val)?);
+                        continue;
+                    }
+                    s if s.starts_with("--quality=") => {
+                        let val = s.trim_start_matches("--quality=");
+                        cli_quality = Some(DefaultQuality::parse(val)?);
+                        continue;
+                    }
+                    s if s.starts_with("--config=") => {
+                        let val = s.trim_start_matches("--config=").trim();
+                        if val.is_empty() {
+                            return Err("--config requires a path to a config.toml file".into());
+                        }
+                        cli_config_path = Some(PathBuf::from(val));
+                        continue;
+                    }
                     s if s.starts_with("--cookies-from-browser=") => {
                         let val = s.trim_start_matches("--cookies-from-browser=").trim();
                         if val.is_empty() {
                             return Err("--cookies-from-browser requires a browser name (e.g. firefox, brave, chrome)".into());
                         }
                         cli_cookies = Some(CookieSource::from_browser_spec(val));
-                        cookies_disabled = false;
+                        cli_cookies_disabled = Some(false);
                         continue;
                     }
                     s if s.starts_with("--cookies=") => {
@@ -108,7 +295,7 @@ impl AppConfig {
                             return Err("--cookies requires a path to a cookies.txt file".into());
                         }
                         cli_cookies = Some(CookieSource::File(PathBuf::from(val)));
-                        cookies_disabled = false;
+                        cli_cookies_disabled = Some(false);
                         continue;
                     }
                     s if s.starts_with("--") => {
@@ -122,6 +309,51 @@ impl AppConfig {
             query_parts.push(arg);
         }
 
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let env_config_path = if allow_default_config {
+            non_empty_env_path("YFYT_CONFIG").map(|p| expand_tilde_path(&p, &home))
+        } else {
+            None
+        };
+        let explicit_config_path = cli_config_path
+            .map(|p| expand_tilde_path(&p, &home))
+            .or(env_config_path);
+
+        if init_config {
+            let target = explicit_config_path.unwrap_or_else(|| default_config_write_path(&home));
+            return Ok(CliOutcome::InitConfig(target));
+        }
+
+        let file_cfg = if let Some(path) = explicit_config_path {
+            load_config_file(&path, true)?
+        } else if allow_default_config {
+            let default_path = resolve_default_config_read_path(&home);
+            load_config_file(&default_path, false)?
+        } else {
+            FileConfig::default()
+        };
+
+        let file_mode = match file_cfg.mode.as_deref() {
+            Some(m) => Some(LaunchMode::parse(m)?),
+            None => None,
+        };
+        let file_sort = match file_cfg.sort.as_deref() {
+            Some(s) => Some(SortMode::parse(s)?),
+            None => None,
+        };
+        let file_quality = match file_cfg.quality.as_deref() {
+            Some(q) => Some(DefaultQuality::parse(q)?),
+            None => None,
+        };
+
+        let mode = cli_mode.or(file_mode).unwrap_or(LaunchMode::Default);
+        let default_sort = cli_sort.or(file_sort).unwrap_or(SortMode::Newest);
+        let default_quality = cli_quality.or(file_quality).unwrap_or(DefaultQuality::Ask);
+        let force_ytdlp_search = cli_force_ytdlp || file_cfg.force_ytdlp_search.unwrap_or(false);
+
         let initial_query = {
             let joined = query_parts.join(" ");
             let trimmed = joined.trim().to_string();
@@ -132,24 +364,49 @@ impl AppConfig {
             }
         };
 
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-
-        let cache_dir = resolve_cache_dir(&home);
-        let state_dir = resolve_state_dir(&home);
-        let download_dir = resolve_download_dir(&home);
+        let cache_dir = resolve_cache_dir(&home, file_cfg.cache_dir.as_deref());
+        let state_dir = resolve_state_dir(&home, file_cfg.state_dir.as_deref());
+        let download_dir = resolve_download_dir(&home, file_cfg.download_dir.as_deref());
         let history_file = state_dir.join("search_history");
         let cookie_pref_file = state_dir.join("cookie_browser");
+
+        let env_cookies = if allow_default_config {
+            resolve_env_cookies(&home)
+        } else {
+            None
+        };
+        let file_cookies = resolve_file_cookies(&file_cfg, &home);
+
+        let cookies_disabled = match cli_cookies_disabled {
+            Some(v) => v,
+            None => {
+                if env_cookies.is_some() {
+                    false
+                } else {
+                    file_cfg.disable_cookies.unwrap_or(false)
+                }
+            }
+        };
 
         let explicit_cookies = if cookies_disabled {
             None
         } else {
-            cli_cookies.or_else(resolve_env_cookies)
+            cli_cookies
+                .map(|c| expand_cookie_tilde(c, &home))
+                .or(env_cookies)
+                .or(file_cookies)
         };
 
-        let mpv_extra_args = env::var("YFYT_MPV_ARGS")
-            .map(|s| split_shell_args(&s))
+        let env_mpv_args = if allow_default_config {
+            env::var("YFYT_MPV_ARGS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| split_shell_args(&s))
+        } else {
+            None
+        };
+        let mpv_extra_args = env_mpv_args
+            .or_else(|| file_cfg.mpv_args.map(StringOrVec::into_args))
             .unwrap_or_default();
 
         Ok(CliOutcome::Run(Box::new(Self {
@@ -158,6 +415,8 @@ impl AppConfig {
             history_file,
             cookie_pref_file,
             mode,
+            default_sort,
+            default_quality,
             initial_query,
             force_ytdlp_search,
             explicit_cookies,
@@ -248,6 +507,120 @@ impl AppConfig {
     }
 }
 
+/// Write a commented default `config.toml` template if it does not already exist.
+/// Returns `Ok(true)` if created, `Ok(false)` if a file already existed at `path`.
+pub fn write_default_config(path: &Path) -> std::io::Result<bool> {
+    if path.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = create_config_file(path)?;
+    file.write_all(DEFAULT_CONFIG_TEMPLATE.as_bytes())?;
+    file.sync_all()?;
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn create_config_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_config_file(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+fn load_config_file(path: &Path, required: bool) -> Result<FileConfig, String> {
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {
+            return Ok(FileConfig::default());
+        }
+        Err(e) => {
+            return Err(format!("Failed to read config ({}): {e}", path.display()));
+        }
+    };
+
+    toml::from_str::<FileConfig>(&content)
+        .map_err(|e| format!("Invalid config ({}): {e}", path.display()))
+}
+
+fn default_config_write_path(home: &Path) -> PathBuf {
+    if let Some(xdg) = non_empty_env_path("XDG_CONFIG_HOME") {
+        return xdg.join("yfyt").join("config.toml");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library")
+            .join("Application Support")
+            .join("yfyt")
+            .join("config.toml")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        home.join(".config").join("yfyt").join("config.toml")
+    }
+}
+
+fn resolve_default_config_read_path(home: &Path) -> PathBuf {
+    if let Some(xdg) = non_empty_env_path("XDG_CONFIG_HOME") {
+        return xdg.join("yfyt").join("config.toml");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let native = home
+            .join("Library")
+            .join("Application Support")
+            .join("yfyt")
+            .join("config.toml");
+        if native.is_file() {
+            return native;
+        }
+        let xdg_fallback = home.join(".config").join("yfyt").join("config.toml");
+        if xdg_fallback.is_file() {
+            return xdg_fallback;
+        }
+        native
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        home.join(".config").join("yfyt").join("config.toml")
+    }
+}
+
+fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn expand_tilde_path(path: &Path, home: &Path) -> PathBuf {
+    path.to_str()
+        .map_or_else(|| path.to_path_buf(), |s| expand_tilde(s, home))
+}
+
+fn expand_cookie_tilde(src: CookieSource, home: &Path) -> CookieSource {
+    match src {
+        CookieSource::File(p) => CookieSource::File(expand_tilde_path(&p, home)),
+        other => other,
+    }
+}
+
 /// Split an environment variable string into CLI arguments, respecting single quotes,
 /// double quotes, and backslash escapes (e.g. `--osd-font="Noto Sans"`).
 fn split_shell_args(input: &str) -> Vec<String> {
@@ -319,7 +692,7 @@ fn non_empty_env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn resolve_env_cookies() -> Option<CookieSource> {
+fn resolve_env_cookies(home: &Path) -> Option<CookieSource> {
     if let Ok(browser) = env::var("YFYT_COOKIES_FROM_BROWSER") {
         let trimmed = browser.trim();
         if !trimmed.is_empty() {
@@ -327,14 +700,33 @@ fn resolve_env_cookies() -> Option<CookieSource> {
         }
     }
     if let Some(path) = non_empty_env_path("YFYT_COOKIES") {
-        return Some(CookieSource::File(path));
+        return Some(CookieSource::File(expand_tilde_path(&path, home)));
     }
     None
 }
 
-fn resolve_cache_dir(home: &Path) -> PathBuf {
+fn resolve_file_cookies(cfg: &FileConfig, home: &Path) -> Option<CookieSource> {
+    if let Some(browser) = cfg.cookies_from_browser.as_deref() {
+        let trimmed = browser.trim();
+        if !trimmed.is_empty() {
+            return Some(CookieSource::from_browser_spec(trimmed));
+        }
+    }
+    if let Some(file) = cfg.cookies_file.as_deref() {
+        let trimmed = file.trim();
+        if !trimmed.is_empty() {
+            return Some(CookieSource::File(expand_tilde(trimmed, home)));
+        }
+    }
+    None
+}
+
+fn resolve_cache_dir(home: &Path, cfg_override: Option<&str>) -> PathBuf {
     if let Some(dir) = non_empty_env_path("YFYT_CACHE_DIR") {
-        return dir;
+        return expand_tilde_path(&dir, home);
+    }
+    if let Some(raw) = cfg_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return expand_tilde(raw, home);
     }
     if let Some(xdg) = non_empty_env_path("XDG_CACHE_HOME") {
         return xdg.join("yfyt");
@@ -349,9 +741,12 @@ fn resolve_cache_dir(home: &Path) -> PathBuf {
     }
 }
 
-fn resolve_state_dir(home: &Path) -> PathBuf {
+fn resolve_state_dir(home: &Path, cfg_override: Option<&str>) -> PathBuf {
     if let Some(dir) = non_empty_env_path("YFYT_STATE_DIR") {
-        return dir;
+        return expand_tilde_path(&dir, home);
+    }
+    if let Some(raw) = cfg_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return expand_tilde(raw, home);
     }
     if let Some(xdg) = non_empty_env_path("XDG_STATE_HOME") {
         return xdg.join("yfyt");
@@ -368,9 +763,12 @@ fn resolve_state_dir(home: &Path) -> PathBuf {
     }
 }
 
-fn resolve_download_dir(home: &Path) -> PathBuf {
+fn resolve_download_dir(home: &Path, cfg_override: Option<&str>) -> PathBuf {
     if let Some(dir) = non_empty_env_path("YFYT_DOWNLOAD_DIR") {
-        return dir;
+        return expand_tilde_path(&dir, home);
+    }
+    if let Some(raw) = cfg_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return expand_tilde(raw, home);
     }
     if let Some(xdg_videos) = non_empty_env_path("XDG_VIDEOS_DIR") {
         return xdg_videos.join("yfyt");
@@ -428,6 +826,16 @@ pub fn print_help(bin_name: &str) {
         "  \x1b[90m--ytdlp\x1b[0m                       Force yt-dlp search backend instead of InnerTube"
     );
     println!(
+        "  \x1b[90m--sort <mode>\x1b[0m                 Default sort order (newest, relevance, views)"
+    );
+    println!(
+        "  \x1b[90m--quality <res>\x1b[0m               Default quality (ask, best, 2160, 1440, 1080, 720, ...)"
+    );
+    println!("  \x1b[90m--config <file>\x1b[0m               Use a custom config.toml file");
+    println!(
+        "  \x1b[90m--init-config\x1b[0m                 Generate a commented default config.toml"
+    );
+    println!(
         "  \x1b[90m--cookies-from-browser <name>\x1b[0m Use browser cookies (e.g. firefox, brave, chrome)"
     );
     println!("  \x1b[90m--cookies <file>\x1b[0m              Use Netscape cookies.txt file");
@@ -438,7 +846,8 @@ pub fn print_help(bin_name: &str) {
     println!("  \x1b[90m--version\x1b[0m                     Show version");
     println!();
     println!("  \x1b[97mControls (Browse):\x1b[0m");
-    println!("  \x1b[90mEnter\x1b[0m       Play video (or audio/download per mode)");
+    println!("  \x1b[90mEnter\x1b[0m       Play video (or audio/download per mode/quality)");
+    println!("  \x1b[90mCtrl+R\x1b[0m      Always open resolution picker");
     println!("  \x1b[90mCtrl+D\x1b[0m      Download video (select resolution)");
     println!("  \x1b[90mCtrl+A\x1b[0m      Download MP3 audio");
     println!("  \x1b[90mCtrl+Y\x1b[0m      Copy video URL to clipboard");
@@ -454,6 +863,7 @@ pub fn print_help(bin_name: &str) {
     println!("  \x1b[90mCtrl+K\x1b[0m      Clear all search history");
     println!();
     println!("  \x1b[97mEnvironment:\x1b[0m");
+    println!("  \x1b[90mYFYT_CONFIG\x1b[0m               Path to config.toml");
     println!("  \x1b[90mYFYT_CACHE_DIR\x1b[0m            Override thumbnail cache directory");
     println!(
         "  \x1b[90mYFYT_STATE_DIR\x1b[0m            Override state directory (history & cookie pref)"
@@ -474,7 +884,7 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Result<CliOutcome, String> {
-        AppConfig::from_args(args.iter().map(ToString::to_string))
+        AppConfig::from_args_no_default_config(args.iter().map(ToString::to_string))
     }
 
     #[test]
@@ -486,13 +896,27 @@ mod tests {
             Ok(CliOutcome::Version)
         ));
         assert!(matches!(parse(&["bin", "-V"]), Ok(CliOutcome::Version)));
+        assert!(matches!(
+            parse(&["bin", "--init-config"]),
+            Ok(CliOutcome::InitConfig(_))
+        ));
         assert!(parse(&["bin", "--unknown"]).is_err());
 
-        let Ok(CliOutcome::Run(cfg)) = parse(&["bin", "--audio", "--ytdlp", "rust", "async"])
-        else {
+        let Ok(CliOutcome::Run(cfg)) = parse(&[
+            "bin",
+            "--audio",
+            "--ytdlp",
+            "--sort",
+            "views",
+            "--quality=1080p",
+            "rust",
+            "async",
+        ]) else {
             panic!("expected Run");
         };
         assert_eq!(cfg.mode, LaunchMode::Audio);
+        assert_eq!(cfg.default_sort, SortMode::Views);
+        assert_eq!(cfg.default_quality, DefaultQuality::Height(1080));
         assert!(cfg.force_ytdlp_search);
         assert_eq!(cfg.initial_query.as_deref(), Some("rust async"));
 
@@ -539,6 +963,104 @@ mod tests {
 
         assert!(parse(&["bin", "--cookies-from-browser"]).is_err());
         assert!(parse(&["bin", "--cookies="]).is_err());
+        assert!(parse(&["bin", "--sort", "invalid"]).is_err());
+        assert!(parse(&["bin", "--quality", "99p"]).is_err());
+        assert!(parse(&["bin", "--config"]).is_err());
+    }
+
+    #[test]
+    fn test_config_file_loading_precedence_and_init_template() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "yfyt_cfg_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let cfg_path = tmp_dir.join("config.toml");
+
+        // 1. Default template parses cleanly with zero errors and never overwrites existing file
+        assert!(write_default_config(&cfg_path).unwrap());
+        assert!(!write_default_config(&cfg_path).unwrap());
+        let cfg_str = cfg_path.to_string_lossy().into_owned();
+        let Ok(CliOutcome::Run(default_loaded)) = parse(&["bin", "--config", &cfg_str]) else {
+            panic!("default template must load cleanly");
+        };
+        assert_eq!(default_loaded.mode, LaunchMode::Default);
+        assert_eq!(default_loaded.default_sort, SortMode::Newest);
+        assert_eq!(default_loaded.default_quality, DefaultQuality::Ask);
+
+        // 2. Populated config.toml sets defaults; CLI flags override them cleanly
+        fs::write(
+            &cfg_path,
+            r#"
+mode = "audio"
+sort = "relevance"
+quality = "1080p"
+force_ytdlp_search = true
+download_dir = "~/CustomVideos"
+mpv_args = ["--hwdec=vaapi", "--ao=pipewire"]
+cookies_from_browser = "firefox"
+"#,
+        )
+        .unwrap();
+
+        let Ok(CliOutcome::Run(from_file)) = parse(&["bin", "--config", &cfg_str]) else {
+            panic!("expected Run");
+        };
+        assert_eq!(from_file.mode, LaunchMode::Audio);
+        assert_eq!(from_file.default_sort, SortMode::Relevance);
+        assert_eq!(from_file.default_quality, DefaultQuality::Height(1080));
+        assert!(from_file.force_ytdlp_search);
+        assert!(from_file.download_dir.ends_with("CustomVideos"));
+        assert_eq!(
+            from_file.mpv_extra_args,
+            vec!["--hwdec=vaapi", "--ao=pipewire"]
+        );
+        assert_eq!(
+            from_file.explicit_cookies,
+            Some(CookieSource::from_browser_spec("firefox"))
+        );
+
+        // CLI overrides config.toml
+        let Ok(CliOutcome::Run(overridden)) = parse(&[
+            "bin",
+            "--config",
+            &cfg_str,
+            "--download",
+            "--sort=views",
+            "--quality=best",
+            "--no-cookies",
+        ]) else {
+            panic!("expected Run");
+        };
+        assert_eq!(overridden.mode, LaunchMode::Download);
+        assert_eq!(overridden.default_sort, SortMode::Views);
+        assert_eq!(overridden.default_quality, DefaultQuality::Best);
+        assert!(overridden.cookies_disabled);
+        assert_eq!(overridden.explicit_cookies, None);
+
+        // 3. Unknown key is rejected cleanly (catches user typos!)
+        fs::write(&cfg_path, "mpv_arg = \"--hwdec=no\"\n").unwrap();
+        assert!(parse(&["bin", "--config", &cfg_str]).is_err());
+
+        // 4. String mpv_args is also accepted with shell quote splitting
+        fs::write(
+            &cfg_path,
+            "mpv_args = '--osd-font=\"Noto Sans\" --hwdec=no'\n",
+        )
+        .unwrap();
+        let Ok(CliOutcome::Run(str_args)) = parse(&["bin", "--config", &cfg_str]) else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            str_args.mpv_extra_args,
+            vec!["--osd-font=Noto Sans", "--hwdec=no"]
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

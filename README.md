@@ -5,6 +5,7 @@
 **Minimalist, fast YouTube TUI & CLI written in Rust.**
 
 [![CI](https://github.com/ferdymf/yfyt/actions/workflows/ci.yml/badge.svg)](https://github.com/ferdymf/yfyt/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ferdymf/yfyt?label=Release)](https://github.com/ferdymf/yfyt/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-white.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)](https://www.rust-lang.org/)
 
@@ -97,9 +98,20 @@ brew install yt-dlp mpv ffmpeg deno
 
 ## Installation
 
+### Prebuilt Binaries (Linux & macOS — no Rust required)
+
+Download the latest release archive (`x86_64` or `arm64` for Linux & macOS) from [**GitHub Releases**](https://github.com/ferdymf/yfyt/releases/latest):
+
+```bash
+# Example (Linux x86_64 — adjust target & version for your platform):
+tar -xzf yfyt-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 yfyt-v0.2.0-x86_64-unknown-linux-gnu/yfyt ~/.local/bin/yfyt
+```
+
+### Install directly with Cargo
+
 Requires Rust **1.88+** (Edition 2024).
 
-### Install directly from GitHub
 ```bash
 cargo install --git https://github.com/ferdymf/yfyt.git
 ```
@@ -131,10 +143,13 @@ yfyt                                     # Open interactive search screen
 yfyt "rust programming"                  # Search directly
 yfyt --audio "lofi beats"                # Default Enter plays audio only via mpv
 yfyt --download "tutorial"               # Default Enter opens download resolution picker
+yfyt --sort views --quality 1080 "rust"  # Custom default sort & direct 1080p playback
 yfyt --ytdlp "query"                     # Force yt-dlp search backend instead of InnerTube
 yfyt --cookies-from-browser firefox "q"  # Explicitly use browser cookies for playback/downloads
 yfyt --cookies ~/cookies.txt "q"         # Explicitly use a Netscape cookies.txt file
 yfyt --no-cookies "q"                    # Disable saved cookie preference & prompts
+yfyt --init-config                       # Generate a commented default config.toml
+yfyt --config ~/my-yfyt.toml "q"         # Load a custom config file
 yfyt -- --query-with-dashes              # Pass queries beginning with "--"
 yfyt --help                              # Show CLI help & environment variables
 yfyt --version                           # Print version
@@ -166,7 +181,8 @@ yfyt --version                           # Print version
 | Any printable characters | Live fuzzy filter results |
 | `↑` / `↓` *(or `Ctrl+P` / `Ctrl+N`)* | Move selection |
 | `PgUp` / `PgDn` / `Home` / `End` | Jump half-page / top / bottom |
-| `Enter` *(or double-click)* | Play video (or audio / download per CLI flag) |
+| `Enter` *(or double-click)* | Play video (or audio / download per CLI flag & `quality`) |
+| `Ctrl+R` | Always open resolution picker (even when default `quality` is set) |
 | `Ctrl+D` | Download video (select resolution → MKV) |
 | `Ctrl+A` | Download best-quality MP3 audio |
 | `Ctrl+Y` | Copy video URL to clipboard |
@@ -187,22 +203,60 @@ yfyt --version                           # Print version
 
 ---
 
-## Configuration (Environment Variables)
+## Configuration
+
+Configuration precedence: **CLI flags > Environment variables (`YFYT_*`) > `config.toml` > defaults**.
+
+### Config File (`config.toml`)
+
+Generate a commented starter config file (never overwrites an existing file):
+
+```bash
+yfyt --init-config
+```
+
+Default config path:
+- **Linux**: `$XDG_CONFIG_HOME/yfyt/config.toml` (`~/.config/yfyt/config.toml`)
+- **macOS**: `~/Library/Application Support/yfyt/config.toml` *(also checks `~/.config/yfyt/config.toml`)*
+
+Example `config.toml`:
+
+```toml
+# Default launch mode: "default" | "audio" | "download"
+mode = "default"
+
+# Default sort order: "newest" | "relevance" | "views"
+sort = "newest"
+
+# Default video quality on Enter ("ask" opens picker; e.g. "best", "1080", "720" plays directly)
+quality = "ask"
+
+# Force yt-dlp search instead of InnerTube
+force_ytdlp_search = false
+
+# Custom directories (supports leading "~/")
+download_dir = "~/Videos/yfyt"
+
+# Extra flags passed to mpv (array or shell-quoted string)
+mpv_args = ["--hwdec=vaapi", "--ao=pipewire"]
+
+# Optional explicit browser cookies
+# cookies_from_browser = "firefox"
+# cookies_file = "~/.config/yt-dlp/cookies.txt"
+# disable_cookies = false
+```
+
+### Environment Variables
 
 | Variable | Linux Default | macOS Default | Purpose |
 |---|---|---|---|
+| `YFYT_CONFIG` | `~/.config/yfyt/config.toml` | `~/Library/Application Support/yfyt/config.toml` | Custom `config.toml` path |
 | `YFYT_CACHE_DIR` | `$XDG_CACHE_HOME/yfyt` (`~/.cache/yfyt`) | `~/Library/Caches/yfyt` | Thumbnail disk cache |
 | `YFYT_STATE_DIR` | `$XDG_STATE_HOME/yfyt` (`~/.local/state/yfyt`) | `~/Library/Application Support/yfyt` | Search history & saved cookie browser name |
 | `YFYT_DOWNLOAD_DIR` | `$XDG_VIDEOS_DIR/yfyt` (`~/Videos/yfyt`) | `~/Movies/yfyt` | Video & MP3 downloads |
 | `YFYT_MPV_ARGS` | *(empty)* | *(empty)* | Extra flags passed to `mpv` (supports quotes) |
 | `YFYT_COOKIES_FROM_BROWSER` | *(empty)* | *(empty)* | Default browser for YouTube cookies (e.g. `firefox`) |
 | `YFYT_COOKIES` | *(empty)* | *(empty)* | Path to a Netscape `cookies.txt` file |
-
-Example custom `mpv` flags (e.g. for Arch Linux + PipeWire + VA-API):
-
-```sh
-export YFYT_MPV_ARGS="--hwdec=vaapi --vo=gpu --ao=pipewire --audio-buffer=0.2"
-```
 
 ---
 

@@ -1940,7 +1940,9 @@ mod tests {
     use crate::youtube::{DownloadKind, build_http_client};
 
     fn make_test_app() -> App {
-        let CliOutcome::Run(cfg) = AppConfig::from_args(["yfyt".to_string()]).unwrap() else {
+        let CliOutcome::Run(cfg) =
+            AppConfig::from_args_no_default_config(["yfyt".to_string()]).unwrap()
+        else {
             panic!("expected Run");
         };
         let (tx, _rx) = mpsc::unbounded_channel::<AppMessage>();

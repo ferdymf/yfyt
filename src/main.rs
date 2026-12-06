@@ -29,7 +29,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::app::{App, AppMessage, Modal, PlaybackRequest};
-use crate::config::{AppConfig, CliOutcome, print_help};
+use crate::config::{AppConfig, CliOutcome, print_help, write_default_config};
 use crate::ui::RenderAreas;
 use crate::youtube::build_http_client;
 
@@ -189,6 +189,29 @@ async fn main() {
             println!("yfyt {}", env!("CARGO_PKG_VERSION"));
             return;
         }
+        Ok(CliOutcome::InitConfig(path)) => match write_default_config(&path) {
+            Ok(true) => {
+                println!(
+                    "  \x1b[1;32m✓\x1b[0m  Created config file: {}",
+                    path.display()
+                );
+                return;
+            }
+            Ok(false) => {
+                println!(
+                    "  \x1b[90m›\x1b[0m  Config file already exists: {}",
+                    path.display()
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!(
+                    "  \x1b[1;31m✗\x1b[0m  Failed to create config file ({}): {err}",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
+        },
         Ok(CliOutcome::Run(cfg)) => *cfg,
         Err(err) => {
             eprintln!("  \x1b[1;31m✗\x1b[0m  {err}");
