@@ -5,7 +5,7 @@ All notable changes to `yfyt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-06
 
 ### Added
 - **Direct URL, Playlist & Channel Support**: Pass or paste any YouTube video URL (`watch?v=`, `youtu.be/`, `shorts/`, `live/`, `embed/`, including `&t=` timestamps), playlist URL (`playlist?list=` or `watch?v=...&list=...` pre-focusing that video in playlist order with live InnerTube `/browse` pagination & `yt-dlp` fallback), or channel URL (`/@handle`, `/channel/...`, `/c/...`, `/user/...`) via CLI or the Search screen.

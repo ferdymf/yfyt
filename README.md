@@ -107,8 +107,8 @@ Download the latest release archive (`x86_64` or `arm64` for Linux & macOS) from
 
 ```bash
 # Example (Linux x86_64 — adjust os & arch for your platform):
-tar -xzf yfyt-v0.2.0-linux-x86_64.tar.gz
-install -Dm755 yfyt-v0.2.0-linux-x86_64/yfyt ~/.local/bin/yfyt
+tar -xzf yfyt-v0.3.0-linux-x86_64.tar.gz
+install -Dm755 yfyt-v0.3.0-linux-x86_64/yfyt ~/.local/bin/yfyt
 ```
 
 ### Install directly with Cargo
