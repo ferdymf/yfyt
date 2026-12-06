@@ -5,6 +5,19 @@ All notable changes to `yfyt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-06
+
+### Added
+- Universal POSIX installer script (`install.sh`) for Linux & macOS (`x86_64` / `arm64`, Rosetta 2 native `arm64` detection, mandatory `SHA256SUMS.txt` verification, atomic upgrades, `--version`, `--dir`, and `--uninstall`).
+- Homebrew Formula (`Formula/yfyt.rb`) for macOS & Linux and Arch Linux `yfyt-bin` packaging (`packaging/aur/PKGBUILD` + `.SRCINFO`).
+
+### Fixed
+- Fixed a UTF-8 char-boundary panic in `parse_youtube_input` (`strip_prefix_ascii_ci`) when typing multi-byte characters (CJK/emoji) without spaces in the Search box.
+- Added an ASCII guard to `parse_iso_date_to_ts` to prevent slicing panics on malformed non-ASCII date strings.
+- Preserved the active Browse context (`browse_source`, sort order, filter, pagination token, and thumbnail cache) when a new search fails or is cancelled.
+- Kept public direct URL, playlist, and channel fetches strictly cookie-free unless cookies were explicitly configured via CLI/env/`config.toml`.
+- Prevented `Ctrl+H` on an empty Watch History from clearing active search pagination, and preserved existing resume progress when `mpv` closes before playback starts.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added
