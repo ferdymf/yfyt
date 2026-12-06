@@ -49,7 +49,7 @@ pub fn cleanup_cache(cache_dir: &Path) {
 
         total_bytes = total_bytes.saturating_add(meta.len());
 
-        if is_image_ext(&name_str) {
+        if is_image_path(&path) {
             let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             thumbs.push((mtime, path));
         }
@@ -63,12 +63,15 @@ pub fn cleanup_cache(cache_dir: &Path) {
     }
 }
 
-fn is_image_ext(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".png")
-        || lower.ends_with(".webp")
+fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("webp")
+        })
 }
 
 pub fn thumb_ext_from_url(url: &str) -> &'static str {
@@ -123,16 +126,18 @@ pub async fn load_or_fetch_thumbnail(
         return None;
     }
 
-    // 1. Check existing disk cache first (zero network, single blocking read+decode!)
-    if let Some(existing) = find_existing_cached_thumb(&cache_dir, &video_id)
-        && let Ok(Some(img)) = tokio::task::spawn_blocking(move || {
-            let bytes = fs::read(&existing).ok()?;
-            if bytes.is_empty() {
-                return None;
-            }
-            image::load_from_memory(&bytes).ok()
-        })
-        .await
+    // 1. Check existing disk cache + read + decode together on the blocking pool
+    let cache_dir_lookup = cache_dir.clone();
+    let vid_lookup = video_id.clone();
+    if let Ok(Some(img)) = tokio::task::spawn_blocking(move || {
+        let existing = find_existing_cached_thumb(&cache_dir_lookup, &vid_lookup)?;
+        let bytes = fs::read(&existing).ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        image::load_from_memory(&bytes).ok()
+    })
+    .await
     {
         return Some(img);
     }

@@ -3465,7 +3465,6 @@ dependencies = [
  "ratatui",
  "ratatui-image",
  "reqwest",
- "serde",
  "serde_json",
  "tokio",
  "unicode-width",

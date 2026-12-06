@@ -409,11 +409,13 @@ pub async fn search_ytdlp(query: &str, ytdlp_js_args: &[String]) -> Result<Vec<V
         let upload_ts = entry
             .get("timestamp")
             .and_then(Value::as_f64)
+            .filter(|t| t.is_finite() && *t > 0.0)
             .map(|t| t.floor() as i64)
             .or_else(|| {
                 entry
                     .get("release_timestamp")
                     .and_then(Value::as_f64)
+                    .filter(|t| t.is_finite() && *t > 0.0)
                     .map(|t| t.floor() as i64)
             })
             .or_else(|| {
@@ -435,7 +437,13 @@ pub async fn search_ytdlp(query: &str, ytdlp_js_args: &[String]) -> Result<Vec<V
             .and_then(|arr| arr.last())
             .and_then(|t| t.get("url"))
             .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
+            .map(|u| {
+                if u.starts_with("//") {
+                    format!("https:{u}")
+                } else {
+                    u.to_string()
+                }
+            });
 
         videos.push(Video {
             id: id.to_string(),
@@ -456,7 +464,7 @@ pub async fn search_ytdlp(query: &str, ytdlp_js_args: &[String]) -> Result<Vec<V
     Ok(videos)
 }
 
-/// Fetch available non-AV1 video resolutions via `yt-dlp -F` (exact parity with bash parser).
+/// Fetch available non-AV1 video resolutions via `yt-dlp -F` for broad hardware-decode compatibility.
 pub async fn fetch_formats(url: &str, ytdlp_js_args: &[String]) -> Vec<FormatOption> {
     let mut cmd = Command::new("yt-dlp");
     cmd.args(["-F", "--no-warnings", "--socket-timeout", "15"])
@@ -472,6 +480,9 @@ pub async fn fetch_formats(url: &str, ytdlp_js_args: &[String]) -> Vec<FormatOpt
     let Ok(output) = cmd.output().await else {
         return options;
     };
+    if !output.status.success() {
+        return options;
+    }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let heights = parse_ytdlp_format_heights(&stdout);
@@ -509,7 +520,7 @@ pub fn parse_ytdlp_format_heights(output: &str) -> BTreeSet<u32> {
             continue;
         }
 
-        // Skip av01 codec (matches original script)
+        // Skip av01 codec for broad hardware-decode compatibility
         let mut is_av01 = false;
         for &tok in &tokens[1..] {
             if tok.starts_with("av01") {
@@ -584,14 +595,14 @@ pub enum DownloadEvent {
     SpawnFailed(String),
 }
 
-/// Snapshot existing regular files in `download_dir` so cancellation can cleanly remove
-/// only newly created files alongside any `.part`/`.ytdl`/`.temp` artifacts.
+/// Snapshot existing regular files in `download_dir` so cancellation removes
+/// only files created by this download without touching pre-existing files.
 fn snapshot_dir_files(dir: &Path) -> HashSet<PathBuf> {
     let mut set = HashSet::new();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if entry.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            if entry.metadata().is_ok_and(|m| m.is_file()) {
                 set.insert(p);
             }
         }
@@ -603,17 +614,10 @@ fn cleanup_partial_downloads(dir: &Path, before_snapshot: &HashSet<PathBuf>) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !entry.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            if !entry.metadata().is_ok_and(|m| m.is_file()) {
                 continue;
             }
-            let is_new = !before_snapshot.contains(&path);
-            let name = entry.file_name();
-            let name_s = name.to_string_lossy();
-            let is_temp = name_s.ends_with(".part")
-                || name_s.ends_with(".ytdl")
-                || name_s.ends_with(".temp")
-                || name_s.contains(".temp.");
-            if is_new || is_temp {
+            if !before_snapshot.contains(&path) {
                 let _ = fs::remove_file(&path);
             }
         }
@@ -628,8 +632,28 @@ pub async fn run_download(
     tx: mpsc::UnboundedSender<DownloadEvent>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
-    let _ = fs::create_dir_all(&download_dir);
-    let before_snap = snapshot_dir_files(&download_dir);
+    let dir_init = download_dir.clone();
+    let prep = tokio::task::spawn_blocking(move || -> std::io::Result<HashSet<PathBuf>> {
+        fs::create_dir_all(&dir_init)?;
+        Ok(snapshot_dir_files(&dir_init))
+    })
+    .await;
+
+    let before_snap = match prep {
+        Ok(Ok(snap)) => snap,
+        Ok(Err(e)) => {
+            let _ = tx.send(DownloadEvent::SpawnFailed(format!(
+                "Cannot create download directory: {e}"
+            )));
+            return;
+        }
+        Err(e) => {
+            let _ = tx.send(DownloadEvent::SpawnFailed(format!(
+                "Failed to prepare download directory: {e}"
+            )));
+            return;
+        }
+    };
 
     let output_tmpl = download_dir
         .join("%(title)s.%(ext)s")
@@ -680,6 +704,8 @@ pub async fn run_download(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -727,7 +753,11 @@ pub async fn run_download(
             terminate_child(&mut child).await;
             out_task.abort();
             err_task.abort();
-            cleanup_partial_downloads(&download_dir, &before_snap);
+            let dir_clean = download_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup_partial_downloads(&dir_clean, &before_snap);
+            })
+            .await;
             let _ = tx.send(DownloadEvent::Cancelled);
         }
     }
@@ -735,13 +765,26 @@ pub async fn run_download(
 
 async fn terminate_child(child: &mut tokio::process::Child) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
+    let pgid = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok());
+
+    #[cfg(unix)]
+    if let Some(pgid) = pgid
+        && pgid > 0
+    {
         unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            libc::kill(-pgid, libc::SIGTERM);
         }
     }
     let exited = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
     if exited.is_err() {
+        #[cfg(unix)]
+        if let Some(pgid) = pgid
+            && pgid > 0
+        {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
@@ -756,13 +799,28 @@ fn parse_progress_line(line: &str, tx: &mpsc::UnboundedSender<DownloadEvent>) {
         let eta_raw = parts.next().unwrap_or("").trim();
 
         let pct_clean = pct_raw.replace(['%', ' '], "");
-        let percent = pct_clean.parse::<f64>().unwrap_or(0.0).clamp(0.0, 100.0);
-        let speed = if speed_raw.is_empty() || speed_raw == "Unknown" || speed_raw == "NA" {
+        let percent = pct_clean
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 100.0);
+        let speed = if speed_raw.is_empty()
+            || speed_raw.eq_ignore_ascii_case("unknown")
+            || speed_raw.starts_with("Unknown")
+            || speed_raw == "NA"
+            || speed_raw == "N/A"
+        {
             "0B/s".to_string()
         } else {
             speed_raw.to_string()
         };
-        let eta = if eta_raw.is_empty() || eta_raw == "Unknown" || eta_raw == "NA" {
+        let eta = if eta_raw.is_empty()
+            || eta_raw.eq_ignore_ascii_case("unknown")
+            || eta_raw.starts_with("Unknown")
+            || eta_raw == "NA"
+            || eta_raw == "N/A"
+        {
             "--:--".to_string()
         } else {
             eta_raw.to_string()
@@ -813,8 +871,68 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
         assert_eq!(heights.into_iter().collect::<Vec<_>>(), vec![720]);
     }
 
+    #[test]
+    fn test_parse_progress_line_edge_cases() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        parse_progress_line("PROG:dl| NaN% | Unknown B/s | N/A ", &tx);
+        let ev = rx.try_recv().unwrap();
+        match ev {
+            DownloadEvent::Progress(DownloadStage::Downloading {
+                percent,
+                speed,
+                eta,
+            }) => {
+                assert_eq!(percent, 0.0);
+                assert_eq!(speed, "0B/s");
+                assert_eq!(eta, "--:--");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        parse_progress_line("PROG:dl| 42.5% | 5.2MiB/s | 00:12 ", &tx);
+        match rx.try_recv().unwrap() {
+            DownloadEvent::Progress(DownloadStage::Downloading {
+                percent,
+                speed,
+                eta,
+            }) => {
+                assert!((percent - 42.5).abs() < 1e-6);
+                assert_eq!(speed, "5.2MiB/s");
+                assert_eq!(eta, "00:12");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_cleanup_partial_downloads_preserves_preexisting_part_files() {
+        let tmp = std::env::temp_dir().join(format!("yfyt_cleanup_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let existing_browser_part = tmp.join("ubuntu.iso.part");
+        fs::write(&existing_browser_part, b"browser download").unwrap();
+        let snap = snapshot_dir_files(&tmp);
+
+        let new_ytdlp_part = tmp.join("video.f248.webm.part");
+        let new_ytdlp_mkv = tmp.join("video.mkv");
+        fs::write(&new_ytdlp_part, b"partial").unwrap();
+        fs::write(&new_ytdlp_mkv, b"partial mkv").unwrap();
+
+        cleanup_partial_downloads(&tmp, &snap);
+
+        assert!(
+            existing_browser_part.exists(),
+            "unrelated pre-existing .part file must be preserved"
+        );
+        assert!(!new_ytdlp_part.exists());
+        assert!(!new_ytdlp_mkv.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
-    #[ignore]
+    #[ignore = "requires live internet access"]
     async fn test_live_innertube_search_and_continuation() {
         let client = build_http_client();
         let t0 = std::time::Instant::now();
@@ -846,7 +964,7 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
     }
 
     #[tokio::test]
-    #[ignore]
+    #[ignore = "requires live internet access and yt-dlp"]
     async fn test_live_ytdlp_fallback_formats_and_cancel_cleanup() {
         // 1. Verify yt-dlp fallback search
         let fallback_videos = search_ytdlp("rust in 100 seconds", &[])

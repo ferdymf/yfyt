@@ -23,7 +23,7 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui_image::picker::Picker;
+use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
@@ -31,6 +31,8 @@ use crate::app::{App, AppMessage, Modal, PlaybackRequest};
 use crate::config::{AppConfig, CliOutcome, print_help};
 use crate::ui::RenderAreas;
 use crate::youtube::build_http_client;
+
+static KITTY_PROTOCOL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 struct InputReader {
     stop: Arc<AtomicBool>,
@@ -80,6 +82,9 @@ impl Drop for InputReader {
 }
 
 fn clear_kitty_graphics() {
+    if !KITTY_PROTOCOL_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
     let mut stdout = io::stdout();
     let _ = write!(stdout, "\x1b_Ga=d,d=A\x1b\\");
     let _ = stdout.flush();
@@ -95,12 +100,18 @@ fn restore_terminal() {
 
 fn enter_tui() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
     enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-    Ok(terminal)
+    let init = (|| -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.clear()?;
+        Ok(terminal)
+    })();
+    if init.is_err() {
+        restore_terminal();
+    }
+    init
 }
 
 fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) {
@@ -184,6 +195,10 @@ async fn main() {
 
     // Query Kitty / Sixel / iTerm2 graphics capabilities BEFORE entering raw mode or spawning input thread
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    KITTY_PROTOCOL_ACTIVE.store(
+        picker.protocol_type() == ProtocolType::Kitty,
+        Ordering::Relaxed,
+    );
 
     // Ensure panics always restore the user's terminal cleanly
     let orig_hook = std::panic::take_hook();
@@ -213,7 +228,8 @@ async fn main() {
     if let Some(term) = terminal.as_ref()
         && let Ok(sz) = term.size()
     {
-        let est_w = ((sz.width as u32 * 40) / 100).saturating_sub(6) as u16;
+        let right_pct: u32 = if sz.width >= 100 { 40 } else { 42 };
+        let est_w = ((u32::from(sz.width) * right_pct) / 100).saturating_sub(6) as u16;
         let est_h = sz.height.saturating_sub(14);
         if est_w >= 4 && est_h >= 2 {
             app.preview_thumb_size = ratatui::layout::Size::new(est_w, est_h);
@@ -227,8 +243,6 @@ async fn main() {
     let mut terminated_by_signal = false;
 
     loop {
-        app.flush_thumbnail_prefetch();
-
         if needs_redraw
             && let Some(term) = terminal.as_mut()
             && term
@@ -239,6 +253,9 @@ async fn main() {
         {
             needs_redraw = false;
         }
+
+        // Prefetch after layout/draw so `preview_thumb_size` reflects exact rendered cells
+        app.flush_thumbnail_prefetch();
 
         if app.should_quit {
             break;
@@ -372,14 +389,8 @@ trait NowOrNeverExt {
 
 impl<F: std::future::Future> NowOrNeverExt for F {
     fn now_or_never_noop(self) -> bool {
-        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-        fn noop(_: *const ()) {}
-        fn clone(p: *const ()) -> RawWaker {
-            RawWaker::new(p, &VTABLE)
-        }
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
-        let mut cx = Context::from_waker(&waker);
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
         let mut pinned = std::pin::pin!(self);
         matches!(pinned.as_mut().poll(&mut cx), Poll::Ready(_))
     }

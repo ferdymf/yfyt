@@ -96,7 +96,7 @@ impl AppConfig {
         let history_file = state_dir.join("search_history");
 
         let mpv_extra_args = env::var("YFYT_MPV_ARGS")
-            .map(|s| s.split_whitespace().map(ToOwned::to_owned).collect())
+            .map(|s| split_shell_args(&s))
             .unwrap_or_default();
 
         Ok(CliOutcome::Run(Self {
@@ -134,7 +134,7 @@ impl AppConfig {
         if !missing.is_empty() {
             return Err(format!(
                 "Missing dependencies: {}\n  ›  Install with your package manager (e.g. pacman, apt, dnf, or brew).",
-                missing.join(" ")
+                missing.join(", ")
             ));
         }
 
@@ -182,11 +182,79 @@ impl AppConfig {
         if let Some(home) = env::var_os("HOME") {
             let home_path = Path::new(&home);
             if let Ok(rel) = self.download_dir.strip_prefix(home_path) {
+                if rel.as_os_str().is_empty() {
+                    return "~".to_string();
+                }
                 return format!("~/{}", rel.display());
             }
         }
         self.download_dir.display().to_string()
     }
+}
+
+/// Split an environment variable string into CLI arguments, respecting single quotes,
+/// double quotes, and backslash escapes (e.g. `--osd-font="Noto Sans"`).
+fn split_shell_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\' | '$' | '`')
+                    {
+                        current.push(chars.next().unwrap());
+                    } else {
+                        current.push('\\');
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        args.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                c => {
+                    current.push(c);
+                    in_token = true;
+                }
+            },
+        }
+    }
+
+    if in_token {
+        args.push(current);
+    }
+    args
 }
 
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
@@ -311,7 +379,7 @@ pub fn print_help(bin_name: &str) {
     println!("  \x1b[90mYFYT_CACHE_DIR\x1b[0m     Override thumbnail cache directory");
     println!("  \x1b[90mYFYT_STATE_DIR\x1b[0m     Override search history directory");
     println!("  \x1b[90mYFYT_DOWNLOAD_DIR\x1b[0m  Override download directory");
-    println!("  \x1b[90mYFYT_MPV_ARGS\x1b[0m      Extra flags passed to mpv (space-separated)");
+    println!("  \x1b[90mYFYT_MPV_ARGS\x1b[0m      Extra flags passed to mpv (supports quotes)");
     println!();
 }
 
@@ -320,7 +388,7 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Result<CliOutcome, String> {
-        AppConfig::from_args(args.iter().map(|s| s.to_string()))
+        AppConfig::from_args(args.iter().map(ToString::to_string))
     }
 
     #[test]
@@ -354,5 +422,18 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(cfg3.initial_query, None);
+    }
+
+    #[test]
+    fn test_split_shell_args_quotes_and_escapes() {
+        assert_eq!(
+            split_shell_args(r#"--hwdec=vaapi --osd-font="Noto Sans" '--title=My Video'"#),
+            vec!["--hwdec=vaapi", "--osd-font=Noto Sans", "--title=My Video"]
+        );
+        assert_eq!(
+            split_shell_args(r#"--msg="hello \"world\"" --path=/a\ b/c"#),
+            vec!["--msg=hello \"world\"", "--path=/a b/c"]
+        );
+        assert!(split_shell_args("   \t  ").is_empty());
     }
 }

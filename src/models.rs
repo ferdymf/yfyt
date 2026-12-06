@@ -119,7 +119,7 @@ pub fn is_safe_cache_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Format view counts identically to the original script, never printing "1000.0K" / "1000.0M".
+/// Format view counts compactly without printing `1000.0K` / `1000.0M`.
 pub fn format_views(count: Option<u64>) -> String {
     let Some(n) = count else {
         return "N/A".to_string();
@@ -138,7 +138,7 @@ pub fn format_views(count: Option<u64>) -> String {
     }
 }
 
-/// Parse YouTube view strings like "2,727,698 views", "1.4M views", "12K watching", "No views".
+/// Parse YouTube view strings like `"2,727,698 views"`, `"1.4M views"`, `"12K watching"`, `"No views"`.
 pub fn parse_views_text(raw: &str) -> Option<u64> {
     let lower = raw.to_ascii_lowercase();
     if lower.contains("no views") {
@@ -153,35 +153,34 @@ pub fn parse_views_text(raw: &str) -> Option<u64> {
     let cleaned = num_token.replace(',', "");
     let last = cleaned.chars().last()?;
     let (digits, mult) = match last {
-        'k' => (&cleaned[..cleaned.len() - 1], 1_000.0_f64),
-        'm' => (&cleaned[..cleaned.len() - 1], 1_000_000.0_f64),
-        'b' => (&cleaned[..cleaned.len() - 1], 1_000_000_000.0_f64),
-        _ => (cleaned.as_str(), 1.0_f64),
+        'k' => (&cleaned[..cleaned.len() - 1], Some(1_000.0_f64)),
+        'm' => (&cleaned[..cleaned.len() - 1], Some(1_000_000.0_f64)),
+        'b' => (&cleaned[..cleaned.len() - 1], Some(1_000_000_000.0_f64)),
+        _ => (cleaned.as_str(), None),
     };
 
-    if mult == 1.0 {
-        digits.parse::<u64>().ok()
-    } else {
-        digits
+    match mult {
+        None => digits.parse::<u64>().ok(),
+        Some(m) => digits
             .parse::<f64>()
             .ok()
-            .map(|v| (v * mult).round() as u64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * m).round() as u64),
     }
 }
 
 pub fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Format relative age from a unix timestamp (matching original script).
+/// Format relative age from a Unix timestamp.
 pub fn format_age_from_ts(upload_ts: Option<i64>) -> String {
     let Some(ts) = upload_ts else {
         return "N/A".to_string();
     };
-    let diff = now_unix_secs().saturating_sub(ts);
+    let diff = now_unix_secs().saturating_sub(ts).max(0);
     if diff < 86_400 {
         "Today".to_string()
     } else if diff < 172_800 {
@@ -203,8 +202,8 @@ pub fn format_age_from_ts(upload_ts: Option<i64>) -> String {
     }
 }
 
-/// Parse YouTube publishedTimeText (e.g. "Streamed 5 hours ago", "3 days ago", "2 years ago")
-/// into an approximate unix timestamp so "Newest" sort works seamlessly with InnerTube results.
+/// Parse YouTube `publishedTimeText` (e.g. `"Streamed 5 hours ago"`, `"3 days ago"`, `"2 years ago"`)
+/// into an approximate Unix timestamp so Newest sort works seamlessly with InnerTube results.
 pub fn parse_published_text_to_ts(raw: &str) -> Option<i64> {
     let lower = raw.to_ascii_lowercase();
     let now = now_unix_secs();
@@ -213,10 +212,12 @@ pub fn parse_published_text_to_ts(raw: &str) -> Option<i64> {
         return Some(now);
     }
 
-    // Find the first integer in the string and the word immediately following it
+    // Find the first non-negative integer in the string and the word immediately following it
     let tokens: Vec<&str> = lower.split_whitespace().collect();
     for window in tokens.windows(2) {
-        if let Ok(n) = window[0].parse::<i64>() {
+        if let Ok(n_u64) = window[0].parse::<u64>()
+            && let Ok(n) = i64::try_from(n_u64)
+        {
             let unit = window[1];
             let secs = if unit.starts_with("second") {
                 n
@@ -280,7 +281,11 @@ pub fn format_duration_secs(secs_f: f64) -> String {
 /// Render the signature minimalist braille progress bar: `(filled, empty)`.
 pub fn render_braille_bar(pct: f64, width: usize) -> (String, String) {
     const FRAC: [char; 7] = ['⡀', '⡄', '⡆', '⡇', '⣇', '⣧', '⣷'];
-    let clamped = pct.clamp(0.0, 100.0);
+    let clamped = if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     let total_units = (clamped / 100.0) * (width as f64);
     let mut full_blocks = (total_units.floor() as usize).min(width);
     let remainder = total_units - (full_blocks as f64);
@@ -330,7 +335,7 @@ mod tests {
     #[test]
     fn test_parse_yyyymmdd() {
         assert_eq!(parse_yyyymmdd_to_ts("19700101"), Some(0));
-        assert_eq!(parse_yyyymmdd_to_ts("20240101"), Some(1704067200));
+        assert_eq!(parse_yyyymmdd_to_ts("20240101"), Some(1_704_067_200));
     }
 
     #[test]
@@ -342,9 +347,23 @@ mod tests {
     }
 
     #[test]
-    fn test_braille_bar() {
+    fn test_braille_bar_and_numeric_edge_cases() {
         let (f, e) = render_braille_bar(50.0, 24);
         assert_eq!(f.chars().count() + e.chars().count(), 24);
         assert_eq!(f.chars().count(), 12);
+
+        // Non-finite inputs must never panic or produce malformed width
+        let (f_nan, e_nan) = render_braille_bar(f64::NAN, 16);
+        assert_eq!(f_nan.chars().count(), 0);
+        assert_eq!(e_nan.chars().count(), 16);
+
+        let (f_inf, e_inf) = render_braille_bar(f64::INFINITY, 16);
+        assert_eq!(f_inf.chars().count(), 0);
+        assert_eq!(e_inf.chars().count(), 16);
+
+        // Negative values must not parse into views or future timestamps
+        assert_eq!(parse_views_text("-5K views"), None);
+        assert_eq!(parse_published_text_to_ts("-5 days ago"), None);
+        assert_eq!(format_age_from_ts(Some(now_unix_secs() + 3_600)), "Today");
     }
 }

@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
@@ -356,7 +354,7 @@ fn render_search_body(frame: &mut Frame, app: &mut App, area: Rect) -> Rect {
         ];
 
         if !app.is_searching {
-            let rem_w = (box_inner.width as usize).saturating_sub(prefix_w + vis_w);
+            let rem_w = input_max_w.saturating_sub(vis_w);
             if let Some((_, suffix)) = app.ghost_suggestion() {
                 if rem_w > 0 {
                     prompt_spans.push(Span::styled(
@@ -701,7 +699,7 @@ fn render_video_list(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let list_w = area.width.saturating_sub(2) as usize;
-    let num_w: usize = if app.filtered.len() >= 100 { 3 } else { 2 };
+    let num_w: usize = app.filtered.len().max(10).to_string().len();
     let prefix_w: usize = 2 + num_w + 2; // "▶ " + index + "  "
     let show_duration = list_w >= 62;
     let dur_col: usize = if show_duration { 7 } else { 0 }; // e.g. "  12:34" or " ● LIVE"
@@ -1292,28 +1290,42 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
 
             let dl_dir = app.config.display_download_dir();
             let target_line = match kind {
-                DownloadKind::Video { label, .. } => Line::from(vec![
-                    Span::styled(
-                        "↓  ",
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(label.as_str(), Style::default().fg(Color::White)),
-                    Span::styled("  →  ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(dl_dir, Style::default().fg(Color::Gray)),
-                ]),
-                DownloadKind::AudioMp3 => Line::from(vec![
-                    Span::styled(
-                        "↓  ",
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("MP3 (Best Quality)", Style::default().fg(Color::White)),
-                    Span::styled("  →  ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(dl_dir, Style::default().fg(Color::Gray)),
-                ]),
+                DownloadKind::Video { label, .. } => {
+                    let max_dir = (chunks[0].width as usize)
+                        .saturating_sub(3 + UnicodeWidthStr::width(label.as_str()) + 5);
+                    Line::from(vec![
+                        Span::styled(
+                            "↓  ",
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(label.as_str(), Style::default().fg(Color::White)),
+                        Span::styled("  →  ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            truncate_width(&dl_dir, max_dir),
+                            Style::default().fg(Color::Gray),
+                        ),
+                    ])
+                }
+                DownloadKind::AudioMp3 => {
+                    let lbl = "MP3 (Best Quality)";
+                    let max_dir = (chunks[0].width as usize).saturating_sub(3 + lbl.len() + 5);
+                    Line::from(vec![
+                        Span::styled(
+                            "↓  ",
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(lbl, Style::default().fg(Color::White)),
+                        Span::styled("  →  ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            truncate_width(&dl_dir, max_dir),
+                            Style::default().fg(Color::Gray),
+                        ),
+                    ])
+                }
             };
             frame.render_widget(Paragraph::new(target_line), chunks[0]);
 
@@ -1341,17 +1353,20 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
                     ToastKind::Err => ("✗", Color::Red),
                     ToastKind::Info => ("›", Color::DarkGray),
                 };
+                let clipped_msg = truncate_width(msg, chunks[4].width.saturating_sub(3) as usize);
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![
                         Span::styled(
                             format!("{icon}  "),
                             Style::default().fg(color).add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(msg.as_str(), Style::default().fg(Color::White)),
+                        Span::styled(clipped_msg, Style::default().fg(Color::White)),
                     ])),
                     chunks[4],
                 );
-                if let Some(err_line) = last_error {
+                if matches!(toast_kind, ToastKind::Err)
+                    && let Some(err_line) = last_error
+                {
                     let clipped = truncate_width(err_line, chunks[5].width as usize);
                     frame.render_widget(
                         Paragraph::new(Span::styled(clipped, Style::default().fg(Color::Red))),
@@ -1486,6 +1501,10 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
                 });
 
             let noun = if *count == 1 { "entry" } else { "entries" };
+            let prompt_msg = truncate_width(
+                &format!("Delete all {count} saved history {noun}?"),
+                chunks[1].width.saturating_sub(3) as usize,
+            );
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(
@@ -1494,10 +1513,7 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        format!("Delete all {count} saved history {noun}?"),
-                        Style::default().fg(Color::White),
-                    ),
+                    Span::styled(prompt_msg, Style::default().fg(Color::White)),
                 ])),
                 chunks[1],
             );
@@ -1590,6 +1606,16 @@ fn render_highlighted_padded_title(
     base_style: Style,
     hl_style: Style,
 ) -> Vec<Span<'static>> {
+    if match_indices.is_empty() {
+        let clipped = truncate_width(title, max_w);
+        let used_w = UnicodeWidthStr::width(clipped.as_str());
+        let mut spans = vec![Span::styled(clipped, base_style)];
+        if used_w < max_w {
+            spans.push(Span::raw(" ".repeat(max_w - used_w)));
+        }
+        return spans;
+    }
+
     let total_w = UnicodeWidthStr::width(title);
     let needs_ellipsis = total_w > max_w;
     let limit = if needs_ellipsis {
@@ -1598,19 +1624,22 @@ fn render_highlighted_padded_title(
         max_w
     };
 
-    let hl_set: HashSet<usize> = match_indices.iter().map(|&i| i as usize).collect();
-
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut cur_buf = String::new();
     let mut cur_hl = false;
     let mut used_w = 0usize;
+    let mut match_pos = 0usize;
 
     for (char_idx, ch) in title.chars().enumerate() {
         let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
         if used_w + cw > limit {
             break;
         }
-        let is_hl = hl_set.contains(&char_idx);
+        while match_pos < match_indices.len() && (match_indices[match_pos] as usize) < char_idx {
+            match_pos += 1;
+        }
+        let is_hl =
+            match_pos < match_indices.len() && (match_indices[match_pos] as usize) == char_idx;
         if !cur_buf.is_empty() && is_hl != cur_hl {
             spans.push(Span::styled(
                 std::mem::take(&mut cur_buf),

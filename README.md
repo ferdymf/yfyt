@@ -70,7 +70,7 @@ Thumbnail previews are powered by [`ratatui-image`](https://github.com/benjajaja
 
 **Arch Linux**
 ```bash
-sudo pacman -S yt-dlp mpv ffmpeg deno wl-copy
+sudo pacman -S yt-dlp mpv ffmpeg deno wl-clipboard
 ```
 
 **Debian / Ubuntu**
@@ -150,7 +150,7 @@ yfyt --version               # Print version
 | `→` / `Tab` | Accept Fish-style ghost-text suggestion |
 | `Ctrl+X` *(or `Del` at end of line)* | Delete selected history entry |
 | `Ctrl+K` | Clear all search history (confirmation modal) |
-| `←` / `→` / `Home` / `End` | Move text cursor |
+| `←` / `→` / `Home` / `End` *(or `Ctrl+A` / `Ctrl+E`)* | Move text cursor |
 | `Ctrl+W` / `Ctrl+U` | Delete previous word / clear to start of line |
 | `Esc` | Unselect history / return to previous results / quit |
 | `Ctrl+C` / `Ctrl+D` *(when empty)* | Quit |
@@ -176,7 +176,7 @@ yfyt --version               # Print version
 ### Modals (Resolution / Download / Clear History)
 | Key | Action |
 |---|---|
-| `↑` / `↓` / `j` / `k` / `Ctrl+P` / `Ctrl+N` | Move resolution selection |
+| `↑` / `↓` / `j` / `k` / `Home` / `End` / `Ctrl+P` / `Ctrl+N` | Move resolution selection |
 | `Enter` | Confirm selection (or skip loading to `Best (auto)`) |
 | `Esc` / `Ctrl+C` | Cancel modal or cancel active download & clean partial files |
 
@@ -189,7 +189,7 @@ yfyt --version               # Print version
 | `YFYT_CACHE_DIR` | `$XDG_CACHE_HOME/yfyt` (`~/.cache/yfyt`) | `~/Library/Caches/yfyt` | Thumbnail disk cache |
 | `YFYT_STATE_DIR` | `$XDG_STATE_HOME/yfyt` (`~/.local/state/yfyt`) | `~/Library/Application Support/yfyt` | Search history (`search_history`) |
 | `YFYT_DOWNLOAD_DIR` | `$XDG_VIDEOS_DIR/yfyt` (`~/Videos/yfyt`) | `~/Movies/yfyt` | Video & MP3 downloads |
-| `YFYT_MPV_ARGS` | *(empty)* | *(empty)* | Extra space-separated flags passed to `mpv` |
+| `YFYT_MPV_ARGS` | *(empty)* | *(empty)* | Extra flags passed to `mpv` (supports quotes) |
 
 Example custom `mpv` flags (e.g. for Arch Linux + PipeWire + VA-API):
 

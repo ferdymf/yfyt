@@ -109,6 +109,12 @@ pub enum AppMessage {
     SearchAutoDone {
         search_id: u64,
     },
+    LoadMoreEnded {
+        search_id: u64,
+        exhausted: bool,
+        error: Option<String>,
+        manual: bool,
+    },
     ThumbnailReady {
         video_id: String,
         image: Box<DynamicImage>,
@@ -154,6 +160,7 @@ pub struct App {
     pub search_id: u64,
     pub download_id: u64,
     pub search_task: Option<JoinHandle<()>>,
+    pub load_more_task: Option<JoinHandle<()>>,
     pub is_loading_more: bool,
     pub continuation: Option<String>,
     pub videos: Vec<Video>,
@@ -224,6 +231,7 @@ impl App {
             search_id: 0,
             download_id: 0,
             search_task: None,
+            load_more_task: None,
             is_loading_more: false,
             continuation: None,
             videos: Vec::new(),
@@ -368,6 +376,9 @@ impl App {
         if let Some(handle) = self.search_task.take() {
             handle.abort();
         }
+        if let Some(handle) = self.load_more_task.take() {
+            handle.abort();
+        }
 
         self.history.add(&trimmed);
         self.search_id = self.search_id.wrapping_add(1);
@@ -477,14 +488,20 @@ impl App {
         }));
     }
 
-    pub fn load_more_results(&mut self) {
+    pub fn load_more_results(&mut self, manual: bool) {
         if self.is_loading_more || self.is_searching {
             return;
         }
         let Some(token) = self.continuation.clone() else {
-            self.set_toast(ToastKind::Info, "No more results to load.", 2);
+            if manual {
+                self.set_toast(ToastKind::Info, "No more results to load.", 2);
+            }
             return;
         };
+
+        if let Some(handle) = self.load_more_task.take() {
+            handle.abort();
+        }
 
         self.is_loading_more = true;
         let sid = self.search_id;
@@ -493,7 +510,7 @@ impl App {
         let client = self.http_client.clone();
         let tx = self.tx.clone();
 
-        tokio::spawn(async move {
+        self.load_more_task = Some(tokio::spawn(async move {
             match search_innertube_page(&client, &query, Some(&token), rank_offset).await {
                 Ok(page) if !page.videos.is_empty() => {
                     let _ = tx.send(AppMessage::SearchPageLoaded {
@@ -504,11 +521,24 @@ impl App {
                         more_auto_pages: false,
                     });
                 }
-                _ => {
-                    let _ = tx.send(AppMessage::SearchAutoDone { search_id: sid });
+                Ok(_) => {
+                    let _ = tx.send(AppMessage::LoadMoreEnded {
+                        search_id: sid,
+                        exhausted: true,
+                        error: None,
+                        manual,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppMessage::LoadMoreEnded {
+                        search_id: sid,
+                        exhausted: false,
+                        error: Some(err),
+                        manual,
+                    });
                 }
             }
-        });
+        }));
     }
 
     pub fn handle_message(&mut self, msg: AppMessage) {
@@ -553,6 +583,28 @@ impl App {
                     self.is_loading_more = false;
                 }
             }
+            AppMessage::LoadMoreEnded {
+                search_id,
+                exhausted,
+                error,
+                manual,
+            } => {
+                if search_id != self.search_id {
+                    return;
+                }
+                self.is_loading_more = false;
+                self.load_more_task = None;
+                if exhausted {
+                    self.continuation = None;
+                    if manual {
+                        self.set_toast(ToastKind::Info, "No more results to load.", 2);
+                    }
+                } else if let Some(err) = error
+                    && manual
+                {
+                    self.set_toast(ToastKind::Warn, format!("Failed to load more: {err}"), 3);
+                }
+            }
             AppMessage::SearchFailed { search_id, error } => {
                 if search_id != self.search_id {
                     return;
@@ -573,6 +625,7 @@ impl App {
                 if self.videos.iter().any(|v| v.id == video_id) {
                     self.decoded_images.insert(video_id.clone(), *image);
                     self.thumb_protocols.insert(video_id, *protocol);
+                    self.evict_distant_thumbs();
                 }
             }
             AppMessage::ThumbnailFailed { video_id } => {
@@ -580,7 +633,10 @@ impl App {
                 self.thumbs_failed.insert(video_id);
             }
             AppMessage::FormatsLoaded { video_id, options } => {
-                self.format_cache.insert(video_id.clone(), options.clone());
+                // Only cache successful multi-option lookups so transient errors don't stick
+                if options.len() > 1 {
+                    self.format_cache.insert(video_id.clone(), options.clone());
+                }
                 if let Some(Modal::Resolution {
                     video,
                     loading,
@@ -756,7 +812,7 @@ impl App {
             self.filtered = scored.into_iter().map(|(_, _, entry)| entry).collect();
         }
 
-        // 3. Restore selection cleanly
+        // 3. Restore selection cleanly (reset to top match when user edits fuzzy filter)
         if let Some(target_id) = preserve_video_id {
             if let Some(new_pos) = self
                 .filtered
@@ -767,12 +823,29 @@ impl App {
             } else {
                 self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
             }
-        } else if self.filtered.is_empty() {
-            self.selected = 0;
         } else {
-            self.selected = self.selected.min(self.filtered.len() - 1);
+            self.selected = 0;
         }
         self.adjust_scroll();
+    }
+
+    /// Cap in-RAM decoded thumbnail buffers (~48 entries) while keeping entries near `selected`
+    /// hot for zero-flicker scrolling and instant rebuild after returning from `mpv`.
+    fn evict_distant_thumbs(&mut self) {
+        const MAX_RAM_THUMBS: usize = 48;
+        if self.decoded_images.len() <= MAX_RAM_THUMBS {
+            return;
+        }
+        let keep_lo = self.selected.saturating_sub(12);
+        let keep_hi = (self.selected + 24).min(self.filtered.len());
+        let mut keep_ids: HashSet<String> = HashSet::with_capacity(keep_hi.saturating_sub(keep_lo));
+        for entry in self.filtered.get(keep_lo..keep_hi).unwrap_or(&[]) {
+            if let Some(v) = self.videos.get(entry.video_idx) {
+                keep_ids.insert(v.id.clone());
+            }
+        }
+        self.decoded_images.retain(|id, _| keep_ids.contains(id));
+        self.thumb_protocols.retain(|id, _| keep_ids.contains(id));
     }
 
     pub fn adjust_scroll(&mut self) {
@@ -1154,6 +1227,7 @@ impl App {
                     self.search_cursor = 0;
                     self.hist_idx = None;
                     self.hist_scroll_offset = 0;
+                    self.search_error = None;
                 }
             }
             KeyCode::Char('x') if ctrl => {
@@ -1177,6 +1251,7 @@ impl App {
                 } else if !self.videos.is_empty() {
                     // Return cleanly to existing results
                     self.screen = Screen::Browse;
+                    self.thumbs_dirty = true;
                 } else {
                     self.should_quit = true;
                 }
@@ -1232,11 +1307,13 @@ impl App {
                 self.search_cursor = 0;
                 self.hist_idx = None;
                 self.hist_scroll_offset = 0;
+                self.search_error = None;
             }
             KeyCode::Char('w') if ctrl => {
                 delete_prev_word(&mut self.search_input, &mut self.search_cursor);
                 self.hist_idx = None;
                 self.hist_scroll_offset = 0;
+                self.search_error = None;
             }
             KeyCode::Backspace => {
                 if self.search_cursor > 0 {
@@ -1246,6 +1323,7 @@ impl App {
                     self.search_cursor -= 1;
                     self.hist_idx = None;
                     self.hist_scroll_offset = 0;
+                    self.search_error = None;
                 }
             }
             KeyCode::Delete => {
@@ -1256,12 +1334,17 @@ impl App {
                     self.search_input.replace_range(start..end, "");
                     self.hist_idx = None;
                     self.hist_scroll_offset = 0;
+                    self.search_error = None;
                 } else if self.hist_idx.is_some() {
                     // Delete at end of line while a history item is selected deletes that item!
                     self.delete_selected_history();
                 }
             }
-            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) =>
+            {
                 let byte_idx = char_to_byte_idx(&self.search_input, self.search_cursor);
                 self.search_input.insert(byte_idx, c);
                 self.search_cursor += 1;
@@ -1296,7 +1379,9 @@ impl App {
 
     fn handle_browse_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let non_text_mod = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
 
         match key.code {
             KeyCode::Char('c') if ctrl => {
@@ -1327,7 +1412,7 @@ impl App {
                 );
             }
             KeyCode::Char('l') if ctrl => {
-                self.load_more_results();
+                self.load_more_results(true);
             }
             KeyCode::Up | KeyCode::Char('p') if key.code == KeyCode::Up || ctrl => {
                 self.move_selection(-1);
@@ -1400,7 +1485,7 @@ impl App {
                     self.thumbs_dirty = true;
                 }
             }
-            KeyCode::Char(c) if !ctrl && !alt => {
+            KeyCode::Char(c) if !non_text_mod => {
                 self.filter_input.push(c);
                 self.rebuild_filtered(None);
                 self.thumbs_dirty = true;
@@ -1591,7 +1676,7 @@ impl App {
                 && self.videos.len() < 150
                 && self.selected + 3 >= self.filtered.len()
             {
-                self.load_more_results();
+                self.load_more_results(false);
             }
         }
     }
@@ -1672,6 +1757,9 @@ impl App {
 
     pub async fn cancel_active_tasks(&mut self) {
         if let Some(h) = self.search_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.load_more_task.take() {
             h.abort();
         }
         if let Some(modal) = &mut self.modal {
@@ -1904,6 +1992,27 @@ mod tests {
         assert_eq!(app.screen, Screen::Search);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.screen, Screen::Browse);
+
+        // Fuzzy filter resets selection to top match (index 0) even when scrolled down
+        app.selected = 1;
+        for c in "video".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.filtered.len(), 2);
+        assert_eq!(app.selected, 0);
+
+        // Single-option FormatsLoaded fallback must not poison format_cache
+        app.handle_message(AppMessage::FormatsLoaded {
+            video_id: "aaaaaaaaaaa".into(),
+            options: vec![FormatOption::best_auto()],
+        });
+        assert!(!app.format_cache.contains_key("aaaaaaaaaaa"));
+
+        app.handle_message(AppMessage::FormatsLoaded {
+            video_id: "aaaaaaaaaaa".into(),
+            options: vec![FormatOption::best_auto(), FormatOption::for_height(1080)],
+        });
+        assert_eq!(app.format_cache["aaaaaaaaaaa"].len(), 2);
 
         let _ = std::fs::remove_file(tmp);
     }

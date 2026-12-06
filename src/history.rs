@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,17 +13,22 @@ pub struct SearchHistory {
 
 impl SearchHistory {
     pub fn load(path: PathBuf) -> Self {
-        let entries = fs::read_to_string(&path)
-            .map(|content| {
-                content
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .take(HISTORY_MAX)
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let entries = fs::read_to_string(&path).map_or_else(
+            |_| Vec::new(),
+            |content| {
+                let mut seen = HashSet::new();
+                let mut out = Vec::new();
+                for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    if seen.insert(line.to_string()) {
+                        out.push(line.to_string());
+                        if out.len() >= HISTORY_MAX {
+                            break;
+                        }
+                    }
+                }
+                out
+            },
+        );
         Self { path, entries }
     }
 
@@ -74,12 +80,27 @@ impl SearchHistory {
             return None;
         }
         let input_lower = input.to_lowercase();
-        let input_char_len = input.chars().count();
 
         for candidate in &self.entries {
-            let cand_lower = candidate.to_lowercase();
-            if cand_lower.starts_with(&input_lower) && candidate.chars().count() > input_char_len {
-                let suffix: String = candidate.chars().skip(input_char_len).collect();
+            let mut cand_chars = candidate.chars();
+            let mut lower_prefix = String::with_capacity(input_lower.len() + 4);
+            let mut matched = false;
+
+            for ch in cand_chars.by_ref() {
+                for lc in ch.to_lowercase() {
+                    lower_prefix.push(lc);
+                }
+                if !input_lower.starts_with(&lower_prefix) {
+                    break;
+                }
+                if lower_prefix.len() == input_lower.len() {
+                    matched = true;
+                    break;
+                }
+            }
+
+            if matched {
+                let suffix: String = cand_chars.collect();
                 if !suffix.is_empty() {
                     return Some((candidate.clone(), suffix));
                 }
@@ -136,12 +157,30 @@ mod tests {
     fn test_suggest_unicode_case_insensitive() {
         let hist = SearchHistory {
             path: PathBuf::from("/dev/null"),
-            entries: vec!["Rust Programming Tutorial".into(), "lofi hip hop".into()],
+            entries: vec![
+                "Rust Programming Tutorial".into(),
+                "İstanbul Travel Guide".into(),
+                "lofi hip hop".into(),
+            ],
         };
         let (full, suffix) = hist.suggest("rust prog").unwrap();
         assert_eq!(full, "Rust Programming Tutorial");
         assert_eq!(suffix, "ramming Tutorial");
         assert!(hist.suggest("Rust Programming Tutorial").is_none());
+
+        // Multi-char Unicode lowercase expansion ('İ' -> "i\u{307}") stays aligned
+        let (tr_full, tr_suffix) = hist.suggest("İstan").unwrap();
+        assert_eq!(tr_full, "İstanbul Travel Guide");
+        assert_eq!(tr_suffix, "bul Travel Guide");
+    }
+
+    #[test]
+    fn test_load_deduplicates_external_edits() {
+        let tmp = std::env::temp_dir().join(format!("yfyt_hist_dedup_{}.txt", std::process::id()));
+        fs::write(&tmp, "rust\n  \ngo\nrust\nzig\ngo\n").unwrap();
+        let hist = SearchHistory::load(tmp.clone());
+        assert_eq!(hist.entries(), &["rust", "go", "zig"]);
+        let _ = fs::remove_file(&tmp);
     }
 
     #[test]
