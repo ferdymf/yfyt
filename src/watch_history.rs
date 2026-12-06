@@ -245,6 +245,10 @@ impl WatchHistory {
 
         let (stored_pos, completed) = if video.is_live {
             (0.0, false)
+        } else if position_secs.is_none() && !eof {
+            // Preserve existing progress if mpv exited before emitting a position (e.g. closed during buffering)
+            prev.as_ref()
+                .map_or((0.0, false), |p| (p.position_secs, p.completed))
         } else {
             let near_end = clean_dur.is_some_and(|dur| {
                 (clean_pos / dur) >= COMPLETE_RATIO
@@ -468,10 +472,14 @@ mod tests {
             Some(WatchStatus::Watched { .. })
         ));
 
-        // 4. Reload from disk preserves MRU order & resume progress
+        // 4. Closing mpv during buffering (position=None, eof=false) preserves saved resume position
+        wh.record_playback(&v1, None, Some(600.0), false);
+        assert_eq!(wh.resume_position("aaaaaaaaaaa"), Some(120.0));
+
+        // 5. Reload from disk preserves MRU order & resume progress
         let reloaded = WatchHistory::load(tmp.clone());
         assert_eq!(reloaded.entries().len(), 3);
-        assert_eq!(reloaded.entries()[0].id, "ccccccccccc");
+        assert_eq!(reloaded.entries()[0].id, "aaaaaaaaaaa");
         assert_eq!(reloaded.resume_position("aaaaaaaaaaa"), Some(120.0));
 
         // 5. Watching v1 to >= 95% (575s / 600s) marks completed & clears resume position

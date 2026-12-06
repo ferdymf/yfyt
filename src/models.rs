@@ -267,6 +267,9 @@ pub fn parse_yyyymmdd_to_ts(s: &str) -> Option<i64> {
 /// Parse ISO-8601 date prefix `YYYY-MM-DD...` (e.g. `"2021-10-12T08:24:43-07:00"`) into Unix timestamp.
 pub fn parse_iso_date_to_ts(s: &str) -> Option<i64> {
     let prefix = s.trim().get(0..10)?;
+    if !prefix.is_ascii() {
+        return None;
+    }
     let bytes = prefix.as_bytes();
     if bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
@@ -445,6 +448,7 @@ mod tests {
             Some(1_704_067_200)
         );
         assert_eq!(parse_iso_date_to_ts("bad"), None);
+        assert_eq!(parse_iso_date_to_ts("🦀-01-01-xx"), None);
         assert_eq!(parse_duration_str_to_secs("2:29"), Some(149.0));
         assert_eq!(parse_duration_str_to_secs("1:02:03"), Some(3723.0));
         assert_eq!(parse_duration_str_to_secs("LIVE"), None);

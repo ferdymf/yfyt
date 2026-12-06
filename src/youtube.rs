@@ -231,11 +231,9 @@ pub fn parse_youtube_input(raw: &str) -> Option<YouTubeTarget> {
 }
 
 fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
 }
 
 fn normalize_channel_tab(tab: Option<&str>) -> &'static str {
@@ -2258,14 +2256,23 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
             })
         );
 
-        // Normal search queries & non-YouTube URLs MUST return None
+        // Normal search queries, multi-byte UTF-8 strings, & non-YouTube URLs MUST return None without panicking
         assert_eq!(parse_youtube_input("rust programming tutorial"), None);
+        assert_eq!(parse_youtube_input("日本語テスト"), None);
+        assert_eq!(parse_youtube_input("🦀🦀🦀🦀"), None);
         assert_eq!(parse_youtube_input("youtube.com"), None);
         assert_eq!(
             parse_youtube_input("https://example.com/watch?v=5C_HPTJg5ek"),
             None
         );
         assert_eq!(parse_youtube_input("https://youtu.be/too_short"), None);
+        assert_eq!(
+            parse_youtube_input("HTTPS://YOUTU.BE/5C_HPTJg5ek"),
+            Some(YouTubeTarget::Video {
+                video_id: "5C_HPTJg5ek".into(),
+                start_secs: None,
+            })
+        );
     }
 
     #[test]

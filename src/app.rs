@@ -167,6 +167,7 @@ pub struct PlaybackOutcome {
 pub enum AppMessage {
     SearchPageLoaded {
         search_id: u64,
+        query: Option<String>,
         videos: Vec<Video>,
         continuation: Option<Continuation>,
         is_first_page: bool,
@@ -474,6 +475,15 @@ impl App {
     }
 
     pub fn open_watch_history(&mut self) {
+        if self.watch_history.is_empty() {
+            self.set_toast(
+                ToastKind::Info,
+                "Watch history is empty — play a video first.",
+                3,
+            );
+            return;
+        }
+
         if let Some(handle) = self.search_task.take() {
             handle.abort();
         }
@@ -488,15 +498,6 @@ impl App {
         self.continuation = None;
         self.search_error = None;
         self.url_start_override = None;
-
-        if self.watch_history.is_empty() {
-            self.set_toast(
-                ToastKind::Info,
-                "Watch history is empty — play a video first.",
-                3,
-            );
-            return;
-        }
 
         self.browse_source = BrowseSource::WatchHistory;
         self.active_query = "Watch History".to_string();
@@ -700,6 +701,16 @@ impl App {
         self.flush_thumbnail_prefetch();
     }
 
+    fn reset_browse_session_cache(&mut self) {
+        self.filter_input.clear();
+        self.url_start_override = None;
+        self.decoded_images.clear();
+        self.thumb_protocols.clear();
+        self.thumbs_in_flight.clear();
+        self.thumbs_failed.clear();
+        self.thumbs_dirty = false;
+    }
+
     pub fn start_search(&mut self, query: String) {
         let trimmed = query.trim().to_string();
         if trimmed.is_empty() {
@@ -720,29 +731,19 @@ impl App {
         self.search_id = self.search_id.wrapping_add(1);
         let sid = self.search_id;
 
-        self.active_query = trimmed.clone();
         self.is_searching = true;
         self.is_loading_more = false;
         self.search_error = None;
-        self.continuation = None;
-        self.url_start_override = None;
-        self.filter_input.clear();
         self.hist_idx = None;
         self.hist_scroll_offset = 0;
         self.saved_draft.clear();
-
-        // Free previous search's in-RAM decoded images & protocols (disk cache remains instant!)
-        self.decoded_images.clear();
-        self.thumb_protocols.clear();
-        self.thumbs_in_flight.clear();
-        self.thumbs_failed.clear();
-        self.thumbs_dirty = false;
 
         let client = self.http_client.clone();
         let tx = self.tx.clone();
         let force_ytdlp = self.config.force_ytdlp_search;
         let js_args = self.config.ytdlp_js_args.clone();
-        let explicit_cookies = self.effective_smart_cookie();
+        // Keep public URL/playlist/channel fetches cookie-free unless cookies were explicitly configured
+        let explicit_cookies = self.config.explicit_cookies.clone();
 
         if let Some(target) = parse_youtube_input(&trimmed) {
             match target {
@@ -881,8 +882,6 @@ impl App {
             }
         }
 
-        self.browse_source = BrowseSource::Search(trimmed.clone());
-        self.sort_mode = self.config.default_sort;
         self.loading_label = format!("Searching \"{trimmed}\"...");
 
         self.search_task = Some(tokio::spawn(async move {
@@ -905,6 +904,7 @@ impl App {
                         });
                         let _ = tx.send(AppMessage::SearchPageLoaded {
                             search_id: sid,
+                            query: Some(trimmed.clone()),
                             videos: page1.videos,
                             continuation: cont1,
                             is_first_page: true,
@@ -930,6 +930,7 @@ impl App {
                                         });
                                     let _ = tx.send(AppMessage::SearchPageLoaded {
                                         search_id: sid,
+                                        query: None,
                                         videos: page.videos,
                                         continuation: cont_next,
                                         is_first_page: false,
@@ -953,6 +954,7 @@ impl App {
                 Ok(videos) if !videos.is_empty() => {
                     let _ = tx.send(AppMessage::SearchPageLoaded {
                         search_id: sid,
+                        query: Some(trimmed),
                         videos,
                         continuation: None,
                         is_first_page: true,
@@ -1007,6 +1009,7 @@ impl App {
                                 .map(|tok| Continuation::Search { query, token: tok });
                             let _ = tx.send(AppMessage::SearchPageLoaded {
                                 search_id: sid,
+                                query: None,
                                 videos: page.videos,
                                 continuation: next,
                                 is_first_page: false,
@@ -1041,6 +1044,7 @@ impl App {
                                 .map(|tok| Continuation::Browse { token: tok });
                             let _ = tx.send(AppMessage::SearchPageLoaded {
                                 search_id: sid,
+                                query: None,
                                 videos: page.videos,
                                 continuation: next,
                                 is_first_page: false,
@@ -1073,6 +1077,7 @@ impl App {
         match msg {
             AppMessage::SearchPageLoaded {
                 search_id,
+                query,
                 videos,
                 continuation,
                 is_first_page,
@@ -1083,6 +1088,12 @@ impl App {
                 }
                 if is_first_page {
                     self.is_searching = false;
+                    self.reset_browse_session_cache();
+                    if let Some(q) = query {
+                        self.browse_source = BrowseSource::Search(q.clone());
+                        self.active_query = q;
+                        self.sort_mode = self.config.default_sort;
+                    }
                     self.videos = videos;
                     self.continuation = continuation;
                     self.is_loading_more = more_auto_pages;
@@ -1117,6 +1128,7 @@ impl App {
                 let video = *video;
                 self.is_searching = false;
                 self.is_loading_more = false;
+                self.reset_browse_session_cache();
                 self.continuation = None;
                 self.browse_source = BrowseSource::DirectVideo(video.title.clone());
                 self.active_query = video.title.clone();
@@ -1145,6 +1157,7 @@ impl App {
                 }
                 self.is_searching = false;
                 self.is_loading_more = false;
+                self.reset_browse_session_cache();
                 self.active_query = match &source {
                     BrowseSource::Playlist(title)
                     | BrowseSource::Channel(title)
@@ -3582,6 +3595,28 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         assert!(app.watch_history.is_empty());
         assert_eq!(app.screen, Screen::Search);
+
+        // 6. Ctrl+H when Watch History is empty must NOT wipe active search continuation
+        app.watch_history.clear();
+        app.browse_source = BrowseSource::Search("rust".into());
+        app.videos = vec![v1.clone()];
+        app.continuation = Some(Continuation::Search {
+            query: "rust".into(),
+            token: "TOK_KEEP".into(),
+        });
+        app.screen = Screen::Browse;
+        app.rebuild_filtered(None);
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert!(app.continuation.is_some());
+        assert_eq!(app.browse_source, BrowseSource::Search("rust".into()));
+
+        // 7. Failed/cancelled new search preserves previous BrowseSource & continuation
+        app.handle_message(AppMessage::SearchFailed {
+            search_id: app.search_id,
+            error: "No results".into(),
+        });
+        assert_eq!(app.browse_source, BrowseSource::Search("rust".into()));
+        assert!(app.continuation.is_some());
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&wh_path);

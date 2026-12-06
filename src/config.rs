@@ -900,7 +900,7 @@ pub fn print_help(bin_name: &str) {
     println!("  \x1b[90mYFYT_CONFIG\x1b[0m               Path to config.toml");
     println!("  \x1b[90mYFYT_CACHE_DIR\x1b[0m            Override thumbnail cache directory");
     println!(
-        "  \x1b[90mYFYT_STATE_DIR\x1b[0m            Override state directory (history & cookie pref)"
+        "  \x1b[90mYFYT_STATE_DIR\x1b[0m            Override state directory (search/watch history & cookie pref)"
     );
     println!("  \x1b[90mYFYT_DOWNLOAD_DIR\x1b[0m         Override download directory");
     println!(

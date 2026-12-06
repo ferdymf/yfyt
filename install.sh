@@ -253,7 +253,7 @@ check_runtime_deps() {
 do_uninstall() {
     target="${INSTALL_DIR}/${BIN_NAME}"
     printf '\n'
-    if [ ! -e "$target" ]; then
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
         info "No ${BIN_NAME} binary found at ${target}"
         exit 0
     fi
@@ -307,11 +307,14 @@ parse_args() {
 main() {
     parse_args "$@"
 
-    # Expand leading ~/ when passed via env var or quoted --dir
+    # Expand leading ~/ and normalize trailing slashes (except root "/")
     case "$INSTALL_DIR" in
         \~)   INSTALL_DIR="$HOME" ;;
         \~/*) INSTALL_DIR="${HOME}/${INSTALL_DIR#\~/}" ;;
     esac
+    while [ "$INSTALL_DIR" != "/" ] && [ "${INSTALL_DIR%/}" != "$INSTALL_DIR" ]; do
+        INSTALL_DIR="${INSTALL_DIR%/}"
+    done
 
     if [ "$UNINSTALL" -eq 1 ]; then
         do_uninstall
