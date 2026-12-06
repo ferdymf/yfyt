@@ -1,6 +1,6 @@
 [package]
 name = "yfyt"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Minimalist, fast YouTube TUI/CLI written in Rust with native Kitty/Sixel/Halfblock thumbnail previews"
 license = "MIT"
@@ -21,6 +21,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "signal"] }
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
+unicode-segmentation = "1"
 unicode-width = "0.2"
 
 [profile.release]

@@ -4,7 +4,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui_image::{Resize, StatefulImage};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, BrowseSource, DownloadJob, Modal, ResolutionPurpose, Screen, ToastKind};
 use crate::config::{DefaultQuality, LaunchMode};
@@ -353,9 +354,28 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) -> Rect {
                 Style::default().fg(Color::DarkGray),
             ));
 
-            // Dynamically budget query title width so the live Progress Pill never gets pushed off-screen
-            let fixed_overhead = 34 + combined_right_w;
-            let q_max = avail.saturating_sub(fixed_overhead).clamp(8, 40);
+            // Dynamically budget query/source title width from exact prefix + suffix overhead
+            // so the live Progress Pill is never pushed off-screen on 80-col terminals.
+            let count_suffix = format!("  ({count_str})");
+            let spin_w = if app.is_loading_more { 3 } else { 0 };
+            let source_overhead: usize = match &app.browse_source {
+                BrowseSource::Search(_) => 2 + display_width(&count_suffix),
+                BrowseSource::DirectVideo(_) => 11,
+                BrowseSource::Playlist(_) => 13 + display_width(&count_suffix),
+                BrowseSource::Channel(_) => 12 + display_width(&count_suffix),
+                BrowseSource::WatchHistory => 0,
+            };
+            let base_left_fixed = 16 + source_overhead + spin_w + 2; // "  ▶  yfyt   ·   " + ... + gap
+            let right_budget = if avail > base_left_fixed + combined_right_w + 8 {
+                combined_right_w
+            } else if pill_w > 0 && avail > base_left_fixed + pill_w + 8 {
+                pill_w + 2
+            } else {
+                0
+            };
+            let q_max = avail
+                .saturating_sub(base_left_fixed + right_budget)
+                .clamp(1, 40);
             match &app.browse_source {
                 BrowseSource::Search(q) => {
                     let q_trunc = truncate_width(q, q_max);
@@ -440,7 +460,7 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) -> Rect {
 
     let left_w: usize = left_spans
         .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .map(|s| display_width(s.content.as_ref()))
         .sum();
 
     let mut pill_rect = Rect::default();
@@ -508,11 +528,7 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                 (vec![], vec![("[Esc]", "Cancel")])
             } else {
                 let enter_lbl = if app.search_input.trim().is_empty() {
-                    if app.videos.is_empty() {
-                        "Quit"
-                    } else {
-                        "Back"
-                    }
+                    "Quit"
                 } else if let Some(target) = parse_youtube_input(&app.search_input) {
                     target.open_hint()
                 } else {
@@ -729,7 +745,7 @@ fn render_search_body(frame: &mut Frame, app: &mut App, area: Rect) -> Rect {
             .max(1);
         let (vis_input, cursor_col) =
             visible_input_window(&app.search_input, app.search_cursor, input_max_w);
-        let vis_w = UnicodeWidthStr::width(vis_input.as_str());
+        let vis_w = display_width(vis_input.as_str());
 
         let mut prompt_spans = vec![
             Span::styled(
@@ -894,7 +910,7 @@ fn render_search_body(frame: &mut Frame, app: &mut App, area: Rect) -> Rect {
         };
         frame.render_widget(
             Paragraph::new(Span::styled(
-                empty_msg,
+                truncate_width(empty_msg, rows_area.width as usize),
                 Style::default().fg(Color::DarkGray),
             )),
             rows_area,
@@ -916,7 +932,7 @@ fn render_search_body(frame: &mut Frame, app: &mut App, area: Rect) -> Rect {
             let reserved = if show_hint { 4 + del_hint.len() + 2 } else { 4 };
             let text_max = row_w.saturating_sub(reserved);
             let clipped = truncate_width(item, text_max);
-            let clipped_w = UnicodeWidthStr::width(clipped.as_str());
+            let clipped_w = display_width(clipped.as_str());
 
             let mut spans = vec![
                 Span::raw(" "),
@@ -1020,7 +1036,7 @@ fn render_left_list_column(frame: &mut Frame, app: &mut App, area: Rect) -> Rect
     let filter_chars = app.filter_input.chars().count();
     let (vis_filter, cursor_col) =
         visible_input_window(&app.filter_input, filter_chars, filter_max_w);
-    let left_w = prefix_w + UnicodeWidthStr::width(vis_filter.as_str());
+    let left_w = prefix_w + display_width(vis_filter.as_str());
 
     let mut filter_spans = vec![
         Span::styled(
@@ -1083,7 +1099,10 @@ fn render_video_list(frame: &mut Frame, app: &App, area: Rect) {
         let msg = Line::from(vec![
             Span::raw("  "),
             Span::styled(
-                "No matching videos — press Esc to clear filter",
+                truncate_width(
+                    "No matching videos — press Esc to clear filter",
+                    area.width.saturating_sub(2) as usize,
+                ),
                 Style::default().fg(Color::DarkGray),
             ),
         ]);
@@ -1109,8 +1128,10 @@ fn render_video_list(frame: &mut Frame, app: &App, area: Rect) {
     let list_w = area.width.saturating_sub(2) as usize;
     let num_w: usize = app.filtered.len().max(10).to_string().len();
     let prefix_w: usize = 2 + num_w + 2 + badge_w; // "▶ " + index + "  " + optional "↺ "/"✓ "
-    let show_duration = list_w >= 62;
-    let dur_col: usize = if show_duration { 8 } else { 0 }; // e.g. "10:59:12" or "  ● LIVE"
+    let min_title_w: usize = 16;
+    let dur_col_target: usize = 8; // e.g. "10:59:12" or "  ● LIVE"
+    let show_duration = list_w >= 62 && list_w >= prefix_w + min_title_w + dur_col_target + 2;
+    let dur_col: usize = if show_duration { dur_col_target } else { 0 };
     let ch_cap: usize = if list_w >= 74 {
         22
     } else if list_w >= 54 {
@@ -1122,23 +1143,20 @@ fn render_video_list(frame: &mut Frame, app: &App, area: Rect) {
     let max_ch = app
         .filtered
         .iter()
-        .map(|e| UnicodeWidthStr::width(app.videos[e.video_idx].channel.as_str()))
+        .map(|e| display_width(app.videos[e.video_idx].channel.as_str()))
         .max()
         .unwrap_or(0);
-    let ch_col = max_ch.min(ch_cap);
 
     // Row layout: `▶ 01  [↺ ]<title>  [dur]  ·  <channel>`
+    // Guarantee `prefix_w + title_max + dur_total + ch_total <= list_w` at every terminal width.
     let dur_total = if show_duration { dur_col + 2 } else { 0 };
-    let show_channel = list_w >= prefix_w + 18 + dur_total + 5 + 6 && ch_col > 0;
-    let title_max = if show_channel {
-        list_w
-            .saturating_sub(prefix_w + dur_total + 5 + ch_col)
-            .max(16)
-    } else if show_duration {
-        list_w.saturating_sub(prefix_w + dur_total).max(16)
-    } else {
-        list_w.saturating_sub(prefix_w).max(16)
-    };
+    let avail_for_ch = list_w.saturating_sub(prefix_w + min_title_w + dur_total + 5);
+    let ch_col = max_ch.min(ch_cap).min(avail_for_ch);
+    let show_channel = ch_col >= 6;
+    let ch_total = if show_channel { 5 + ch_col } else { 0 };
+    let title_max = list_w
+        .saturating_sub(prefix_w + dur_total + ch_total)
+        .max(1);
 
     let mut lines = Vec::with_capacity(end - start);
 
@@ -1239,7 +1257,7 @@ fn render_video_list(frame: &mut Frame, app: &App, area: Rect) {
                 ));
             } else {
                 let d_trunc = truncate_width(&video.duration, dur_col);
-                let d_w = UnicodeWidthStr::width(d_trunc.as_str());
+                let d_w = display_width(d_trunc.as_str());
                 let pad = dur_col.saturating_sub(d_w);
                 if pad > 0 {
                     spans.push(Span::raw(" ".repeat(pad)));
@@ -1313,7 +1331,7 @@ fn render_compact_preview_strip(frame: &mut Frame, app: &App, area: Rect) {
         format!("{} views", video.views_display)
     };
     let (ch_ico, dur_ico, views_ico, age_ico) = if app.config.nerd_icons {
-        ("󰀓 ", "  ·  󰔛 ", "  ·  󰈈 ", "  ·  󰃰 ")
+        ("󰀓  ", "  ·  󰔛  ", "  ·  󰈈  ", "  ·  󰃰  ")
     } else {
         ("@ ", "  ·  ", "  ·  ", "  ·  ")
     };
@@ -1321,10 +1339,7 @@ fn render_compact_preview_strip(frame: &mut Frame, app: &App, area: Rect) {
     let mut meta_used = 0usize;
     let mut meta_spans = vec![Span::raw("  ")];
     let push_meta = |spans: &mut Vec<Span<'static>>, used: &mut usize, segs: Vec<Span<'static>>| {
-        let w: usize = segs
-            .iter()
-            .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-            .sum();
+        let w: usize = segs.iter().map(|s| display_width(s.content.as_ref())).sum();
         if *used + w <= meta_budget {
             spans.extend(segs);
             *used += w;
@@ -1505,7 +1520,8 @@ fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
         ("@  ", "▸  ", "·  ", "·  ")
     };
 
-    let ch_text = truncate_width(&video.channel, inner.width.saturating_sub(4) as usize);
+    let val_max_w = inner.width.saturating_sub(3) as usize;
+    let ch_text = truncate_width(&video.channel, val_max_w);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(ch_ico, icon_style),
@@ -1528,7 +1544,7 @@ fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         Line::from(vec![
             Span::styled(dur_ico, icon_style),
-            Span::styled(video.duration.as_str(), val_style),
+            Span::styled(truncate_width(&video.duration, val_max_w), val_style),
         ])
     };
     frame.render_widget(Paragraph::new(dur_line), chunks[3]);
@@ -1541,7 +1557,7 @@ fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(views_ico, icon_style),
-            Span::styled(views_str, val_style),
+            Span::styled(truncate_width(&views_str, val_max_w), val_style),
         ])),
         chunks[4],
     );
@@ -1549,7 +1565,7 @@ fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(age_ico, icon_style),
-            Span::styled(video.age_display.as_str(), val_style),
+            Span::styled(truncate_width(&video.age_display, val_max_w), val_style),
         ])),
         chunks[5],
     );
@@ -1627,7 +1643,13 @@ fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![
                         Span::styled(format!("{spinner}  "), Style::default().fg(Color::DarkGray)),
-                        Span::styled("Loading preview...", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            truncate_width(
+                                "Loading preview...",
+                                fit_rect.width.saturating_sub(3) as usize,
+                            ),
+                            Style::default().fg(Color::DarkGray),
+                        ),
                     ])),
                     fit_rect,
                 );
@@ -1816,10 +1838,12 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 );
             } else {
                 let max_vis = (chunks[3].height as usize).max(1);
+                let opt_max_w = chunks[3].width.saturating_sub(2) as usize;
                 let scroll_start = selected.saturating_sub(max_vis - 1);
                 let mut lines = Vec::with_capacity(options.len().min(max_vis));
                 for (i, opt) in options.iter().enumerate().skip(scroll_start).take(max_vis) {
                     let is_sel = i == *selected;
+                    let lbl = truncate_width(&opt.label, opt_max_w);
                     let line = if is_sel {
                         Line::from(vec![
                             Span::styled(
@@ -1829,7 +1853,7 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                                     .add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(
-                                opt.label.as_str(),
+                                lbl,
                                 Style::default()
                                     .fg(Color::White)
                                     .add_modifier(Modifier::BOLD),
@@ -1838,23 +1862,33 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                     } else {
                         Line::from(vec![
                             Span::raw("  "),
-                            Span::styled(opt.label.as_str(), Style::default().fg(Color::Gray)),
+                            Span::styled(lbl, Style::default().fg(Color::Gray)),
                         ])
                     };
                     lines.push(line);
                 }
                 frame.render_widget(Paragraph::new(lines), chunks[3]);
-                frame.render_widget(
-                    Paragraph::new(Line::from(vec![
+                let narrow = chunks[4].width < 42;
+                let res_hints = if narrow {
+                    Line::from(vec![
+                        Span::styled("[Enter]", Style::default().fg(Color::DarkGray)),
+                        Span::styled(" Ok  ", Style::default().fg(Color::Gray)),
+                        Span::styled("[↑/↓]", Style::default().fg(Color::DarkGray)),
+                        Span::styled(" Move  ", Style::default().fg(Color::Gray)),
+                        Span::styled("[Esc]", Style::default().fg(Color::DarkGray)),
+                        Span::styled(" Back", Style::default().fg(Color::Gray)),
+                    ])
+                } else {
+                    Line::from(vec![
                         Span::styled("[Enter]", Style::default().fg(Color::DarkGray)),
                         Span::styled(" Select   ", Style::default().fg(Color::Gray)),
                         Span::styled("[↑/↓]", Style::default().fg(Color::DarkGray)),
                         Span::styled(" Move   ", Style::default().fg(Color::Gray)),
                         Span::styled("[Esc]", Style::default().fg(Color::DarkGray)),
                         Span::styled(" Cancel", Style::default().fg(Color::Gray)),
-                    ])),
-                    chunks[4],
-                );
+                    ])
+                };
+                frame.render_widget(Paragraph::new(res_hints), chunks[4]);
             }
         }
         Modal::Download { selected } => {
@@ -1990,10 +2024,13 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 );
             } else {
                 let max_vis = (chunks[3].height as usize).max(1);
+                let row_max_w = chunks[3].width.saturating_sub(2) as usize;
                 let scroll_start = selected.saturating_sub(max_vis - 1);
                 let mut lines = Vec::with_capacity(browsers.len().min(max_vis));
                 for (i, browser) in browsers.iter().enumerate().skip(scroll_start).take(max_vis) {
                     let is_sel = i == *selected;
+                    let lbl = truncate_width(&browser.label, row_max_w);
+                    let lbl_w = display_width(&lbl);
                     let mut spans = if is_sel {
                         vec![
                             Span::styled(
@@ -2003,7 +2040,7 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                                     .add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(
-                                browser.label.as_str(),
+                                lbl,
                                 Style::default()
                                     .fg(Color::White)
                                     .add_modifier(Modifier::BOLD),
@@ -2012,12 +2049,13 @@ fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                     } else {
                         vec![
                             Span::raw("  "),
-                            Span::styled(browser.label.as_str(), Style::default().fg(Color::Gray)),
+                            Span::styled(lbl, Style::default().fg(Color::Gray)),
                         ]
                     };
-                    if !browser.note.is_empty() {
+                    if !browser.note.is_empty() && row_max_w > lbl_w + 7 {
+                        let note_max = row_max_w.saturating_sub(lbl_w + 5);
                         spans.push(Span::styled(
-                            format!("  ·  {}", browser.note),
+                            format!("  ·  {}", truncate_width(browser.note, note_max)),
                             Style::default().fg(Color::DarkGray),
                         ));
                     }
@@ -2287,7 +2325,10 @@ fn render_single_download_modal(frame: &mut Frame, app: &App, job: &DownloadJob,
                 Style::default().fg(Color::Yellow),
             ),
             Span::styled(
-                "Cancelling & cleaning partial files...",
+                truncate_width(
+                    "Cancelling & cleaning partial files...",
+                    chunks[4].width.saturating_sub(3) as usize,
+                ),
                 Style::default().fg(Color::White),
             ),
         ]);
@@ -2329,7 +2370,10 @@ fn render_job_progress_line(app: &App, stage: &DownloadStage, avail: usize) -> L
                 format!("{}  ", app.spinner_char()),
                 Style::default().fg(Color::DarkGray),
             ),
-            Span::styled("Starting download...", Style::default().fg(Color::White)),
+            Span::styled(
+                truncate_width("Starting download...", avail.saturating_sub(3)),
+                Style::default().fg(Color::White),
+            ),
         ]),
         DownloadStage::Downloading {
             percent,
@@ -2387,7 +2431,7 @@ fn render_job_progress_line(app: &App, stage: &DownloadStage, avail: usize) -> L
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "Processing & merging media...",
+                truncate_width("Processing & merging media...", avail.saturating_sub(6)),
                 Style::default().fg(Color::White),
             ),
         ]),
@@ -2456,7 +2500,7 @@ fn render_multi_downloads_modal(frame: &mut Frame, app: &App, selected: usize, a
     let idx_badge = format!("{}/{total}", sel + 1);
     let dir_max = (chunks[0].width as usize).saturating_sub(idx_badge.len() + 6);
     let dir_str = truncate_width(&dl_dir, dir_max);
-    let dir_w = 3 + UnicodeWidthStr::width(dir_str.as_str());
+    let dir_w = 3 + display_width(dir_str.as_str());
     let mut hdr_spans = vec![
         Span::styled("→  ", Style::default().fg(Color::DarkGray)),
         Span::styled(dir_str, Style::default().fg(Color::Gray)),
@@ -2575,7 +2619,7 @@ fn render_multi_downloads_modal(frame: &mut Frame, app: &App, selected: usize, a
             ));
         } else if job.cancelling {
             row2_spans.push(Span::styled(
-                "Cancelling & cleaning partial files...",
+                truncate_width("Cancelling & cleaning partial files...", detail_budget),
                 Style::default().fg(Color::Yellow),
             ));
         } else {
@@ -2600,14 +2644,17 @@ fn render_multi_downloads_modal(frame: &mut Frame, app: &App, selected: usize, a
     };
     let narrow = chunks[4].width < 64;
     let footer = if narrow {
-        Line::from(vec![
+        let mut h = vec![
             Span::styled("[Esc/B]", Style::default().fg(Color::DarkGray)),
             Span::styled(format!(" {esc_lbl}  "), Style::default().fg(Color::White)),
             Span::styled("[X]", Style::default().fg(Color::DarkGray)),
-            Span::styled(format!(" {x_lbl}  "), Style::default().fg(Color::Gray)),
-            Span::styled("[C]", Style::default().fg(Color::DarkGray)),
-            Span::styled(" Clear", Style::default().fg(Color::Gray)),
-        ])
+            Span::styled(format!(" {x_lbl}"), Style::default().fg(Color::Gray)),
+        ];
+        if done_count > 0 {
+            h.push(Span::styled("  [C]", Style::default().fg(Color::DarkGray)));
+            h.push(Span::styled(" Clear", Style::default().fg(Color::Gray)));
+        }
+        Line::from(h)
     } else {
         let mut h = vec![
             Span::styled("[Esc / B]", Style::default().fg(Color::DarkGray)),
@@ -2818,7 +2865,7 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, scroll: usize, area: Rect
     ];
 
     let search_rows: &[(&str, &str)] = &[
-        ("Enter", "Search query or open URL"),
+        ("Enter", "Search / URL (empty=quit)"),
         ("Paste URL", "Video, playlist, or @channel"),
         ("↓/↑  Ctrl+N/P", "Navigate search history"),
         ("→ / Tab", "Accept ghost-text suggestion"),
@@ -3060,43 +3107,74 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-/// Horizontally scroll a single-line text input so `cursor_char` stays visible within `max_w`
-/// terminal display columns. Returns `(visible_slice, cursor_column_offset)`.
+/// Compute terminal display width for a single extended grapheme cluster, matching
+/// `ratatui-core`'s `CellWidth` (including halfwidth katakana dakuten `U+FF9E`/`U+FF9F`).
+fn grapheme_width(g: &str) -> usize {
+    let base = UnicodeWidthStr::width(g);
+    let dakuten = g
+        .chars()
+        .filter(|&c| matches!(c, '\u{FF9E}' | '\u{FF9F}'))
+        .count();
+    base.saturating_add(dakuten)
+}
+
+/// Compute terminal display width of a full string as the sum of its grapheme widths.
+fn display_width(s: &str) -> usize {
+    UnicodeSegmentation::graphemes(s, true)
+        .map(grapheme_width)
+        .sum()
+}
+
+/// Horizontally scroll a single-line text input so `cursor_char` (scalar char offset) stays
+/// visible within `max_w` terminal display columns without ever splitting a grapheme cluster.
+/// Returns `(visible_slice, cursor_column_offset)`.
 fn visible_input_window(input: &str, cursor_char: usize, max_w: usize) -> (String, usize) {
     if max_w == 0 {
         return (String::new(), 0);
     }
-    let chars: Vec<(char, usize)> = input
-        .chars()
-        .map(|c| (c, UnicodeWidthChar::width(c).unwrap_or(0)))
-        .collect();
-    let cur = cursor_char.min(chars.len());
-    let total_w: usize = chars.iter().map(|(_, w)| *w).sum();
 
+    // Group input into extended grapheme clusters with (text, display_width, char_start, char_end)
+    let mut clusters: Vec<(&str, usize, usize, usize)> = Vec::new();
+    let mut char_pos = 0usize;
+    for g in UnicodeSegmentation::graphemes(input, true) {
+        let len = g.chars().count();
+        let w = grapheme_width(g);
+        clusters.push((g, w, char_pos, char_pos + len));
+        char_pos += len;
+    }
+
+    let cur_char = cursor_char.min(char_pos);
+    // Map scalar char cursor to the first grapheme cluster boundary at or after `cur_char`
+    let cur_cluster = clusters
+        .iter()
+        .position(|&(_, _, start, _)| start >= cur_char)
+        .unwrap_or(clusters.len());
+
+    let total_w: usize = clusters.iter().map(|&(_, w, _, _)| w).sum();
     if total_w <= max_w {
-        let cur_w: usize = chars[..cur].iter().map(|(_, w)| *w).sum();
+        let cur_w: usize = clusters[..cur_cluster].iter().map(|&(_, w, _, _)| w).sum();
         return (input.to_string(), cur_w);
     }
 
-    // Keep cursor within [0, max_w], scrolling the left edge rightwards as needed
+    // Keep cursor within [0, max_w], scrolling left edge rightwards by whole grapheme clusters
     let mut start = 0usize;
-    let mut cur_w: usize = chars[..cur].iter().map(|(_, w)| *w).sum();
-    while cur_w > max_w && start < cur {
-        cur_w = cur_w.saturating_sub(chars[start].1);
+    let mut cur_w: usize = clusters[..cur_cluster].iter().map(|&(_, w, _, _)| w).sum();
+    while cur_w > max_w && start < cur_cluster {
+        cur_w = cur_w.saturating_sub(clusters[start].1);
         start += 1;
     }
-    // Never start the visible slice on an orphaned zero-width combining mark
-    while start < cur && chars[start].1 == 0 {
+    // Never start the visible slice on a zero-width grapheme
+    while start < cur_cluster && clusters[start].1 == 0 {
         start += 1;
     }
 
     let mut out = String::new();
     let mut used = 0usize;
-    for &(ch, w) in &chars[start..] {
+    for &(g, w, _, _) in &clusters[start..] {
         if used + w > max_w {
             break;
         }
-        out.push(ch);
+        out.push_str(g);
         used += w;
     }
     (out, cur_w.min(max_w))
@@ -3106,19 +3184,25 @@ fn truncate_width(s: &str, max_w: usize) -> String {
     if max_w == 0 {
         return String::new();
     }
-    if UnicodeWidthStr::width(s) <= max_w {
+    if display_width(s) <= max_w {
         return s.to_string();
+    }
+    if max_w == 1 {
+        return "…".to_string();
     }
     let mut out = String::new();
     let mut w = 0usize;
     let target = max_w.saturating_sub(1);
-    for ch in s.chars() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if w + cw > target {
+    for g in UnicodeSegmentation::graphemes(s, true) {
+        let gw = grapheme_width(g);
+        if gw == 0 && out.is_empty() {
+            continue;
+        }
+        if w + gw > target {
             break;
         }
-        out.push(ch);
-        w += cw;
+        out.push_str(g);
+        w += gw;
     }
     out.push('…');
     out
@@ -3131,9 +3215,12 @@ fn render_highlighted_padded_title(
     base_style: Style,
     hl_style: Style,
 ) -> Vec<Span<'static>> {
+    if max_w == 0 {
+        return Vec::new();
+    }
     if match_indices.is_empty() {
         let clipped = truncate_width(title, max_w);
-        let used_w = UnicodeWidthStr::width(clipped.as_str());
+        let used_w = display_width(clipped.as_str());
         let mut spans = vec![Span::styled(clipped, base_style)];
         if used_w < max_w {
             spans.push(Span::raw(" ".repeat(max_w - used_w)));
@@ -3141,7 +3228,7 @@ fn render_highlighted_padded_title(
         return spans;
     }
 
-    let total_w = UnicodeWidthStr::width(title);
+    let total_w = display_width(title);
     let needs_ellipsis = total_w > max_w;
     let limit = if needs_ellipsis {
         max_w.saturating_sub(1)
@@ -3154,17 +3241,23 @@ fn render_highlighted_padded_title(
     let mut cur_hl = false;
     let mut used_w = 0usize;
     let mut match_pos = 0usize;
+    let mut char_idx = 0usize;
 
-    for (char_idx, ch) in title.chars().enumerate() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used_w + cw > limit {
+    for g in UnicodeSegmentation::graphemes(title, true) {
+        let g_chars = g.chars().count();
+        let g_end = char_idx + g_chars;
+        let gw = grapheme_width(g);
+        if gw == 0 && cur_buf.is_empty() && spans.is_empty() {
+            char_idx = g_end;
+            continue;
+        }
+        if used_w + gw > limit {
             break;
         }
         while match_pos < match_indices.len() && (match_indices[match_pos] as usize) < char_idx {
             match_pos += 1;
         }
-        let is_hl =
-            match_pos < match_indices.len() && (match_indices[match_pos] as usize) == char_idx;
+        let is_hl = match_pos < match_indices.len() && (match_indices[match_pos] as usize) < g_end;
         if !cur_buf.is_empty() && is_hl != cur_hl {
             spans.push(Span::styled(
                 std::mem::take(&mut cur_buf),
@@ -3172,8 +3265,9 @@ fn render_highlighted_padded_title(
             ));
         }
         cur_hl = is_hl;
-        cur_buf.push(ch);
-        used_w += cw;
+        cur_buf.push_str(g);
+        used_w += gw;
+        char_idx = g_end;
     }
 
     if !cur_buf.is_empty() {
@@ -3202,7 +3296,7 @@ fn estimate_wrapped_lines(text: &str, width: usize) -> usize {
     let mut lines = 1usize;
     let mut cur_w = 0usize;
     for word in text.split_whitespace() {
-        let ww = UnicodeWidthStr::width(word);
+        let ww = display_width(word);
         if cur_w == 0 {
             if ww > width {
                 lines += (ww - 1) / width;
@@ -3628,6 +3722,173 @@ mod tests {
         app.downloads_unseen_done = true;
         let s_done = render_to_string(&mut app, 120, 32);
         assert!(s_done.contains("↓ 1 done"));
+
+        let _ = std::fs::remove_file(&app.config.watch_history_file);
+    }
+
+    #[test]
+    fn test_grapheme_widths_non_overflow_and_search_empty_enter_hint() {
+        // 1. Grapheme-safe truncation & highlighted padding never split VS16, ZWJ, flags, or accents
+        let vs16_title = "🔥 TOP 10 LAGU ❤️ TERBARU 2026‼️ 👨‍💻 🇮🇩";
+        for max_w in 1..=45 {
+            let clipped = truncate_width(vs16_title, max_w);
+            assert!(
+                display_width(&clipped) <= max_w,
+                "truncate_width({max_w}) overflowed: {:?} (w={})",
+                clipped,
+                display_width(&clipped)
+            );
+            // Must never leave a dangling ZWJ or orphan Regional Indicator half-flag before '…'
+            assert!(
+                !clipped.contains("\u{200D}…"),
+                "dangling ZWJ before ellipsis at max_w={max_w}: {clipped:?}"
+            );
+            assert!(
+                !clipped.ends_with("🇮…"),
+                "split flag emoji at max_w={max_w}: {clipped:?}"
+            );
+
+            let spans = render_highlighted_padded_title(
+                vs16_title,
+                max_w,
+                &[0, 3, 4, 15, 16, 20],
+                Style::default(),
+                Style::default().add_modifier(Modifier::UNDERLINED),
+            );
+            let total_span_w: usize = spans
+                .iter()
+                .map(|s| display_width(s.content.as_ref()))
+                .sum();
+            assert_eq!(
+                total_span_w, max_w,
+                "highlighted padded title width must equal max_w={max_w}, got {total_span_w} ({spans:?})"
+            );
+        }
+
+        // 2. visible_input_window computes grapheme-accurate cursor column for VS16 & ZWJ inputs
+        let (vis_vs16, col_vs16) = visible_input_window("❤️ab", 2, 10);
+        assert_eq!(vis_vs16, "❤️ab");
+        assert_eq!(col_vs16, 2, "cursor right after '❤️' must be at col 2");
+        let (vis_zwj, col_zwj) = visible_input_window("👨‍💻ok", 3, 10);
+        assert_eq!(vis_zwj, "👨‍💻ok");
+        assert_eq!(col_zwj, 2, "cursor right after '👨‍💻' must be at col 2");
+
+        // 3. Browse split-pane divider '│' stays 100% intact across widths with VS16/ZWJ/CJK titles,
+        // and switching Search -> Browse -> Video 0 -> Video 1 -> Search leaves ZERO stray letters.
+        let mut app = make_test_app();
+        app.videos = vec![
+            Video {
+                id: "aaaaaaaaaaa".into(),
+                title: "🔥 LIVE ❤️ SPECIAL ‼️ EXTRA LONG THREE LINE PREVIEW TITLE WITH EMOJI 👨‍💻 🇮🇩 AND JAPANESE 日本語テスト 2026".into(),
+                channel: "SuperLongChannelNameWithEmoji ❤️ ‼️ 2026".into(),
+                duration: "10:59:12".into(),
+                is_live: false,
+                view_count: Some(9_876_543),
+                views_display: "9.9M".into(),
+                age_display: "Streamed 11 months ago".into(),
+                upload_ts: Some(1_710_000_000),
+                thumb_url: None,
+                url: "https://www.youtube.com/watch?v=aaaaaaaaaaa".into(),
+                relevance_rank: 0,
+            },
+            Video {
+                id: "bbbbbbbbbbb".into(),
+                title: "Short".into(),
+                channel: "Ch".into(),
+                duration: "1:05".into(),
+                is_live: false,
+                view_count: Some(10),
+                views_display: "10".into(),
+                age_display: "Today".into(),
+                upload_ts: Some(1_700_000_000),
+                thumb_url: None,
+                url: "https://www.youtube.com/watch?v=bbbbbbbbbbb".into(),
+                relevance_rank: 1,
+            },
+        ];
+        app.watch_history
+            .record_playback(&app.videos[0], Some(600.0), Some(3600.0), false);
+        app.browse_source = BrowseSource::Search("lofi ❤️".into());
+        app.rebuild_filtered(None);
+
+        // Empty Search with populated videos MUST advertise [Enter] Quit and [Esc] Back
+        app.screen = Screen::Search;
+        app.search_input.clear();
+        let search_s = render_to_string(&mut app, 100, 28);
+        assert!(search_s.contains("[Enter] Quit"));
+        assert!(search_s.contains("[Esc] Back"));
+
+        // Verify split-pane border integrity & clean frame switching on 72, 80, 100, 120 cols
+        for (w, h) in [(72u16, 20u16), (80, 24), (100, 28), (120, 32)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+
+            // Frame 1: Search
+            app.screen = Screen::Search;
+            terminal
+                .draw(|f| {
+                    let _ = render(f, &mut app);
+                })
+                .unwrap();
+
+            // Frame 2: Browse Video 0 (long 3-line VS16/ZWJ/CJK title)
+            app.screen = Screen::Browse;
+            app.selected = 0;
+            terminal
+                .draw(|f| {
+                    let _ = render(f, &mut app);
+                })
+                .unwrap();
+            let buf0 = terminal.backend().buffer();
+            let border_x = (2..h - 2)
+                .filter_map(|y| (0..w).find(|&x| buf0[(x, y)].symbol() == "│"))
+                .next()
+                .expect("split-pane border must exist");
+            for y in 2..h - 2 {
+                assert_eq!(
+                    buf0[(border_x, y)].symbol(),
+                    "│",
+                    "left list overflowed into border at {w}x{h} row {y}"
+                );
+            }
+
+            // Frame 3: Browse Video 1 (short 1-line title) — preview pane must contain ZERO leftover text from Video 0!
+            app.selected = 1;
+            terminal
+                .draw(|f| {
+                    let _ = render(f, &mut app);
+                })
+                .unwrap();
+            let buf1 = terminal.backend().buffer();
+            let mut preview_text = String::new();
+            for y in 2..h - 2 {
+                for x in (border_x + 1)..w {
+                    preview_text.push_str(buf1[(x, y)].symbol());
+                }
+                preview_text.push('\n');
+            }
+            assert!(preview_text.contains("Short"));
+            assert!(
+                !preview_text.contains("EXTRA LONG"),
+                "stale preview title leaked on {w}x{h}: {preview_text}"
+            );
+            assert!(
+                !preview_text.contains("Streamed 11"),
+                "stale preview metadata leaked on {w}x{h}: {preview_text}"
+            );
+            assert!(
+                !preview_text.contains("Resume 10:00"),
+                "stale watch status leaked on {w}x{h}: {preview_text}"
+            );
+        }
+
+        // Narrow & tiny terminals never panic across all screens
+        for (w, h) in [(60u16, 18u16), (40, 14), (24, 8)] {
+            app.screen = Screen::Browse;
+            let _ = render_to_string(&mut app, w, h);
+            app.screen = Screen::Search;
+            let _ = render_to_string(&mut app, w, h);
+        }
 
         let _ = std::fs::remove_file(&app.config.watch_history_file);
     }

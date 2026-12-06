@@ -2,7 +2,7 @@
 # yfyt universal installer for Linux & macOS
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.4.0
+#   curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.4.1
 #   curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --dir /usr/local/bin
 #   curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --uninstall
 
@@ -57,7 +57,7 @@ usage() {
     install.sh [options]
 
   Options:
-    -v, --version <tag>   Install a specific release tag (e.g. v0.4.0)
+    -v, --version <tag>   Install a specific release tag (e.g. v0.4.1)
     -d, --dir <path>      Install directory (default: ~/.local/bin)
         --uninstall       Remove installed yfyt binary from install directory
     -h, --help            Show this help
@@ -114,7 +114,7 @@ resolve_latest_tag() {
     fi
 
     if [ -z "$tag" ]; then
-        err "Could not determine the latest yfyt release. Check your internet connection or pass --version v0.4.0."
+        err "Could not determine the latest yfyt release. Check your internet connection or pass --version v0.4.1."
     fi
     printf '%s' "$tag"
 }
@@ -270,13 +270,13 @@ parse_args() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
             -v | --version)
-                [ "$#" -ge 2 ] || err "$1 requires a release tag (e.g. v0.4.0)"
+                [ "$#" -ge 2 ] || err "$1 requires a release tag (e.g. v0.4.1)"
                 VERSION="$2"
                 shift 2
                 ;;
             --version=*)
                 VERSION="${1#--version=}"
-                [ -n "$VERSION" ] || err "--version requires a release tag (e.g. v0.4.0)"
+                [ -n "$VERSION" ] || err "--version requires a release tag (e.g. v0.4.1)"
                 shift
                 ;;
             -d | --dir)

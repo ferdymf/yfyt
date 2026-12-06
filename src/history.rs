@@ -19,9 +19,10 @@ impl SearchHistory {
             |content| {
                 let mut seen = HashSet::new();
                 let mut out = Vec::new();
-                for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                    if seen.insert(line.to_string()) {
-                        out.push(line.to_string());
+                for raw_line in content.lines() {
+                    let cleaned = sanitize_text(raw_line);
+                    if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
+                        out.push(cleaned);
                         if out.len() >= HISTORY_MAX {
                             break;
                         }

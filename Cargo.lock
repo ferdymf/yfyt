@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "yfyt"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "crossterm",
  "image",
@@ -3523,6 +3523,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

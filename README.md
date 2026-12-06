@@ -113,7 +113,7 @@ curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh
 Optional installer flags:
 ```bash
 # Install a specific version:
-curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.4.0
+curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.4.1
 
 # Install system-wide (e.g. /usr/local/bin):
 curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sudo sh -s -- --dir /usr/local/bin
@@ -147,8 +147,8 @@ Download the latest release archive (`linux`/`macos`, `x86_64`/`arm64`) from [**
 
 ```bash
 # Example (Linux x86_64 — adjust os & arch for your platform):
-tar -xzf yfyt-v0.4.0-linux-x86_64.tar.gz
-install -Dm755 yfyt-v0.4.0-linux-x86_64/yfyt ~/.local/bin/yfyt
+tar -xzf yfyt-v0.4.1-linux-x86_64.tar.gz
+install -Dm755 yfyt-v0.4.1-linux-x86_64/yfyt ~/.local/bin/yfyt
 ```
 
 ### Install directly with Cargo

@@ -18,20 +18,30 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle as ThreadJoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crossterm::cursor::Show;
+use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyEventKind,
 };
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+use crossterm::style::{
+    Attribute as CrosstermAttribute, Color as CrosstermColor, Colors as CrosstermColors, Print,
+    SetAttribute, SetBackgroundColor, SetColors, SetForegroundColor,
 };
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, Clear as CrosstermClear, ClearType as CrosstermClearType,
+    EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode, size as terminal_size, window_size as terminal_window_size,
+};
+use crossterm::{execute, queue};
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, ClearType, WindowSize};
+use ratatui::buffer::Cell;
+use ratatui::layout::{Position, Size};
+use ratatui::style::{Color, Modifier};
 use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, AppMessage, Modal, PlaybackOutcome, PlaybackRequest};
 use crate::config::{AppConfig, CliOutcome, print_help, write_default_config};
@@ -271,6 +281,305 @@ impl Drop for InputReader {
     }
 }
 
+/// Custom crossterm backend that prevents terminal cursor-desync ghost characters on Kitty,
+/// Ghostty, WezTerm, Alacritty, and legacy terminals:
+/// 1. Fixes the `ratatui-core 0.1.2` + `ratatui-crossterm 0.1.2` VS16 (`U+FE0F`) emoji bug where
+///    printing the trailing blank cell *after* a width-2 VS16 emoji shifts the entire row right
+///    by +1 (or erases half of the emoji) — instead clears `(x + 1, y)` *before* drawing `(x, y)`.
+/// 2. Only assumes implicit cursor advance (`x == p.x + 1`) after single printable ASCII bytes
+///    and bare Kitty `U+10EEEE` continuation cells; forces an explicit `MoveTo(x, y)` after any
+///    other non-ASCII glyph (emoji, CJK, Nerd Font, symbols) so any width disagreement between
+///    `unicode-width` and the terminal can never shift trailing letters off-column.
+struct SafeCrosstermBackend<W: Write> {
+    writer: W,
+}
+
+impl<W: Write> SafeCrosstermBackend<W> {
+    fn new(writer: W) -> Self {
+        Self { writer }
+    }
+}
+
+impl<W: Write> Write for SafeCrosstermBackend<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writer.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+fn color_to_crossterm(color: Color) -> CrosstermColor {
+    match color {
+        Color::Reset => CrosstermColor::Reset,
+        Color::Black => CrosstermColor::Black,
+        Color::Red => CrosstermColor::DarkRed,
+        Color::Green => CrosstermColor::DarkGreen,
+        Color::Yellow => CrosstermColor::DarkYellow,
+        Color::Blue => CrosstermColor::DarkBlue,
+        Color::Magenta => CrosstermColor::DarkMagenta,
+        Color::Cyan => CrosstermColor::DarkCyan,
+        Color::Gray => CrosstermColor::Grey,
+        Color::DarkGray => CrosstermColor::DarkGrey,
+        Color::LightRed => CrosstermColor::Red,
+        Color::LightGreen => CrosstermColor::Green,
+        Color::LightBlue => CrosstermColor::Blue,
+        Color::LightYellow => CrosstermColor::Yellow,
+        Color::LightMagenta => CrosstermColor::Magenta,
+        Color::LightCyan => CrosstermColor::Cyan,
+        Color::White => CrosstermColor::White,
+        Color::Indexed(i) => CrosstermColor::AnsiValue(i),
+        Color::Rgb(r, g, b) => CrosstermColor::Rgb { r, g, b },
+    }
+}
+
+fn queue_modifier_diff<W: Write>(w: &mut W, from: Modifier, to: Modifier) -> io::Result<()> {
+    let removed = from - to;
+    if removed.contains(Modifier::REVERSED) {
+        queue!(w, SetAttribute(CrosstermAttribute::NoReverse))?;
+    }
+    let reset_intensity = removed.contains(Modifier::BOLD) || removed.contains(Modifier::DIM);
+    if reset_intensity {
+        queue!(w, SetAttribute(CrosstermAttribute::NormalIntensity))?;
+        if to.contains(Modifier::DIM) {
+            queue!(w, SetAttribute(CrosstermAttribute::Dim))?;
+        }
+        if to.contains(Modifier::BOLD) {
+            queue!(w, SetAttribute(CrosstermAttribute::Bold))?;
+        }
+    }
+    if removed.contains(Modifier::ITALIC) {
+        queue!(w, SetAttribute(CrosstermAttribute::NoItalic))?;
+    }
+    if removed.contains(Modifier::UNDERLINED) {
+        queue!(w, SetAttribute(CrosstermAttribute::NoUnderline))?;
+    }
+    if removed.contains(Modifier::CROSSED_OUT) {
+        queue!(w, SetAttribute(CrosstermAttribute::NotCrossedOut))?;
+    }
+    if removed.contains(Modifier::HIDDEN) {
+        queue!(w, SetAttribute(CrosstermAttribute::NoHidden))?;
+    }
+    if removed.contains(Modifier::SLOW_BLINK) || removed.contains(Modifier::RAPID_BLINK) {
+        queue!(w, SetAttribute(CrosstermAttribute::NoBlink))?;
+    }
+
+    let added = to - from;
+    if added.contains(Modifier::REVERSED) {
+        queue!(w, SetAttribute(CrosstermAttribute::Reverse))?;
+    }
+    if added.contains(Modifier::BOLD) && !reset_intensity {
+        queue!(w, SetAttribute(CrosstermAttribute::Bold))?;
+    }
+    if added.contains(Modifier::ITALIC) {
+        queue!(w, SetAttribute(CrosstermAttribute::Italic))?;
+    }
+    if added.contains(Modifier::UNDERLINED) {
+        queue!(w, SetAttribute(CrosstermAttribute::Underlined))?;
+    }
+    if added.contains(Modifier::DIM) && !reset_intensity {
+        queue!(w, SetAttribute(CrosstermAttribute::Dim))?;
+    }
+    if added.contains(Modifier::CROSSED_OUT) {
+        queue!(w, SetAttribute(CrosstermAttribute::CrossedOut))?;
+    }
+    if added.contains(Modifier::HIDDEN) {
+        queue!(w, SetAttribute(CrosstermAttribute::Hidden))?;
+    }
+    if added.contains(Modifier::SLOW_BLINK) {
+        queue!(w, SetAttribute(CrosstermAttribute::SlowBlink))?;
+    }
+    if added.contains(Modifier::RAPID_BLINK) {
+        queue!(w, SetAttribute(CrosstermAttribute::RapidBlink))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cell<W: Write>(
+    writer: &mut W,
+    x: u16,
+    y: u16,
+    cell: &Cell,
+    fg: &mut Color,
+    bg: &mut Color,
+    modifier: &mut Modifier,
+    last_pos: &mut Option<Position>,
+) -> io::Result<()> {
+    if !matches!(*last_pos, Some(p) if x == p.x.saturating_add(1) && y == p.y) {
+        queue!(writer, MoveTo(x, y))?;
+    }
+
+    if cell.modifier != *modifier {
+        queue_modifier_diff(writer, *modifier, cell.modifier)?;
+        *modifier = cell.modifier;
+    }
+    if cell.fg != *fg || cell.bg != *bg {
+        queue!(
+            writer,
+            SetColors(CrosstermColors::new(
+                color_to_crossterm(cell.fg),
+                color_to_crossterm(cell.bg),
+            ))
+        )?;
+        *fg = cell.fg;
+        *bg = cell.bg;
+    }
+
+    let sym = cell.symbol();
+    queue!(writer, Print(sym))?;
+
+    // Only trust implicit +1 cursor advancement for single printable ASCII bytes or bare Kitty
+    // U+10EEEE continuation placeholders; any other non-ASCII glyph forces MoveTo on the next cell.
+    let predictable_unit_advance =
+        (sym.len() == 1 && matches!(sym.as_bytes()[0], 0x20..=0x7E)) || sym == "\u{10EEEE}";
+    *last_pos = if predictable_unit_advance {
+        Some(Position { x, y })
+    } else {
+        None
+    };
+
+    Ok(())
+}
+
+impl<W: Write> Backend for SafeCrosstermBackend<W> {
+    type Error = io::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        let mut fg = Color::Reset;
+        let mut bg = Color::Reset;
+        let mut modifier = Modifier::empty();
+        let mut last_pos: Option<Position> = None;
+
+        let mut iter = content.peekable();
+        while let Some((x, y, cell)) = iter.next() {
+            let sym = cell.symbol();
+
+            // Clear trailing blank cell BEFORE printing a width-2 VS16 emoji so we neither shift
+            // the line right by +1 (without MoveTo) nor overwrite half the emoji (with MoveTo).
+            if sym.contains('\u{FE0F}')
+                && UnicodeWidthStr::width(sym) > 1
+                && let Some(&(nx, ny, next_cell)) = iter.peek()
+                && ny == y
+                && nx == x.saturating_add(1)
+                && next_cell.symbol() == " "
+            {
+                let (nx, ny, next_cell) = iter.next().expect("peeked trailing cell");
+                emit_cell(
+                    &mut self.writer,
+                    nx,
+                    ny,
+                    next_cell,
+                    &mut fg,
+                    &mut bg,
+                    &mut modifier,
+                    &mut last_pos,
+                )?;
+                last_pos = None;
+            }
+
+            emit_cell(
+                &mut self.writer,
+                x,
+                y,
+                cell,
+                &mut fg,
+                &mut bg,
+                &mut modifier,
+                &mut last_pos,
+            )?;
+        }
+
+        queue!(
+            self.writer,
+            SetForegroundColor(CrosstermColor::Reset),
+            SetBackgroundColor(CrosstermColor::Reset),
+            SetAttribute(CrosstermAttribute::Reset),
+        )
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        queue!(self.writer, Hide)
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        queue!(self.writer, Show)
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<Position> {
+        crossterm::cursor::position()
+            .map(|(x, y)| Position { x, y })
+            .map_err(io::Error::other)
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        let Position { x, y } = position.into();
+        queue!(self.writer, MoveTo(x, y))
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.clear_region(ClearType::All)
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+        queue!(
+            self.writer,
+            CrosstermClear(match clear_type {
+                ClearType::All => CrosstermClearType::All,
+                ClearType::AfterCursor => CrosstermClearType::FromCursorDown,
+                ClearType::BeforeCursor => CrosstermClearType::FromCursorUp,
+                ClearType::CurrentLine => CrosstermClearType::CurrentLine,
+                ClearType::UntilNewLine => CrosstermClearType::UntilNewLine,
+            })
+        )
+    }
+
+    fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        for _ in 0..n {
+            queue!(self.writer, Print("\n"))?;
+        }
+        self.writer.flush()
+    }
+
+    fn size(&self) -> io::Result<Size> {
+        let (width, height) = terminal_size()?;
+        Ok(Size { width, height })
+    }
+
+    fn window_size(&mut self) -> io::Result<WindowSize> {
+        let crossterm::terminal::WindowSize {
+            columns,
+            rows,
+            width,
+            height,
+        } = terminal_window_size()?;
+        Ok(WindowSize {
+            columns_rows: Size {
+                width: columns,
+                height: rows,
+            },
+            pixels: Size { width, height },
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+fn flush_stdin() {
+    #[cfg(unix)]
+    // SAFETY: `tcflush` on STDIN_FILENO with TCIFLUSH discards unread terminal input bytes
+    // (e.g., stray keys pressed while `mpv` exited or trailing terminal capability replies).
+    unsafe {
+        let _ = libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+    }
+}
+
 fn clear_kitty_graphics() {
     if !KITTY_PROTOCOL_ACTIVE.load(Ordering::Relaxed) {
         return;
@@ -286,6 +595,7 @@ fn restore_terminal() {
     let mut stdout = io::stdout();
     let _ = execute!(
         stdout,
+        EndSynchronizedUpdate,
         DisableBracketedPaste,
         DisableMouseCapture,
         LeaveAlternateScreen,
@@ -294,9 +604,9 @@ fn restore_terminal() {
     let _ = stdout.flush();
 }
 
-fn enter_tui() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
+fn enter_tui() -> io::Result<Terminal<SafeCrosstermBackend<io::Stdout>>> {
     enable_raw_mode()?;
-    let init = (|| -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
+    let init = (|| -> io::Result<Terminal<SafeCrosstermBackend<io::Stdout>>> {
         let mut stdout = io::stdout();
         execute!(
             stdout,
@@ -304,7 +614,7 @@ fn enter_tui() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
             EnableMouseCapture,
             EnableBracketedPaste
         )?;
-        let backend = CrosstermBackend::new(stdout);
+        let backend = SafeCrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
         Ok(terminal)
@@ -475,6 +785,8 @@ async fn main() {
         picker.protocol_type() == ProtocolType::Kitty,
         Ordering::Relaxed,
     );
+    // Discard any late/unread terminal capability response bytes before InputReader starts
+    flush_stdin();
 
     // Ensure panics always restore the user's terminal cleanly
     let orig_hook = std::panic::take_hook();
@@ -512,6 +824,7 @@ async fn main() {
         }
     }
     let mut last_areas = RenderAreas::default();
+    let mut last_screen = app.screen;
     let mut tick_interval = tokio::time::interval(Duration::from_millis(80));
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -519,15 +832,22 @@ async fn main() {
     let mut terminated_by_signal = false;
 
     loop {
-        if needs_redraw
-            && let Some(term) = terminal.as_mut()
-            && term
+        if needs_redraw && let Some(term) = terminal.as_mut() {
+            let screen_changed = app.screen != last_screen;
+            let _ = queue!(term.backend_mut(), BeginSynchronizedUpdate);
+            if screen_changed {
+                let _ = term.clear();
+                last_screen = app.screen;
+            }
+            if term
                 .draw(|f| {
                     last_areas = ui::render(f, &mut app);
                 })
                 .is_ok()
-        {
-            needs_redraw = false;
+            {
+                needs_redraw = false;
+            }
+            let _ = execute!(term.backend_mut(), EndSynchronizedUpdate);
         }
 
         // Prefetch after layout/draw so `preview_thumb_size` reflects exact rendered cells
@@ -554,6 +874,7 @@ async fn main() {
             }
 
             while ev_rx.try_recv().is_ok() {}
+            flush_stdin();
 
             match enter_tui() {
                 Ok(t) => terminal = Some(t),
@@ -562,6 +883,7 @@ async fn main() {
             input_reader = InputReader::start(ev_tx.clone());
             app.reset_protocols_after_mpv();
             app.on_mpv_exit(req, outcome);
+            last_screen = app.screen;
             needs_redraw = true;
             continue;
         }
@@ -704,5 +1026,51 @@ mod tests {
         drop(pos_guard);
         assert!(!script_path.exists());
         assert!(!pos_path.exists());
+    }
+
+    #[test]
+    fn test_safe_backend_prevents_vs16_and_non_ascii_cursor_desync() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::style::Style;
+
+        // Simulate prev="ABCD" replaced by next="❤️XY" (the exact ratatui-core 0.1.2 VS16 case)
+        let rect = Rect::new(0, 0, 4, 1);
+        let mut prev = Buffer::empty(rect);
+        prev.set_string(0, 0, "ABCD", Style::default());
+
+        let mut next = Buffer::empty(rect);
+        next.set_string(0, 0, "❤️XY", Style::default());
+
+        let mut backend = SafeCrosstermBackend::new(Vec::<u8>::new());
+        backend.draw(prev.diff(&next).into_iter()).unwrap();
+        let out = String::from_utf8(backend.writer).unwrap();
+
+        // Trailing blank at col 1 (ANSI 1-based col 2) MUST be cleared BEFORE printing "❤️" at col 0 (ANSI col 1)
+        let clear_col1 = out
+            .find("\x1b[1;2H ")
+            .expect("trailing col 1 cleared first");
+        let draw_heart = out.find("\x1b[1;1H❤️").expect("VS16 heart drawn at col 0");
+        let draw_x = out
+            .find("\x1b[1;3HX")
+            .expect("explicit MoveTo(2,0) emitted for 'X' after non-ASCII heart");
+        assert!(clear_col1 < draw_heart);
+        assert!(draw_heart < draw_x);
+        // Consecutive ASCII 'Y' streams right after 'X' without redundant MoveTo
+        assert!(out.contains("\x1b[1;3HXY"));
+
+        // Non-ASCII single-width icon (e.g. Nerd Font / arrow) also forces explicit MoveTo for next cell
+        let mut prev2 = Buffer::empty(Rect::new(0, 0, 5, 1));
+        prev2.set_string(0, 0, "12345", Style::default());
+        let mut next2 = Buffer::empty(Rect::new(0, 0, 5, 1));
+        next2.set_string(0, 0, "▶abc", Style::default());
+        let mut backend2 = SafeCrosstermBackend::new(Vec::<u8>::new());
+        backend2.draw(prev2.diff(&next2).into_iter()).unwrap();
+        let out2 = String::from_utf8(backend2.writer).unwrap();
+        assert!(out2.contains("\x1b[1;1H▶"));
+        assert!(
+            out2.contains("\x1b[1;2Habc"),
+            "must re-sync cursor after non-ASCII glyph: {out2:?}"
+        );
     }
 }

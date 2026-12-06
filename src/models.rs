@@ -113,14 +113,31 @@ pub enum DownloadStage {
     PostProcessing,
 }
 
-/// Strip ALL ASCII/C1 control characters (`\x00-\x1f`, `\x7f-\u{9f}`) to prevent terminal injection
-/// and broken layout rows.
+/// Strip ALL ASCII/C1 control characters (`\x00-\x1f`, `\x7f-\u{9f}`) and invisible BiDi /
+/// zero-width format characters (ZWSP, LRM/RLM, BiDi overrides/isolates, BOM, soft hyphen)
+/// to prevent terminal injection, cursor desync, and broken layout rows.
 pub fn sanitize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         let code = ch as u32;
         if code <= 0x1F || (0x7F..=0x9F).contains(&code) {
             out.push(' ');
+        } else if matches!(
+            code,
+            0x00AD         // Soft Hyphen
+            | 0x034F       // Combining Grapheme Joiner
+            | 0x061C       // Arabic Letter Mark
+            | 0x115F..=0x1160 // Hangul Choseong/Jungseong Filler
+            | 0x17B4..=0x17B5 // Khmer Vowel Inherent Aq/Aa
+            | 0x180E       // Mongolian Vowel Separator
+            | 0x200B       // Zero-Width Space
+            | 0x200E..=0x200F // Left-to-Right / Right-to-Left Mark
+            | 0x202A..=0x202E // BiDi Embedding / Override
+            | 0x2060..=0x206F // Word Joiner, Invisible Operators, BiDi Isolates
+            | 0xFEFF       // BOM / Zero-Width No-Break Space
+            | 0xFFF9..=0xFFFB // Interlinear Annotation Controls
+        ) {
+            // Drop invisible format/BiDi chars silently so terminal cell tracking stays exact
         } else {
             out.push(ch);
         }
@@ -432,6 +449,11 @@ mod tests {
         assert_eq!(
             sanitize_text("Hello\x1b[31mWorld\nLine2"),
             "Hello [31mWorld Line2"
+        );
+        // Strips invisible zero-width & BiDi format controls while preserving valid emoji
+        assert_eq!(
+            sanitize_text("\u{FEFF}Test\u{200B}Title\u{202E}ABC\u{00AD} ❤️ 👨‍💻"),
+            "TestTitleABC ❤️ 👨‍💻"
         );
     }
 

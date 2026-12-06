@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use image::DynamicImage;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
@@ -324,6 +326,8 @@ pub struct App {
     // UI polish
     pub spinner_tick: usize,
     pub toast: Option<Toast>,
+    /// Suppresses leaked key-repeat events right after a modal closes or screen switches.
+    ignore_repeat_code: Option<KeyCode>,
 }
 
 impl App {
@@ -408,6 +412,7 @@ impl App {
             downloads_unseen_done: false,
             spinner_tick: 0,
             toast: initial_toast,
+            ignore_repeat_code: None,
         };
 
         if let Some(q) = app.config.initial_query.clone() {
@@ -1954,13 +1959,40 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Repeat {
+            if self.ignore_repeat_code == Some(key.code) {
+                return;
+            }
+        } else {
+            self.ignore_repeat_code = None;
+        }
+
+        let had_modal = self.modal.is_some();
+        let prev_screen = self.screen;
+        let had_filter = !self.filter_input.is_empty();
+        let was_searching = self.is_searching;
+
         if self.modal.is_some() {
             self.handle_modal_key(key);
-            return;
+        } else {
+            match self.screen {
+                Screen::Search => self.handle_search_key(key),
+                Screen::Browse => self.handle_browse_key(key),
+            }
         }
-        match self.screen {
-            Screen::Search => self.handle_search_key(key),
-            Screen::Browse => self.handle_browse_key(key),
+
+        let closed_modal = had_modal && self.modal.is_none();
+        let switched_screen = self.screen != prev_screen;
+        let cleared_filter_via_esc =
+            key.code == KeyCode::Esc && had_filter && self.filter_input.is_empty();
+        let started_search = !was_searching && self.is_searching;
+        if closed_modal
+            || switched_screen
+            || cleared_filter_via_esc
+            || started_search
+            || self.pending_playback.is_some()
+        {
+            self.ignore_repeat_code = Some(key.code);
         }
     }
 
@@ -2388,12 +2420,7 @@ impl App {
             KeyCode::Enter => {
                 let q = self.search_input.trim().to_string();
                 if q.is_empty() {
-                    if !self.videos.is_empty() {
-                        self.screen = Screen::Browse;
-                        self.thumbs_dirty = true;
-                    } else {
-                        self.request_quit();
-                    }
+                    self.request_quit();
                 } else {
                     self.start_search(q);
                 }
@@ -2475,9 +2502,10 @@ impl App {
                 }
             }
             KeyCode::Char(c)
-                if !key.modifiers.intersects(
-                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                ) =>
+                if !c.is_control()
+                    && !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
             {
                 let byte_idx = char_to_byte_idx(&self.search_input, self.search_cursor);
                 self.search_input.insert(byte_idx, c);
@@ -2695,7 +2723,7 @@ impl App {
                     self.thumbs_dirty = true;
                 }
             }
-            KeyCode::Char(c) if !non_text_mod => {
+            KeyCode::Char(c) if !non_text_mod && !c.is_control() => {
                 self.filter_input.push(c);
                 self.rebuild_filtered(None);
                 self.thumbs_dirty = true;
@@ -4357,15 +4385,49 @@ mod tests {
         assert!(app.handle_paste("<https://youtu.be/11111111111>\r\n"));
         assert_eq!(app.search_input, "https://youtu.be/11111111111");
 
-        // 7. Empty Enter on Search returns to Browse when results exist instead of quitting
+        // 7. Empty Enter on Search always quits (even when previous results exist); Esc goes back to Browse
         app.search_input.clear();
         app.search_cursor = 0;
         app.videos = vec![v1.clone(), v2.clone()];
         app.rebuild_filtered(None);
         app.should_quit = false;
+        app.screen = Screen::Search;
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.should_quit);
+        assert_eq!(app.screen, Screen::Search);
+
+        // Esc on Search (without active history selection) returns cleanly to previous Browse results
+        app.should_quit = false;
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!app.should_quit);
         assert_eq!(app.screen, Screen::Browse);
+
+        // 7b. Key-repeat right after closing a modal or clearing filter never leaks into filter_input
+        app.modal = Some(Modal::Help { scroll: 0 });
+        app.filter_input.clear();
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        let mut rep_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+        rep_q.kind = KeyEventKind::Repeat;
+        app.handle_key(rep_q);
+        assert!(
+            app.filter_input.is_empty(),
+            "held 'q' repeat after modal close must not leak into Browse filter_input"
+        );
+        // Pressing 'q' fresh (Press) still types normally
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(app.filter_input, "q");
+        // Holding Esc while clearing filter must not immediately jump back to Search
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.filter_input.is_empty());
+        assert_eq!(app.screen, Screen::Browse);
+        let mut rep_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        rep_esc.kind = KeyEventKind::Repeat;
+        app.handle_key(rep_esc);
+        assert_eq!(app.screen, Screen::Browse);
+        // Control chars never enter filter_input
+        app.handle_key(KeyEvent::new(KeyCode::Char('\x1b'), KeyModifiers::NONE));
+        assert!(app.filter_input.is_empty());
 
         // 8. Clearing filter via Backspace preserves selected video (consistent with Esc / Ctrl+U)
         app.filter_input = "b".into();
@@ -4527,9 +4589,22 @@ mod tests {
         assert_eq!(app.downloads.len(), 1);
         assert_eq!(app.downloads[0].id, 9);
 
-        // 5. 'B' sends back to background; Ctrl+C triggers ConfirmQuitDownloads guard
+        // 5. 'B' sends back to background; empty Enter on Search & Ctrl+C both trigger ConfirmQuitDownloads guard
         app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
         assert!(app.modal.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Search);
+        assert!(app.search_input.is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.should_quit);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ConfirmQuitDownloads { active_count: 1 })
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Browse);
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(!app.should_quit);
         assert!(matches!(

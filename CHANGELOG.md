@@ -5,6 +5,15 @@ All notable changes to `yfyt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-07
+
+### Fixed
+- **Zero-Ghosting Terminal Rendering (`SafeCrosstermBackend`)**: Fixed a cursor-desync artifact on Kitty and modern terminals where VS16 emoji (`❤️`, `‼️`, `▶️`, `1️⃣`, etc.) or non-ASCII width mismatches could shift trailing text right by +1 column and leave orphan letters on screen across video switches. Added `SafeCrosstermBackend` (clears trailing blank cells *before* VS16 emoji and forces explicit `MoveTo` after non-ASCII glyphs), DEC 2026 synchronized frame updates, and atomic screen clears on `Search ↔ Browse` transitions while preserving cached Kitty GPU thumbnails.
+- **Grapheme-Cluster Widths & Invisible BiDi Sanitization**: Upgraded `truncate_width`, `render_highlighted_padded_title`, `visible_input_window`, and `estimate_wrapped_lines` to iterate extended Unicode grapheme clusters (`unicode-segmentation`), preventing mid-emoji splits and column drift on VS16, ZWJ (`👨‍💻`), flag (`🇮🇩`), CJK, and combining-mark titles. Stripped invisible zero-width and BiDi format controls (`ZWSP`, `LRM/RLM`, BiDi overrides/isolates, `BOM`, soft hyphen) across titles, history, and `yt-dlp` progress/error output.
+- **Input Leak Prevention**: Flushed OS `stdin` (`tcflush(TCIFLUSH)`) after terminal capability probing and `mpv` exit, suppressed leaked `KeyEventKind::Repeat` events immediately after closing modals / clearing filters / switching screens, and blocked control characters in text inputs.
+- **Search Empty `Enter` Behavior**: Restored pressing `Enter` on an empty Search prompt to always quit (`request_quit()`, still showing the Active Downloads guard when downloads are running), while `Esc` returns to previous Browse results (`[Esc] Back`).
+- **Narrow-Terminal Layout Hardening**: Guaranteed `render_video_list` and `render_top_bar` widths never overflow into the split-pane border `│` or crowd out the Progress Pill, truncated preview metadata (`duration`, `views`, `age`, `"Loading preview..."`) and modal labels/footers cleanly, and aligned compact preview Nerd Font spacing.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added

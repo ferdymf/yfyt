@@ -1968,7 +1968,8 @@ pub async fn run_download(
                         let saved_name = moved
                             .first()
                             .and_then(|p| p.file_name())
-                            .map(|n| n.to_string_lossy().into_owned());
+                            .map(|n| sanitize_text(&n.to_string_lossy()))
+                            .filter(|s| !s.is_empty());
                         let _ = tx.send(DownloadEvent::Finished {
                             exit_code: 0,
                             saved_name,
@@ -2062,25 +2063,27 @@ fn parse_progress_line(line: &str, tx: &mpsc::UnboundedSender<DownloadEvent>) {
             .filter(|v| v.is_finite())
             .unwrap_or(0.0)
             .clamp(0.0, 100.0);
-        let speed = if speed_raw.is_empty()
-            || speed_raw.eq_ignore_ascii_case("unknown")
-            || speed_raw.starts_with("Unknown")
-            || speed_raw == "NA"
-            || speed_raw == "N/A"
+        let speed_clean = sanitize_text(speed_raw);
+        let speed = if speed_clean.is_empty()
+            || speed_clean.eq_ignore_ascii_case("unknown")
+            || speed_clean.starts_with("Unknown")
+            || speed_clean == "NA"
+            || speed_clean == "N/A"
         {
             "0B/s".to_string()
         } else {
-            speed_raw.to_string()
+            speed_clean
         };
-        let eta = if eta_raw.is_empty()
-            || eta_raw.eq_ignore_ascii_case("unknown")
-            || eta_raw.starts_with("Unknown")
-            || eta_raw == "NA"
-            || eta_raw == "N/A"
+        let eta_clean = sanitize_text(eta_raw);
+        let eta = if eta_clean.is_empty()
+            || eta_clean.eq_ignore_ascii_case("unknown")
+            || eta_clean.starts_with("Unknown")
+            || eta_clean == "NA"
+            || eta_clean == "N/A"
         {
             "--:--".to_string()
         } else {
-            eta_raw.to_string()
+            eta_clean
         };
 
         let _ = tx.send(DownloadEvent::Progress(DownloadStage::Downloading {
@@ -2093,7 +2096,7 @@ fn parse_progress_line(line: &str, tx: &mpsc::UnboundedSender<DownloadEvent>) {
     } else if trimmed.starts_with("ERROR:")
         || (trimmed.starts_with("WARNING:") && is_cookie_read_error(trimmed))
     {
-        let _ = tx.send(DownloadEvent::ErrorLine(trimmed.to_string()));
+        let _ = tx.send(DownloadEvent::ErrorLine(sanitize_text(trimmed)));
     }
 }
 
