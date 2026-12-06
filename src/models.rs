@@ -261,6 +261,23 @@ pub fn parse_yyyymmdd_to_ts(s: &str) -> Option<i64> {
     let y: i64 = s[0..4].parse().ok()?;
     let m: i64 = s[4..6].parse().ok()?;
     let d: i64 = s[6..8].parse().ok()?;
+    civil_ymd_to_ts(y, m, d)
+}
+
+/// Parse ISO-8601 date prefix `YYYY-MM-DD...` (e.g. `"2021-10-12T08:24:43-07:00"`) into Unix timestamp.
+pub fn parse_iso_date_to_ts(s: &str) -> Option<i64> {
+    let prefix = s.trim().get(0..10)?;
+    let bytes = prefix.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let y: i64 = prefix[0..4].parse().ok()?;
+    let m: i64 = prefix[5..7].parse().ok()?;
+    let d: i64 = prefix[8..10].parse().ok()?;
+    civil_ymd_to_ts(y, m, d)
+}
+
+fn civil_ymd_to_ts(y: i64, m: i64, d: i64) -> Option<i64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
@@ -272,6 +289,51 @@ pub fn parse_yyyymmdd_to_ts(s: &str) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days_since_epoch = era * 146_097 + doe - 719_468;
     Some(days_since_epoch * 86_400)
+}
+
+/// Parse formatted duration text (`"1:23:45"` or `"12:34"`) into total seconds.
+pub fn parse_duration_str_to_secs(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("live") {
+        return None;
+    }
+    let mut parts = trimmed.split(':');
+    let a: u64 = parts.next()?.parse().ok()?;
+    let b: u64 = parts.next()?.parse().ok()?;
+    match (parts.next(), parts.next()) {
+        (None, None) if b < 60 => Some((a * 60 + b) as f64),
+        (Some(c_str), None) => {
+            let c: u64 = c_str.parse().ok()?;
+            if b < 60 && c < 60 {
+                Some((a * 3600 + b * 60 + c) as f64)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Format compact relative elapsed time since a Unix timestamp (e.g. `"Just now"`, `"12m ago"`, `"3h ago"`).
+pub fn format_relative_time(ts: i64) -> String {
+    let diff = now_unix_secs().saturating_sub(ts).max(0);
+    if diff < 60 {
+        "Just now".to_string()
+    } else if diff < 3_600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3_600)
+    } else if diff < 172_800 {
+        "Yesterday".to_string()
+    } else if diff < 604_800 {
+        format!("{}d ago", diff / 86_400)
+    } else if diff < 2_592_000 {
+        format!("{}w ago", diff / 604_800)
+    } else if diff < 31_536_000 {
+        format!("{}mo ago", diff / 2_592_000)
+    } else {
+        format!("{}y ago", diff / 31_536_000)
+    }
 }
 
 pub fn format_duration_secs(secs_f: f64) -> String {
@@ -376,5 +438,18 @@ mod tests {
         assert_eq!(parse_views_text("-5K views"), None);
         assert_eq!(parse_published_text_to_ts("-5 days ago"), None);
         assert_eq!(format_age_from_ts(Some(now_unix_secs() + 3_600)), "Today");
+
+        // ISO-8601 date & duration string parsing
+        assert_eq!(
+            parse_iso_date_to_ts("2024-01-01T08:24:43-07:00"),
+            Some(1_704_067_200)
+        );
+        assert_eq!(parse_iso_date_to_ts("bad"), None);
+        assert_eq!(parse_duration_str_to_secs("2:29"), Some(149.0));
+        assert_eq!(parse_duration_str_to_secs("1:02:03"), Some(3723.0));
+        assert_eq!(parse_duration_str_to_secs("LIVE"), None);
+        assert_eq!(parse_duration_str_to_secs("12:99"), None);
+        assert_eq!(format_relative_time(now_unix_secs()), "Just now");
+        assert_eq!(format_relative_time(now_unix_secs() - 3_600), "1h ago");
     }
 }

@@ -15,12 +15,291 @@ use crate::cookies::{
 };
 use crate::models::{
     DownloadStage, FormatOption, Video, format_age_from_ts, format_duration_secs, format_views,
-    is_valid_video_id, parse_published_text_to_ts, parse_views_text, parse_yyyymmdd_to_ts,
-    sanitize_text,
+    is_valid_video_id, parse_iso_date_to_ts, parse_published_text_to_ts, parse_views_text,
+    parse_yyyymmdd_to_ts, sanitize_text,
 };
 
 const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
+const INNERTUBE_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YouTubeTarget {
+    Video {
+        video_id: String,
+        start_secs: Option<u64>,
+    },
+    Playlist {
+        list_id: String,
+        focus_video_id: Option<String>,
+        start_secs: Option<u64>,
+    },
+    Channel {
+        url: String,
+        label: String,
+    },
+}
+
+impl YouTubeTarget {
+    pub fn kind_badge(&self) -> &'static str {
+        match self {
+            Self::Video { .. } => "Direct Video",
+            Self::Playlist { .. } => "Playlist URL",
+            Self::Channel { .. } => "Channel URL",
+        }
+    }
+
+    pub fn open_hint(&self) -> &'static str {
+        match self {
+            Self::Video { .. } => "Open Video",
+            Self::Playlist { .. } => "Open Playlist",
+            Self::Channel { .. } => "Open Channel",
+        }
+    }
+}
+
+/// Detect whether user input is a direct YouTube video, playlist, or channel URL.
+/// Returns `None` for normal search queries (never misclassifies queries containing spaces or non-YouTube domains).
+pub fn parse_youtube_input(raw: &str) -> Option<YouTubeTarget> {
+    let mut s = raw.trim();
+    if s.starts_with('<') && s.ends_with('>') && s.len() > 2 {
+        s = &s[1..s.len() - 1];
+    }
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    let without_scheme = if let Some(rest) = strip_prefix_ascii_ci(s, "https://") {
+        rest
+    } else if let Some(rest) = strip_prefix_ascii_ci(s, "http://") {
+        rest
+    } else {
+        s
+    };
+
+    let split_idx = without_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(without_scheme.len());
+    let authority = &without_scheme[..split_idx];
+    let rest = &without_scheme[split_idx..];
+
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_youtu_be = matches!(host.as_str(), "youtu.be" | "www.youtu.be");
+    let is_youtube = matches!(
+        host.as_str(),
+        "youtube.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "youtube-nocookie.com"
+            | "www.youtube-nocookie.com"
+    );
+    if !is_youtu_be && !is_youtube {
+        return None;
+    }
+
+    let (before_frag, fragment) = match rest.split_once('#') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    let (path, query) = match before_frag.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (before_frag, None),
+    };
+
+    let mut q_v: Option<&str> = None;
+    let mut q_list: Option<&str> = None;
+    let mut q_t: Option<&str> = None;
+    if let Some(qs) = query {
+        for pair in qs.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if v.is_empty() {
+                    continue;
+                }
+                match k {
+                    "v" if q_v.is_none() => q_v = Some(v),
+                    "list" if q_list.is_none() => q_list = Some(v),
+                    "t" | "start" if q_t.is_none() => q_t = Some(v),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if q_t.is_none()
+        && let Some(frag) = fragment
+    {
+        for pair in frag.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && matches!(k, "t" | "start")
+                && !v.is_empty()
+            {
+                q_t = Some(v);
+                break;
+            }
+        }
+    }
+    let start_secs = q_t.and_then(parse_youtube_timestamp);
+    let segs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+
+    if is_youtu_be {
+        let vid = *segs.first()?;
+        if !is_valid_video_id(vid) {
+            return None;
+        }
+        if let Some(list_id) = q_list
+            && is_valid_playlist_id(list_id)
+            && !is_ephemeral_mix_list(list_id)
+        {
+            return Some(YouTubeTarget::Playlist {
+                list_id: list_id.to_string(),
+                focus_video_id: Some(vid.to_string()),
+                start_secs,
+            });
+        }
+        return Some(YouTubeTarget::Video {
+            video_id: vid.to_string(),
+            start_secs,
+        });
+    }
+
+    match segs.as_slice() {
+        ["playlist"] => {
+            let list_id = q_list.filter(|id| is_valid_playlist_id(id))?;
+            Some(YouTubeTarget::Playlist {
+                list_id: list_id.to_string(),
+                focus_video_id: None,
+                start_secs: None,
+            })
+        }
+        ["watch"] | [] => {
+            let valid_v = q_v.filter(|id| is_valid_video_id(id));
+            let valid_list = q_list.filter(|id| is_valid_playlist_id(id));
+            if let Some(list_id) = valid_list {
+                if let Some(vid) = valid_v
+                    && is_ephemeral_mix_list(list_id)
+                {
+                    return Some(YouTubeTarget::Video {
+                        video_id: vid.to_string(),
+                        start_secs,
+                    });
+                }
+                return Some(YouTubeTarget::Playlist {
+                    list_id: list_id.to_string(),
+                    focus_video_id: valid_v.map(ToString::to_string),
+                    start_secs,
+                });
+            }
+            valid_v.map(|vid| YouTubeTarget::Video {
+                video_id: vid.to_string(),
+                start_secs,
+            })
+        }
+        ["shorts" | "live" | "embed" | "v", vid, ..] if is_valid_video_id(vid) => {
+            Some(YouTubeTarget::Video {
+                video_id: (*vid).to_string(),
+                start_secs,
+            })
+        }
+        [handle, rest @ ..] if handle.starts_with('@') && handle.len() >= 2 => {
+            let tab = normalize_channel_tab(rest.first().copied());
+            Some(YouTubeTarget::Channel {
+                url: format!("https://www.youtube.com/{handle}/{tab}"),
+                label: (*handle).to_string(),
+            })
+        }
+        ["channel", cid, rest @ ..] if is_valid_playlist_id(cid) => {
+            let tab = normalize_channel_tab(rest.first().copied());
+            Some(YouTubeTarget::Channel {
+                url: format!("https://www.youtube.com/channel/{cid}/{tab}"),
+                label: (*cid).to_string(),
+            })
+        }
+        [kind @ ("c" | "user"), name, rest @ ..] if !name.is_empty() => {
+            let tab = normalize_channel_tab(rest.first().copied());
+            Some(YouTubeTarget::Channel {
+                url: format!("https://www.youtube.com/{kind}/{name}/{tab}"),
+                label: (*name).to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn normalize_channel_tab(tab: Option<&str>) -> &'static str {
+    match tab {
+        Some("streams") => "streams",
+        Some("shorts") => "shorts",
+        _ => "videos",
+    }
+}
+
+fn is_valid_playlist_id(id: &str) -> bool {
+    (2..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_ephemeral_mix_list(id: &str) -> bool {
+    id.starts_with("RD") && !id.starts_with("RDCLAK")
+}
+
+/// Parse YouTube URL timestamp values (`"90"`, `"90s"`, `"1m30s"`, `"1h2m3s"`).
+pub fn parse_youtube_timestamp(raw: &str) -> Option<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return s.parse::<u64>().ok().filter(|&v| v > 0);
+    }
+
+    let mut total: u64 = 0;
+    let mut num: u64 = 0;
+    let mut has_digit = false;
+    for ch in s.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            num = num.checked_mul(10)?.checked_add(u64::from(d))?;
+            has_digit = true;
+        } else if has_digit {
+            let mult = match ch {
+                'h' => 3600,
+                'm' => 60,
+                's' => 1,
+                _ => return None,
+            };
+            total = total.checked_add(num.checked_mul(mult)?)?;
+            num = 0;
+            has_digit = false;
+        } else {
+            return None;
+        }
+    }
+    if has_digit {
+        total = total.checked_add(num)?;
+    }
+    (total > 0).then_some(total)
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaylistPage {
+    pub title: Option<String>,
+    pub videos: Vec<Video>,
+    pub continuation: Option<String>,
+}
 
 pub fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -320,6 +599,876 @@ fn extract_text(val: &Value) -> Option<String> {
     None
 }
 
+/// Fetch metadata for a single YouTube video by ID (fast native InnerTube `/player`,
+/// with transparent `yt-dlp` fallback and a clean placeholder fallback for auth-gated videos).
+pub async fn fetch_single_video(
+    client: &reqwest::Client,
+    video_id: &str,
+    force_ytdlp: bool,
+    ytdlp_js_args: &[String],
+    cookie_source: Option<&CookieSource>,
+) -> Result<Video, String> {
+    if !is_valid_video_id(video_id) {
+        return Err(format!("Invalid YouTube video ID: {video_id}"));
+    }
+
+    if !force_ytdlp && let Ok(video) = fetch_single_video_innertube(client, video_id).await {
+        return Ok(video);
+    }
+
+    match fetch_single_video_ytdlp(video_id, ytdlp_js_args, cookie_source).await {
+        Ok(video) => Ok(video),
+        Err(err) if is_auth_required_error(&err) => Ok(placeholder_video_for_id(video_id)),
+        Err(err) => Err(err),
+    }
+}
+
+fn placeholder_video_for_id(video_id: &str) -> Video {
+    Video {
+        id: video_id.to_string(),
+        title: format!("YouTube Video ({video_id})"),
+        channel: "YouTube".to_string(),
+        duration: "N/A".to_string(),
+        is_live: false,
+        view_count: None,
+        views_display: "N/A".to_string(),
+        age_display: "N/A".to_string(),
+        upload_ts: None,
+        thumb_url: Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")),
+        url: format!("https://www.youtube.com/watch?v={video_id}"),
+        relevance_rank: 0,
+    }
+}
+
+async fn fetch_single_video_innertube(
+    client: &reqwest::Client,
+    video_id: &str,
+) -> Result<Video, String> {
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20251201.00.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "videoId": video_id
+    });
+
+    let resp = client
+        .post(INNERTUBE_PLAYER_URL)
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("YouTube HTTP {}", resp.status().as_u16()));
+    }
+
+    let root: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse YouTube video response: {e}"))?;
+
+    parse_innertube_player_video(&root, video_id)
+        .ok_or_else(|| "Video metadata unavailable.".to_string())
+}
+
+fn parse_innertube_player_video(root: &Value, fallback_id: &str) -> Option<Video> {
+    let vd = root.get("videoDetails");
+    let mf = root.pointer("/microformat/playerMicroformatRenderer");
+
+    let id = vd
+        .and_then(|v| v.get("videoId"))
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_video_id(s))
+        .unwrap_or(fallback_id);
+    if !is_valid_video_id(id) {
+        return None;
+    }
+
+    let raw_title = vd
+        .and_then(|v| v.get("title"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| mf.and_then(|m| m.get("title")).and_then(extract_text))?;
+    let title = sanitize_text(&raw_title);
+    if title.is_empty() {
+        return None;
+    }
+
+    let raw_channel = vd
+        .and_then(|v| v.get("author"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            mf.and_then(|m| m.get("ownerChannelName"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("Unknown");
+    let channel = {
+        let s = sanitize_text(raw_channel);
+        if s.is_empty() {
+            "Unknown".to_string()
+        } else {
+            s
+        }
+    };
+
+    let len_secs = vd
+        .and_then(|v| v.get("lengthSeconds"))
+        .and_then(json_as_u64)
+        .or_else(|| {
+            mf.and_then(|m| m.get("lengthSeconds"))
+                .and_then(json_as_u64)
+        });
+
+    let is_live_now = vd
+        .and_then(|v| v.get("isLive"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || mf
+            .and_then(|m| m.pointer("/liveBroadcastDetails/isLiveNow"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || (vd
+            .and_then(|v| v.get("isLiveContent"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && len_secs.unwrap_or(0) == 0);
+
+    let duration = if is_live_now {
+        "LIVE".to_string()
+    } else if let Some(secs) = len_secs.filter(|&s| s > 0) {
+        format_duration_secs(secs as f64)
+    } else {
+        "N/A".to_string()
+    };
+
+    let view_count = vd
+        .and_then(|v| v.get("viewCount"))
+        .and_then(json_as_u64)
+        .or_else(|| mf.and_then(|m| m.get("viewCount")).and_then(json_as_u64));
+    let views_display = format_views(view_count);
+
+    let upload_ts = mf
+        .and_then(|m| m.get("publishDate"))
+        .and_then(Value::as_str)
+        .and_then(parse_iso_date_to_ts)
+        .or_else(|| {
+            mf.and_then(|m| m.get("uploadDate"))
+                .and_then(Value::as_str)
+                .and_then(parse_iso_date_to_ts)
+        });
+    let age_display = if is_live_now && upload_ts.is_none() {
+        "Live now".to_string()
+    } else {
+        format_age_from_ts(upload_ts)
+    };
+
+    let thumb_url = vd
+        .and_then(|v| v.pointer("/thumbnail/thumbnails"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            mf.and_then(|m| m.pointer("/thumbnail/thumbnails"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.last())
+                .and_then(|t| t.get("url"))
+                .and_then(Value::as_str)
+        })
+        .map(normalize_thumb_url)
+        .or_else(|| Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")));
+
+    Some(Video {
+        id: id.to_string(),
+        title,
+        channel,
+        duration,
+        is_live: is_live_now,
+        view_count,
+        views_display,
+        age_display,
+        upload_ts,
+        thumb_url,
+        url: format!("https://www.youtube.com/watch?v={id}"),
+        relevance_rank: 0,
+    })
+}
+
+fn json_as_u64(val: &Value) -> Option<u64> {
+    val.as_u64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn normalize_thumb_url(u: &str) -> String {
+    if u.starts_with("//") {
+        format!("https:{u}")
+    } else {
+        u.to_string()
+    }
+}
+
+async fn fetch_single_video_ytdlp(
+    video_id: &str,
+    ytdlp_js_args: &[String],
+    cookie_source: Option<&CookieSource>,
+) -> Result<Video, String> {
+    let url = format!("https://www.youtube.com/watch?v={video_id}");
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args([
+        "--no-playlist",
+        "--skip-download",
+        "--dump-single-json",
+        "--socket-timeout",
+        "15",
+        "--retries",
+        "2",
+    ]);
+    if cookie_source.is_none() {
+        cmd.arg("--no-warnings");
+    }
+    cmd.args(ytdlp_js_args);
+    if let Some(src) = cookie_source {
+        cmd.args(src.ytdlp_args());
+    }
+    cmd.arg(&url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+
+    if !output.status.success() || output.stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_auth_required_error(&stderr) {
+            return Err(stderr.into_owned());
+        }
+        let first_err = stderr
+            .lines()
+            .find(|l| l.trim_start().starts_with("ERROR:"))
+            .map(sanitize_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Failed to load video metadata.".into());
+        return Err(first_err);
+    }
+
+    let root: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Failed to parse yt-dlp JSON: {e}"))?;
+    parse_ytdlp_video_entry(&root, 0).ok_or_else(|| "Failed to extract video metadata.".to_string())
+}
+
+/// Fast native InnerTube `/browse` playlist fetcher (supports both `lockupViewModel` and legacy
+/// `playlistVideoRenderer`, initial page and continuation pages).
+pub async fn fetch_playlist_innertube_page(
+    client: &reqwest::Client,
+    list_id: Option<&str>,
+    continuation: Option<&str>,
+    rank_offset: usize,
+) -> Result<PlaylistPage, String> {
+    let body = match (continuation, list_id) {
+        (Some(token), _) => json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20251201.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "continuation": token
+        }),
+        (None, Some(lid)) => json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20251201.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "browseId": format!("VL{lid}")
+        }),
+        (None, None) => return Err("Missing playlist ID or continuation token.".into()),
+    };
+
+    let resp = client
+        .post(INNERTUBE_BROWSE_URL)
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("YouTube HTTP {}", resp.status().as_u16()));
+    }
+
+    let root: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse YouTube playlist response: {e}"))?;
+
+    parse_innertube_playlist_response(&root, continuation.is_some(), rank_offset)
+}
+
+fn parse_innertube_playlist_response(
+    root: &Value,
+    is_continuation: bool,
+    rank_offset: usize,
+) -> Result<PlaylistPage, String> {
+    let title = root
+        .pointer("/metadata/playlistMetadataRenderer/title")
+        .and_then(Value::as_str)
+        .map(sanitize_text)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            root.pointer("/header/pageHeaderRenderer/pageTitle")
+                .and_then(Value::as_str)
+                .map(sanitize_text)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            root.pointer("/header/playlistHeaderRenderer/title")
+                .and_then(extract_text)
+                .map(|s| sanitize_text(&s))
+                .filter(|s| !s.is_empty())
+        });
+
+    let mut videos = Vec::new();
+    let mut next_continuation: Option<String> = None;
+    let mut seen_ids = HashSet::new();
+
+    if is_continuation {
+        let mut found_actions = false;
+        for key in ["onResponseReceivedActions", "onResponseReceivedCommands"] {
+            if let Some(actions) = root.get(key).and_then(Value::as_array) {
+                found_actions = true;
+                for action in actions {
+                    if let Some(items) = action
+                        .pointer("/appendContinuationItemsAction/continuationItems")
+                        .and_then(Value::as_array)
+                    {
+                        collect_playlist_items(
+                            items,
+                            rank_offset,
+                            &mut seen_ids,
+                            &mut videos,
+                            &mut next_continuation,
+                        );
+                    }
+                }
+            }
+        }
+        if !found_actions {
+            return Err("Unexpected InnerTube playlist continuation schema".into());
+        }
+    } else {
+        let Some(tabs) = root
+            .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
+            .and_then(Value::as_array)
+        else {
+            return Err("Unexpected InnerTube playlist schema".into());
+        };
+        for tab in tabs {
+            if let Some(sections) = tab
+                .pointer("/tabRenderer/content/sectionListRenderer/contents")
+                .and_then(Value::as_array)
+            {
+                for section in sections {
+                    if let Some(items) = section
+                        .pointer("/itemSectionRenderer/contents")
+                        .and_then(Value::as_array)
+                    {
+                        collect_playlist_items(
+                            items,
+                            rank_offset,
+                            &mut seen_ids,
+                            &mut videos,
+                            &mut next_continuation,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(PlaylistPage {
+        title,
+        videos,
+        continuation: next_continuation,
+    })
+}
+
+fn collect_playlist_items(
+    items: &[Value],
+    rank_offset: usize,
+    seen_ids: &mut HashSet<String>,
+    videos: &mut Vec<Video>,
+    next_continuation: &mut Option<String>,
+) {
+    for item in items {
+        if let Some(lv) = item.get("lockupViewModel") {
+            if let Some(video) = parse_lockup_view_model(lv, rank_offset + videos.len())
+                && seen_ids.insert(video.id.clone())
+            {
+                videos.push(video);
+            }
+        } else if let Some(pvr) = item.get("playlistVideoRenderer") {
+            if let Some(video) = parse_playlist_video_renderer(pvr, rank_offset + videos.len())
+                && seen_ids.insert(video.id.clone())
+            {
+                videos.push(video);
+            }
+        } else if let Some(pvl) = item
+            .pointer("/playlistVideoListRenderer/contents")
+            .and_then(Value::as_array)
+        {
+            collect_playlist_items(pvl, rank_offset, seen_ids, videos, next_continuation);
+        } else if let Some(vr) = item.get("videoRenderer")
+            && let Some(video) = parse_video_renderer(vr, rank_offset + videos.len())
+            && seen_ids.insert(video.id.clone())
+        {
+            videos.push(video);
+        }
+
+        if next_continuation.is_none()
+            && let Some(tok) = extract_continuation_token(item)
+        {
+            *next_continuation = Some(tok);
+        }
+    }
+}
+
+fn extract_continuation_token(item: &Value) -> Option<String> {
+    item.pointer(
+        "/continuationItemViewModel/continuationCommand/innertubeCommand/continuationCommand/token",
+    )
+    .or_else(|| {
+        item.pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+    })
+    .and_then(Value::as_str)
+    .filter(|t| !t.is_empty())
+    .map(ToString::to_string)
+}
+
+fn parse_lockup_view_model(lv: &Value, rank: usize) -> Option<Video> {
+    let id = lv.get("contentId")?.as_str()?;
+    if !is_valid_video_id(id) {
+        return None;
+    }
+
+    let raw_title = lv
+        .pointer("/metadata/lockupMetadataViewModel/title/content")
+        .and_then(Value::as_str)?;
+    let title = sanitize_text(raw_title);
+    if title.is_empty() {
+        return None;
+    }
+
+    let mut channel: Option<String> = None;
+    let mut view_text: Option<String> = None;
+    let mut pub_text: Option<String> = None;
+
+    if let Some(rows) = lv
+        .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows")
+        .and_then(Value::as_array)
+    {
+        for (row_idx, row) in rows.iter().enumerate() {
+            let Some(parts) = row.get("metadataParts").and_then(Value::as_array) else {
+                continue;
+            };
+            for part in parts {
+                let Some(text) = part.pointer("/text/content").and_then(Value::as_str) else {
+                    continue;
+                };
+                let cleaned = sanitize_text(text);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let lower = cleaned.to_ascii_lowercase();
+                if view_text.is_none() && (lower.contains("view") || lower.contains("watching")) {
+                    view_text = Some(cleaned);
+                } else if pub_text.is_none() && parse_published_text_to_ts(&cleaned).is_some() {
+                    pub_text = Some(cleaned);
+                } else if channel.is_none() && row_idx == 0 {
+                    channel = Some(cleaned);
+                }
+            }
+        }
+    }
+
+    let channel = channel.unwrap_or_else(|| "Unknown".to_string());
+
+    let mut duration_text: Option<String> = None;
+    let mut is_live = false;
+    if let Some(overlays) = lv
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .and_then(Value::as_array)
+    {
+        for ov in overlays {
+            if let Some(badges) = ov
+                .pointer("/thumbnailBottomOverlayViewModel/badges")
+                .and_then(Value::as_array)
+            {
+                for badge in badges {
+                    if let Some(bvm) = badge.get("thumbnailBadgeViewModel") {
+                        if let Some(style) = bvm.get("badgeStyle").and_then(Value::as_str)
+                            && style.contains("LIVE")
+                        {
+                            is_live = true;
+                        }
+                        if let Some(txt) = bvm.get("text").and_then(Value::as_str) {
+                            let clean = sanitize_text(txt);
+                            if clean.eq_ignore_ascii_case("LIVE") {
+                                is_live = true;
+                            } else if !clean.is_empty() && duration_text.is_none() {
+                                duration_text = Some(clean);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !is_live
+        && duration_text.is_none()
+        && view_text
+            .as_deref()
+            .is_some_and(|v| v.to_ascii_lowercase().contains("watching"))
+    {
+        is_live = true;
+    }
+
+    let duration = if let Some(d) = duration_text {
+        d
+    } else if is_live {
+        "LIVE".to_string()
+    } else {
+        "N/A".to_string()
+    };
+
+    let view_count = view_text.as_deref().and_then(parse_views_text);
+    let views_display = format_views(view_count);
+    let upload_ts = pub_text.as_deref().and_then(parse_published_text_to_ts);
+    let age_display = match pub_text {
+        Some(t) => t,
+        None if is_live => "Live now".to_string(),
+        None => "N/A".to_string(),
+    };
+
+    let thumb_url = lv
+        .pointer("/contentImage/thumbnailViewModel/image/sources")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .map(normalize_thumb_url)
+        .or_else(|| Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")));
+
+    Some(Video {
+        id: id.to_string(),
+        title,
+        channel,
+        duration,
+        is_live,
+        view_count,
+        views_display,
+        age_display,
+        upload_ts,
+        thumb_url,
+        url: format!("https://www.youtube.com/watch?v={id}"),
+        relevance_rank: rank,
+    })
+}
+
+fn parse_playlist_video_renderer(pvr: &Value, rank: usize) -> Option<Video> {
+    let id = pvr.get("videoId")?.as_str()?;
+    if !is_valid_video_id(id) {
+        return None;
+    }
+
+    let raw_title = extract_text(pvr.get("title")?)?;
+    let title = sanitize_text(&raw_title);
+    if title.is_empty() {
+        return None;
+    }
+
+    let raw_channel = pvr
+        .get("shortBylineText")
+        .and_then(extract_text)
+        .or_else(|| pvr.get("longBylineText").and_then(extract_text))
+        .unwrap_or_else(|| "Unknown".to_string());
+    let channel = {
+        let s = sanitize_text(&raw_channel);
+        if s.is_empty() {
+            "Unknown".to_string()
+        } else {
+            s
+        }
+    };
+
+    let length_text = pvr
+        .get("lengthText")
+        .and_then(extract_text)
+        .map(|s| sanitize_text(&s))
+        .filter(|s| !s.is_empty());
+    let length_secs = pvr
+        .get("lengthSeconds")
+        .and_then(json_as_u64)
+        .filter(|&s| s > 0);
+    let is_live = length_text
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("LIVE"));
+
+    let duration = if let Some(len) = length_text {
+        len
+    } else if let Some(secs) = length_secs {
+        format_duration_secs(secs as f64)
+    } else {
+        "N/A".to_string()
+    };
+
+    let mut view_text: Option<String> = None;
+    let mut pub_text: Option<String> = None;
+    if let Some(runs) = pvr.pointer("/videoInfo/runs").and_then(Value::as_array) {
+        for run in runs {
+            if let Some(txt) = run.get("text").and_then(Value::as_str) {
+                let clean = sanitize_text(txt);
+                let lower = clean.to_ascii_lowercase();
+                if view_text.is_none() && (lower.contains("view") || lower.contains("watching")) {
+                    view_text = Some(clean);
+                } else if pub_text.is_none() && parse_published_text_to_ts(&clean).is_some() {
+                    pub_text = Some(clean);
+                }
+            }
+        }
+    }
+
+    let view_count = view_text.as_deref().and_then(parse_views_text);
+    let views_display = format_views(view_count);
+    let upload_ts = pub_text.as_deref().and_then(parse_published_text_to_ts);
+    let age_display = match pub_text {
+        Some(t) => t,
+        None if is_live => "Live now".to_string(),
+        None => "N/A".to_string(),
+    };
+
+    let thumb_url = pvr
+        .pointer("/thumbnail/thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .map(normalize_thumb_url)
+        .or_else(|| Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")));
+
+    Some(Video {
+        id: id.to_string(),
+        title,
+        channel,
+        duration,
+        is_live,
+        view_count,
+        views_display,
+        age_display,
+        upload_ts,
+        thumb_url,
+        url: format!("https://www.youtube.com/watch?v={id}"),
+        relevance_rank: rank,
+    })
+}
+
+/// Fetch a YouTube playlist or channel via `yt-dlp --flat-playlist` (capped to 100 entries for responsiveness).
+pub async fn fetch_playlist_or_channel_ytdlp(
+    url: &str,
+    ytdlp_js_args: &[String],
+    cookie_source: Option<&CookieSource>,
+) -> Result<(Option<String>, Vec<Video>), String> {
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args([
+        "--flat-playlist",
+        "--skip-download",
+        "--dump-single-json",
+        "--playlist-end",
+        "100",
+        "--socket-timeout",
+        "15",
+        "--retries",
+        "2",
+        "--no-warnings",
+        "--quiet",
+        "--extractor-args",
+        "youtubetab:approximate_date",
+    ])
+    .args(ytdlp_js_args);
+    if let Some(src) = cookie_source {
+        cmd.args(src.ytdlp_args());
+    }
+    cmd.arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+
+    if !output.status.success() || output.stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first_err = stderr
+            .lines()
+            .find(|l| l.trim_start().starts_with("ERROR:"))
+            .map(sanitize_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                "Failed to load playlist/channel. Check the URL and your connection.".into()
+            });
+        return Err(first_err);
+    }
+
+    let root: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Failed to parse yt-dlp JSON: {e}"))?;
+
+    let title = root
+        .get("title")
+        .and_then(Value::as_str)
+        .map(sanitize_text)
+        .filter(|s| !s.is_empty());
+
+    let mut videos = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(entries) = root.get("entries").and_then(Value::as_array) {
+        collect_ytdlp_entries(entries, &mut seen, &mut videos, 0);
+    }
+
+    Ok((title, videos))
+}
+
+fn collect_ytdlp_entries(
+    entries: &[Value],
+    seen: &mut HashSet<String>,
+    videos: &mut Vec<Video>,
+    depth: usize,
+) {
+    for entry in entries {
+        if let Some(video) = parse_ytdlp_video_entry(entry, videos.len()) {
+            if seen.insert(video.id.clone()) {
+                videos.push(video);
+            }
+        } else if depth < 1
+            && let Some(nested) = entry.get("entries").and_then(Value::as_array)
+        {
+            collect_ytdlp_entries(nested, seen, videos, depth + 1);
+        }
+    }
+}
+
+fn parse_ytdlp_video_entry(entry: &Value, rank: usize) -> Option<Video> {
+    let id = entry.get("id").and_then(Value::as_str)?;
+    if !is_valid_video_id(id) {
+        return None;
+    }
+    let raw_title = entry.get("title").and_then(Value::as_str)?;
+    let title = sanitize_text(raw_title);
+    if title.is_empty() || title == "[Private video]" || title == "[Deleted video]" {
+        return None;
+    }
+
+    let raw_channel = entry
+        .get("uploader")
+        .and_then(Value::as_str)
+        .or_else(|| entry.get("channel").and_then(Value::as_str))
+        .unwrap_or("Unknown");
+    let channel = {
+        let s = sanitize_text(raw_channel);
+        if s.is_empty() {
+            "Unknown".to_string()
+        } else {
+            s
+        }
+    };
+
+    let is_live = entry
+        .get("live_status")
+        .and_then(Value::as_str)
+        .map(|s| s == "is_live")
+        .unwrap_or(false);
+
+    let duration = if let Some(ds) = entry.get("duration_string").and_then(Value::as_str) {
+        sanitize_text(ds)
+    } else if let Some(d) = entry.get("duration").and_then(Value::as_f64) {
+        format_duration_secs(d)
+    } else if is_live {
+        "LIVE".to_string()
+    } else {
+        "N/A".to_string()
+    };
+
+    let view_count = entry.get("view_count").and_then(Value::as_u64);
+    let views_display = format_views(view_count);
+
+    let upload_ts = entry
+        .get("timestamp")
+        .and_then(Value::as_f64)
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| t.floor() as i64)
+        .or_else(|| {
+            entry
+                .get("release_timestamp")
+                .and_then(Value::as_f64)
+                .filter(|t| t.is_finite() && *t > 0.0)
+                .map(|t| t.floor() as i64)
+        })
+        .or_else(|| {
+            entry
+                .get("upload_date")
+                .and_then(Value::as_str)
+                .and_then(parse_yyyymmdd_to_ts)
+        });
+
+    let age_display = if is_live && upload_ts.is_none() {
+        "Live now".to_string()
+    } else {
+        format_age_from_ts(upload_ts)
+    };
+
+    let thumb_url = entry
+        .get("thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .or_else(|| entry.get("thumbnail").and_then(Value::as_str))
+        .map(normalize_thumb_url);
+
+    Some(Video {
+        id: id.to_string(),
+        title,
+        channel,
+        duration,
+        is_live,
+        view_count,
+        views_display,
+        age_display,
+        upload_ts,
+        thumb_url,
+        url: format!("https://www.youtube.com/watch?v={id}"),
+        relevance_rank: rank,
+    })
+}
+
 /// Automatic fallback search using `yt-dlp` (parsed natively in Rust without `jq`/`date`/`awk`).
 pub async fn search_ytdlp(query: &str, ytdlp_js_args: &[String]) -> Result<Vec<Video>, String> {
     let mut cmd = Command::new("yt-dlp");
@@ -361,109 +1510,7 @@ pub async fn search_ytdlp(query: &str, ytdlp_js_args: &[String]) -> Result<Vec<V
 
     let mut videos = Vec::with_capacity(entries.len());
     let mut seen = HashSet::new();
-
-    for entry in entries {
-        let Some(id) = entry.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if !is_valid_video_id(id) || !seen.insert(id.to_string()) {
-            continue;
-        }
-        let Some(raw_title) = entry.get("title").and_then(Value::as_str) else {
-            continue;
-        };
-        let title = sanitize_text(raw_title);
-        if title.is_empty() {
-            continue;
-        }
-
-        let raw_channel = entry
-            .get("uploader")
-            .and_then(Value::as_str)
-            .or_else(|| entry.get("channel").and_then(Value::as_str))
-            .unwrap_or("Unknown");
-        let channel = {
-            let s = sanitize_text(raw_channel);
-            if s.is_empty() {
-                "Unknown".to_string()
-            } else {
-                s
-            }
-        };
-
-        let is_live = entry
-            .get("live_status")
-            .and_then(Value::as_str)
-            .map(|s| s == "is_live")
-            .unwrap_or(false);
-
-        let duration = if let Some(ds) = entry.get("duration_string").and_then(Value::as_str) {
-            sanitize_text(ds)
-        } else if let Some(d) = entry.get("duration").and_then(Value::as_f64) {
-            format_duration_secs(d)
-        } else if is_live {
-            "LIVE".to_string()
-        } else {
-            "N/A".to_string()
-        };
-
-        let view_count = entry.get("view_count").and_then(Value::as_u64);
-        let views_display = format_views(view_count);
-
-        let upload_ts = entry
-            .get("timestamp")
-            .and_then(Value::as_f64)
-            .filter(|t| t.is_finite() && *t > 0.0)
-            .map(|t| t.floor() as i64)
-            .or_else(|| {
-                entry
-                    .get("release_timestamp")
-                    .and_then(Value::as_f64)
-                    .filter(|t| t.is_finite() && *t > 0.0)
-                    .map(|t| t.floor() as i64)
-            })
-            .or_else(|| {
-                entry
-                    .get("upload_date")
-                    .and_then(Value::as_str)
-                    .and_then(parse_yyyymmdd_to_ts)
-            });
-
-        let age_display = if is_live && upload_ts.is_none() {
-            "Live now".to_string()
-        } else {
-            format_age_from_ts(upload_ts)
-        };
-
-        let thumb_url = entry
-            .get("thumbnails")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.last())
-            .and_then(|t| t.get("url"))
-            .and_then(Value::as_str)
-            .map(|u| {
-                if u.starts_with("//") {
-                    format!("https:{u}")
-                } else {
-                    u.to_string()
-                }
-            });
-
-        videos.push(Video {
-            id: id.to_string(),
-            title,
-            channel,
-            duration,
-            is_live,
-            view_count,
-            views_display,
-            age_display,
-            upload_ts,
-            thumb_url,
-            url: format!("https://www.youtube.com/watch?v={id}"),
-            relevance_rank: videos.len(),
-        });
-    }
+    collect_ytdlp_entries(entries, &mut seen, &mut videos, 0);
 
     Ok(videos)
 }
@@ -1124,5 +2171,248 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
         assert_eq!(remaining, vec!["keep_me.txt"]);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_parse_youtube_input_variants() {
+        // Direct videos
+        assert_eq!(
+            parse_youtube_input("https://www.youtube.com/watch?v=5C_HPTJg5ek"),
+            Some(YouTubeTarget::Video {
+                video_id: "5C_HPTJg5ek".into(),
+                start_secs: None,
+            })
+        );
+        assert_eq!(
+            parse_youtube_input("https://youtu.be/5C_HPTJg5ek?t=1m30s&si=abc"),
+            Some(YouTubeTarget::Video {
+                video_id: "5C_HPTJg5ek".into(),
+                start_secs: Some(90),
+            })
+        );
+        assert_eq!(
+            parse_youtube_input("m.youtube.com/watch?v=5C_HPTJg5ek&t=45"),
+            Some(YouTubeTarget::Video {
+                video_id: "5C_HPTJg5ek".into(),
+                start_secs: Some(45),
+            })
+        );
+        assert_eq!(
+            parse_youtube_input("https://www.youtube.com/shorts/5C_HPTJg5ek"),
+            Some(YouTubeTarget::Video {
+                video_id: "5C_HPTJg5ek".into(),
+                start_secs: None,
+            })
+        );
+        assert_eq!(
+            parse_youtube_input("https://www.youtube.com/live/5C_HPTJg5ek#t=2h1m5s"),
+            Some(YouTubeTarget::Video {
+                video_id: "5C_HPTJg5ek".into(),
+                start_secs: Some(7265),
+            })
+        );
+        // Ephemeral auto-mix RD list on watch URL prefers single video
+        assert_eq!(
+            parse_youtube_input("https://www.youtube.com/watch?v=5C_HPTJg5ek&list=RD5C_HPTJg5ek"),
+            Some(YouTubeTarget::Video {
+                video_id: "5C_HPTJg5ek".into(),
+                start_secs: None,
+            })
+        );
+
+        // Playlists (standalone and watch+list with focus video)
+        assert_eq!(
+            parse_youtube_input(
+                "https://www.youtube.com/playlist?list=PL0vfts4VzfNiI1BsIK5u7LpPaIDKMJIDN"
+            ),
+            Some(YouTubeTarget::Playlist {
+                list_id: "PL0vfts4VzfNiI1BsIK5u7LpPaIDKMJIDN".into(),
+                focus_video_id: None,
+                start_secs: None,
+            })
+        );
+        assert_eq!(
+            parse_youtube_input(
+                "<https://www.youtube.com/watch?v=5C_HPTJg5ek&list=PL0vfts4VzfNiI1BsIK5u7LpPaIDKMJIDN&t=12s>"
+            ),
+            Some(YouTubeTarget::Playlist {
+                list_id: "PL0vfts4VzfNiI1BsIK5u7LpPaIDKMJIDN".into(),
+                focus_video_id: Some("5C_HPTJg5ek".into()),
+                start_secs: Some(12),
+            })
+        );
+
+        // Channels
+        assert_eq!(
+            parse_youtube_input("https://www.youtube.com/@Fireship"),
+            Some(YouTubeTarget::Channel {
+                url: "https://www.youtube.com/@Fireship/videos".into(),
+                label: "@Fireship".into(),
+            })
+        );
+        assert_eq!(
+            parse_youtube_input("https://www.youtube.com/@Fireship/streams"),
+            Some(YouTubeTarget::Channel {
+                url: "https://www.youtube.com/@Fireship/streams".into(),
+                label: "@Fireship".into(),
+            })
+        );
+
+        // Normal search queries & non-YouTube URLs MUST return None
+        assert_eq!(parse_youtube_input("rust programming tutorial"), None);
+        assert_eq!(parse_youtube_input("youtube.com"), None);
+        assert_eq!(
+            parse_youtube_input("https://example.com/watch?v=5C_HPTJg5ek"),
+            None
+        );
+        assert_eq!(parse_youtube_input("https://youtu.be/too_short"), None);
+    }
+
+    #[test]
+    fn test_parse_youtube_timestamp() {
+        assert_eq!(parse_youtube_timestamp("90"), Some(90));
+        assert_eq!(parse_youtube_timestamp("90s"), Some(90));
+        assert_eq!(parse_youtube_timestamp("1m30s"), Some(90));
+        assert_eq!(parse_youtube_timestamp("1h2m3s"), Some(3723));
+        assert_eq!(parse_youtube_timestamp("0"), None);
+        assert_eq!(parse_youtube_timestamp("abc"), None);
+    }
+
+    #[test]
+    fn test_parse_innertube_player_and_playlist_schemas() {
+        // Past livestream VOD has isLiveContent=true + isLive=false + positive lengthSeconds -> NOT live
+        let player_json = json!({
+            "videoDetails": {
+                "videoId": "3LJqIE4dQdk",
+                "title": "Past Stream VOD",
+                "author": "Streamer",
+                "lengthSeconds": "22455",
+                "viewCount": "704000",
+                "isLiveContent": true,
+                "isLive": false,
+                "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/3LJqIE4dQdk/hqdefault.jpg" }] }
+            },
+            "microformat": {
+                "playerMicroformatRenderer": {
+                    "publishDate": "2025-11-20T08:00:00-08:00"
+                }
+            }
+        });
+        let vid = parse_innertube_player_video(&player_json, "3LJqIE4dQdk").unwrap();
+        assert_eq!(vid.title, "Past Stream VOD");
+        assert!(!vid.is_live);
+        assert_eq!(vid.duration, "6:14:15");
+        assert_eq!(vid.views_display, "704.0K");
+        assert!(vid.upload_ts.is_some());
+
+        // Playlist with lockupViewModel + continuationItemViewModel
+        let pl_json = json!({
+            "metadata": { "playlistMetadataRenderer": { "title": "100 Seconds of Code" } },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "itemSectionRenderer": {
+                                            "contents": [
+                                                {
+                                                    "lockupViewModel": {
+                                                        "contentId": "DC471a9qrU4",
+                                                        "metadata": {
+                                                            "lockupMetadataViewModel": {
+                                                                "title": { "content": "Array Map in 100 Seconds" },
+                                                                "metadata": {
+                                                                    "contentMetadataViewModel": {
+                                                                        "metadataRows": [
+                                                                            { "metadataParts": [{ "text": { "content": "Fireship" } }] },
+                                                                            { "metadataParts": [
+                                                                                { "text": { "content": "441K views" } },
+                                                                                { "text": { "content": "6 years ago" } }
+                                                                            ]}
+                                                                        ]
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                                        "contentImage": {
+                                                            "thumbnailViewModel": {
+                                                                "image": { "sources": [{ "url": "https://i.ytimg.com/vi/DC471a9qrU4/hqdefault.jpg" }] },
+                                                                "overlays": [{
+                                                                    "thumbnailBottomOverlayViewModel": {
+                                                                        "badges": [{
+                                                                            "thumbnailBadgeViewModel": { "text": "1:41", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT" }
+                                                                        }]
+                                                                    }
+                                                                }]
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "continuationItemViewModel": {
+                                                        "continuationCommand": {
+                                                            "innertubeCommand": {
+                                                                "continuationCommand": { "token": "NEXT_TOK_123" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let page = parse_innertube_playlist_response(&pl_json, false, 0).unwrap();
+        assert_eq!(page.title.as_deref(), Some("100 Seconds of Code"));
+        assert_eq!(page.videos.len(), 1);
+        assert_eq!(page.videos[0].id, "DC471a9qrU4");
+        assert_eq!(page.videos[0].channel, "Fireship");
+        assert_eq!(page.videos[0].duration, "1:41");
+        assert_eq!(page.videos[0].views_display, "441.0K");
+        assert_eq!(page.continuation.as_deref(), Some("NEXT_TOK_123"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live internet access"]
+    async fn test_live_direct_video_and_playlist_fetch() {
+        let client = build_http_client();
+        let v = fetch_single_video(&client, "5C_HPTJg5ek", false, &[], None)
+            .await
+            .expect("single video should load");
+        println!("Direct video: {} ({}, {})", v.title, v.duration, v.channel);
+        assert_eq!(v.id, "5C_HPTJg5ek");
+        assert!(v.title.contains("Rust"));
+
+        let p = fetch_playlist_innertube_page(
+            &client,
+            Some("PL0vfts4VzfNiI1BsIK5u7LpPaIDKMJIDN"),
+            None,
+            0,
+        )
+        .await
+        .expect("playlist should load");
+        println!(
+            "Playlist {:?}: page 1 = {} videos, continuation = {}",
+            p.title,
+            p.videos.len(),
+            p.continuation.is_some()
+        );
+        assert!(!p.videos.is_empty());
+        assert_eq!(p.title.as_deref(), Some("100 Seconds of Code"));
+
+        if let Some(tok) = p.continuation.as_deref() {
+            let p2 = fetch_playlist_innertube_page(&client, None, Some(tok), p.videos.len())
+                .await
+                .expect("playlist page 2 should load");
+            println!("Playlist page 2 = +{} videos", p2.videos.len());
+            assert!(!p2.videos.is_empty());
+        }
     }
 }

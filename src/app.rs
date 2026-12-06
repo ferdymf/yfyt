@@ -22,11 +22,13 @@ use crate::cookies::{
     summarize_auth_error, summarize_cookie_read_error,
 };
 use crate::history::SearchHistory;
-use crate::models::{DownloadStage, FormatOption, SortMode, Video};
+use crate::models::{DownloadStage, FormatOption, SortMode, Video, format_duration_secs};
 use crate::ui::RenderAreas;
+use crate::watch_history::WatchHistory;
 use crate::youtube::{
-    DownloadEvent, DownloadKind, FormatFetchResult, fetch_formats, probe_auth_required,
-    run_download, search_innertube_page, search_ytdlp,
+    DownloadEvent, DownloadKind, FormatFetchResult, YouTubeTarget, fetch_formats,
+    fetch_playlist_innertube_page, fetch_playlist_or_channel_ytdlp, fetch_single_video,
+    parse_youtube_input, probe_auth_required, run_download, search_innertube_page, search_ytdlp,
 };
 
 pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -36,6 +38,21 @@ const DOUBLE_CLICK_MS: u64 = 400;
 pub enum Screen {
     Search,
     Browse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowseSource {
+    Search(String),
+    DirectVideo(String),
+    Playlist(String),
+    Channel(String),
+    WatchHistory,
+}
+
+#[derive(Debug, Clone)]
+pub enum Continuation {
+    Search { query: String, token: String },
+    Browse { token: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +84,9 @@ pub enum Modal {
         loading: bool,
         loading_msg: String,
         used_cookies: Option<CookieSource>,
+        resume_secs: Option<f64>,
+        resume_enabled: bool,
+        from_url_timestamp: bool,
         options: Vec<FormatOption>,
         selected: usize,
         task: Option<JoinHandle<()>>,
@@ -94,6 +114,12 @@ pub enum Modal {
     ConfirmClearHistory {
         count: usize,
     },
+    ConfirmClearWatchHistory {
+        count: usize,
+    },
+    Help {
+        scroll: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,21 +146,44 @@ pub struct FilteredEntry {
 
 #[derive(Debug, Clone)]
 pub struct PlaybackRequest {
-    pub video_id: String,
-    pub url: String,
+    pub video: Video,
     pub audio_only: bool,
     pub format: Option<String>,
     pub format_label: Option<String>,
     pub cookie_source: Option<CookieSource>,
+    pub start_secs: Option<f64>,
+    pub from_url_timestamp: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlaybackOutcome {
+    pub exit_code: Option<i32>,
+    pub position_secs: Option<f64>,
+    pub duration_secs: Option<f64>,
+    pub eof: bool,
+    pub played: bool,
 }
 
 pub enum AppMessage {
     SearchPageLoaded {
         search_id: u64,
         videos: Vec<Video>,
-        continuation: Option<String>,
+        continuation: Option<Continuation>,
         is_first_page: bool,
         more_auto_pages: bool,
+    },
+    DirectVideoLoaded {
+        search_id: u64,
+        video: Box<Video>,
+        start_secs: Option<u64>,
+    },
+    PlaylistLoaded {
+        search_id: u64,
+        source: BrowseSource,
+        videos: Vec<Video>,
+        continuation: Option<Continuation>,
+        focus_video_id: Option<String>,
+        start_secs: Option<u64>,
     },
     SearchFailed {
         search_id: u64,
@@ -163,7 +212,7 @@ pub enum AppMessage {
         tried_cookies: Option<CookieSource>,
     },
     PlaybackAuthProbe {
-        req: PlaybackRequest,
+        req: Box<PlaybackRequest>,
         reason: Option<String>,
     },
     Download {
@@ -185,6 +234,7 @@ pub struct App {
 
     // Search screen state
     pub history: SearchHistory,
+    pub watch_history: WatchHistory,
     pub search_input: String,
     pub search_cursor: usize, // char index
     pub hist_idx: Option<usize>,
@@ -192,16 +242,18 @@ pub struct App {
     pub hist_viewport_height: usize,
     pub saved_draft: String,
     pub is_searching: bool,
+    pub loading_label: String,
     pub search_error: Option<String>,
 
     // Browse state
+    pub browse_source: BrowseSource,
     pub active_query: String,
     pub search_id: u64,
     pub download_id: u64,
     pub search_task: Option<JoinHandle<()>>,
     pub load_more_task: Option<JoinHandle<()>>,
     pub is_loading_more: bool,
-    pub continuation: Option<String>,
+    pub continuation: Option<Continuation>,
     pub videos: Vec<Video>,
     pub sort_mode: SortMode,
     pub filter_input: String,
@@ -210,6 +262,8 @@ pub struct App {
     pub scroll_offset: usize,
     pub list_viewport_height: usize,
     pub preview_thumb_size: Size,
+    pub help_max_scroll: usize,
+    pub url_start_override: Option<(String, u64)>,
     matcher: Matcher,
 
     // Mouse double-click tracking
@@ -244,6 +298,7 @@ impl App {
         tx: mpsc::UnboundedSender<AppMessage>,
     ) -> Self {
         let history = SearchHistory::load(config.history_file.clone());
+        let watch_history = WatchHistory::load(config.watch_history_file.clone());
         let saved_cookie_source = if config.cookies_disabled {
             None
         } else {
@@ -270,6 +325,7 @@ impl App {
             should_quit: false,
             pending_playback: None,
             history,
+            watch_history,
             search_input: String::new(),
             search_cursor: 0,
             hist_idx: None,
@@ -277,7 +333,9 @@ impl App {
             hist_viewport_height: 12,
             saved_draft: String::new(),
             is_searching: false,
+            loading_label: String::new(),
             search_error: None,
+            browse_source: BrowseSource::Search(String::new()),
             active_query: String::new(),
             search_id: 0,
             download_id: 0,
@@ -293,6 +351,8 @@ impl App {
             scroll_offset: 0,
             list_viewport_height: 20,
             preview_thumb_size: Size::new(40, 18),
+            help_max_scroll: 0,
+            url_start_override: None,
             matcher: Matcher::new(NucleoConfig::DEFAULT),
             last_browse_click: None,
             last_history_click: None,
@@ -315,6 +375,8 @@ impl App {
             app.search_input = q.clone();
             app.search_cursor = q.chars().count();
             app.start_search(q);
+        } else if app.config.start_in_history {
+            app.open_watch_history();
         }
 
         app
@@ -378,11 +440,137 @@ impl App {
         None
     }
 
-    /// Called right after `mpv` exits. If direct playback (e.g. `--audio` mode) failed with
-    /// exit code 2 without cookies, asynchronously probes whether the failure was due to
-    /// YouTube age-restriction / sign-in requirements so we can prompt or auto-retry cleanly.
-    pub fn on_mpv_exit(&mut self, req: PlaybackRequest, exit_code: Option<i32>) {
-        if exit_code != Some(2) {
+    /// Resolve start position (in seconds) for a video playback.
+    /// Priority: explicit URL `&t=` timestamp > saved Watch History resume position (if enabled).
+    /// Returns `(start_secs, from_url_timestamp)`.
+    pub fn resolve_start_secs(
+        &mut self,
+        video: &Video,
+        consume_override: bool,
+    ) -> (Option<f64>, bool) {
+        if video.is_live {
+            if consume_override
+                && self
+                    .url_start_override
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &video.id)
+            {
+                self.url_start_override = None;
+            }
+            return (None, false);
+        }
+        if let Some((ref id, secs)) = self.url_start_override
+            && id == &video.id
+        {
+            if consume_override {
+                self.url_start_override = None;
+            }
+            return (Some(secs as f64), true);
+        }
+        if self.config.resume {
+            return (self.watch_history.resume_position(&video.id), false);
+        }
+        (None, false)
+    }
+
+    pub fn open_watch_history(&mut self) {
+        if let Some(handle) = self.search_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.load_more_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.probe_task.take() {
+            handle.abort();
+        }
+        self.is_searching = false;
+        self.is_loading_more = false;
+        self.continuation = None;
+        self.search_error = None;
+        self.url_start_override = None;
+
+        if self.watch_history.is_empty() {
+            self.set_toast(
+                ToastKind::Info,
+                "Watch history is empty — play a video first.",
+                3,
+            );
+            return;
+        }
+
+        self.browse_source = BrowseSource::WatchHistory;
+        self.active_query = "Watch History".to_string();
+        self.sort_mode = SortMode::Relevance; // Preserves MRU watch order
+        self.filter_input.clear();
+        self.hist_idx = None;
+        self.hist_scroll_offset = 0;
+        self.saved_draft.clear();
+        self.videos = self.watch_history.to_videos();
+        self.selected = 0;
+        self.scroll_offset = 0;
+        self.screen = Screen::Browse;
+        self.rebuild_filtered(None);
+        self.thumbs_dirty = true;
+    }
+
+    fn delete_selected_watch_history(&mut self) {
+        if self.browse_source != BrowseSource::WatchHistory {
+            return;
+        }
+        let Some(video) = self.selected_video().cloned() else {
+            return;
+        };
+        let prev_sel = self.selected;
+        if self.watch_history.remove(&video.id) {
+            self.videos = self.watch_history.to_videos();
+            if self.videos.is_empty() {
+                self.filtered.clear();
+                self.selected = 0;
+                self.scroll_offset = 0;
+                self.browse_source = BrowseSource::Search(String::new());
+                self.open_search_screen();
+                self.set_toast(ToastKind::Ok, "Removed last watch history entry.", 2);
+            } else {
+                self.rebuild_filtered(None);
+                self.selected = prev_sel.min(self.filtered.len().saturating_sub(1));
+                self.adjust_scroll();
+                self.thumbs_dirty = true;
+                self.set_toast(
+                    ToastKind::Ok,
+                    format!("Removed \"{}\" from watch history.", video.title),
+                    2,
+                );
+            }
+        }
+    }
+
+    /// Called right after `mpv` exits. Records Watch History & resume progress whenever playback
+    /// actually occurred, and probes for YouTube age-restriction / sign-in requirements on exit code 2.
+    pub fn on_mpv_exit(&mut self, req: PlaybackRequest, outcome: PlaybackOutcome) {
+        if outcome.played || outcome.exit_code == Some(0) {
+            self.watch_history.record_playback(
+                &req.video,
+                outcome.position_secs,
+                outcome.duration_secs,
+                outcome.eof,
+            );
+            if self.browse_source == BrowseSource::WatchHistory {
+                self.videos = self.watch_history.to_videos();
+                self.rebuild_filtered(Some(&req.video.id));
+                self.thumbs_dirty = true;
+            }
+            if let Some(pos) = self.watch_history.resume_position(&req.video.id) {
+                self.set_toast(
+                    ToastKind::Info,
+                    format!("Saved progress at {}", format_duration_secs(pos)),
+                    2,
+                );
+            } else if outcome.eof && !req.video.is_live {
+                self.set_toast(ToastKind::Ok, "Marked as watched.", 2);
+            }
+        }
+
+        if outcome.exit_code != Some(2) || outcome.played {
             return;
         }
         if req.cookie_source.is_some() {
@@ -404,12 +592,15 @@ impl App {
             "Playback failed — checking if video requires sign-in...",
             4,
         );
-        let url = req.url.clone();
+        let url = req.video.url.clone();
         let js_args = self.config.ytdlp_js_args.clone();
         let tx = self.tx.clone();
         self.probe_task = Some(tokio::spawn(async move {
             let reason = probe_auth_required(&url, &js_args).await;
-            let _ = tx.send(AppMessage::PlaybackAuthProbe { req, reason });
+            let _ = tx.send(AppMessage::PlaybackAuthProbe {
+                req: Box::new(req),
+                reason,
+            });
         }));
     }
 
@@ -534,6 +725,7 @@ impl App {
         self.is_loading_more = false;
         self.search_error = None;
         self.continuation = None;
+        self.url_start_override = None;
         self.filter_input.clear();
         self.hist_idx = None;
         self.hist_scroll_offset = 0;
@@ -550,6 +742,148 @@ impl App {
         let tx = self.tx.clone();
         let force_ytdlp = self.config.force_ytdlp_search;
         let js_args = self.config.ytdlp_js_args.clone();
+        let explicit_cookies = self.effective_smart_cookie();
+
+        if let Some(target) = parse_youtube_input(&trimmed) {
+            match target {
+                YouTubeTarget::Video {
+                    video_id,
+                    start_secs,
+                } => {
+                    self.loading_label = "Loading video...".to_string();
+                    self.search_task = Some(tokio::spawn(async move {
+                        match fetch_single_video(
+                            &client,
+                            &video_id,
+                            force_ytdlp,
+                            &js_args,
+                            explicit_cookies.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(video) => {
+                                let _ = tx.send(AppMessage::DirectVideoLoaded {
+                                    search_id: sid,
+                                    video: Box::new(video),
+                                    start_secs,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppMessage::SearchFailed {
+                                    search_id: sid,
+                                    error: err,
+                                });
+                            }
+                        }
+                    }));
+                    return;
+                }
+                YouTubeTarget::Playlist {
+                    list_id,
+                    focus_video_id,
+                    start_secs,
+                } => {
+                    self.loading_label = "Loading playlist...".to_string();
+                    let playlist_url = format!("https://www.youtube.com/playlist?list={list_id}");
+                    self.search_task = Some(tokio::spawn(async move {
+                        if !force_ytdlp
+                            && let Ok(page) =
+                                fetch_playlist_innertube_page(&client, Some(&list_id), None, 0)
+                                    .await
+                            && !page.videos.is_empty()
+                        {
+                            let title = page.title.unwrap_or_else(|| list_id.clone());
+                            let cont = page
+                                .continuation
+                                .map(|token| Continuation::Browse { token });
+                            let _ = tx.send(AppMessage::PlaylistLoaded {
+                                search_id: sid,
+                                source: BrowseSource::Playlist(title),
+                                videos: page.videos,
+                                continuation: cont,
+                                focus_video_id,
+                                start_secs,
+                            });
+                            return;
+                        }
+
+                        match fetch_playlist_or_channel_ytdlp(
+                            &playlist_url,
+                            &js_args,
+                            explicit_cookies.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok((title, videos)) if !videos.is_empty() => {
+                                let _ = tx.send(AppMessage::PlaylistLoaded {
+                                    search_id: sid,
+                                    source: BrowseSource::Playlist(
+                                        title.unwrap_or_else(|| list_id.clone()),
+                                    ),
+                                    videos,
+                                    continuation: None,
+                                    focus_video_id,
+                                    start_secs,
+                                });
+                            }
+                            Ok(_) => {
+                                let _ = tx.send(AppMessage::SearchFailed {
+                                    search_id: sid,
+                                    error: "Playlist is empty or private.".into(),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppMessage::SearchFailed {
+                                    search_id: sid,
+                                    error: err,
+                                });
+                            }
+                        }
+                    }));
+                    return;
+                }
+                YouTubeTarget::Channel { url, label } => {
+                    self.loading_label = format!("Loading channel {label}...");
+                    self.search_task = Some(tokio::spawn(async move {
+                        match fetch_playlist_or_channel_ytdlp(
+                            &url,
+                            &js_args,
+                            explicit_cookies.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok((title, videos)) if !videos.is_empty() => {
+                                let _ = tx.send(AppMessage::PlaylistLoaded {
+                                    search_id: sid,
+                                    source: BrowseSource::Channel(title.unwrap_or(label)),
+                                    videos,
+                                    continuation: None,
+                                    focus_video_id: None,
+                                    start_secs: None,
+                                });
+                            }
+                            Ok(_) => {
+                                let _ = tx.send(AppMessage::SearchFailed {
+                                    search_id: sid,
+                                    error: format!("No videos found for {label}."),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppMessage::SearchFailed {
+                                    search_id: sid,
+                                    error: err,
+                                });
+                            }
+                        }
+                    }));
+                    return;
+                }
+            }
+        }
+
+        self.browse_source = BrowseSource::Search(trimmed.clone());
+        self.sort_mode = self.config.default_sort;
+        self.loading_label = format!("Searching \"{trimmed}\"...");
 
         self.search_task = Some(tokio::spawn(async move {
             if !force_ytdlp {
@@ -565,10 +899,14 @@ impl App {
                         let mut rank_offset = page1.videos.len();
                         let mut next_tok = page1.continuation.clone();
                         let has_more = next_tok.is_some();
+                        let cont1 = page1.continuation.map(|token| Continuation::Search {
+                            query: trimmed.clone(),
+                            token,
+                        });
                         let _ = tx.send(AppMessage::SearchPageLoaded {
                             search_id: sid,
                             videos: page1.videos,
-                            continuation: page1.continuation,
+                            continuation: cont1,
                             is_first_page: true,
                             more_auto_pages: has_more,
                         });
@@ -585,10 +923,15 @@ impl App {
                                     rank_offset += page.videos.len();
                                     next_tok = page.continuation.clone();
                                     let still_more = page_idx == 0 && next_tok.is_some();
+                                    let cont_next =
+                                        page.continuation.map(|token| Continuation::Search {
+                                            query: trimmed.clone(),
+                                            token,
+                                        });
                                     let _ = tx.send(AppMessage::SearchPageLoaded {
                                         search_id: sid,
                                         videos: page.videos,
-                                        continuation: page.continuation,
+                                        continuation: cont_next,
                                         is_first_page: false,
                                         more_auto_pages: still_more,
                                     });
@@ -637,7 +980,7 @@ impl App {
         if self.is_loading_more || self.is_searching {
             return;
         }
-        let Some(token) = self.continuation.clone() else {
+        let Some(cont) = self.continuation.clone() else {
             if manual {
                 self.set_toast(ToastKind::Info, "No more results to load.", 2);
             }
@@ -650,37 +993,77 @@ impl App {
 
         self.is_loading_more = true;
         let sid = self.search_id;
-        let query = self.active_query.clone();
         let rank_offset = self.videos.len();
         let client = self.http_client.clone();
         let tx = self.tx.clone();
 
         self.load_more_task = Some(tokio::spawn(async move {
-            match search_innertube_page(&client, &query, Some(&token), rank_offset).await {
-                Ok(page) if !page.videos.is_empty() => {
-                    let _ = tx.send(AppMessage::SearchPageLoaded {
-                        search_id: sid,
-                        videos: page.videos,
-                        continuation: page.continuation,
-                        is_first_page: false,
-                        more_auto_pages: false,
-                    });
+            match cont {
+                Continuation::Search { query, token } => {
+                    match search_innertube_page(&client, &query, Some(&token), rank_offset).await {
+                        Ok(page) if !page.videos.is_empty() => {
+                            let next = page
+                                .continuation
+                                .map(|tok| Continuation::Search { query, token: tok });
+                            let _ = tx.send(AppMessage::SearchPageLoaded {
+                                search_id: sid,
+                                videos: page.videos,
+                                continuation: next,
+                                is_first_page: false,
+                                more_auto_pages: false,
+                            });
+                        }
+                        Ok(_) => {
+                            let _ = tx.send(AppMessage::LoadMoreEnded {
+                                search_id: sid,
+                                exhausted: true,
+                                error: None,
+                                manual,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(AppMessage::LoadMoreEnded {
+                                search_id: sid,
+                                exhausted: false,
+                                error: Some(err),
+                                manual,
+                            });
+                        }
+                    }
                 }
-                Ok(_) => {
-                    let _ = tx.send(AppMessage::LoadMoreEnded {
-                        search_id: sid,
-                        exhausted: true,
-                        error: None,
-                        manual,
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.send(AppMessage::LoadMoreEnded {
-                        search_id: sid,
-                        exhausted: false,
-                        error: Some(err),
-                        manual,
-                    });
+                Continuation::Browse { token } => {
+                    match fetch_playlist_innertube_page(&client, None, Some(&token), rank_offset)
+                        .await
+                    {
+                        Ok(page) if !page.videos.is_empty() => {
+                            let next = page
+                                .continuation
+                                .map(|tok| Continuation::Browse { token: tok });
+                            let _ = tx.send(AppMessage::SearchPageLoaded {
+                                search_id: sid,
+                                videos: page.videos,
+                                continuation: next,
+                                is_first_page: false,
+                                more_auto_pages: false,
+                            });
+                        }
+                        Ok(_) => {
+                            let _ = tx.send(AppMessage::LoadMoreEnded {
+                                search_id: sid,
+                                exhausted: true,
+                                error: None,
+                                manual,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(AppMessage::LoadMoreEnded {
+                                search_id: sid,
+                                exhausted: false,
+                                error: Some(err),
+                                manual,
+                            });
+                        }
+                    }
                 }
             }
         }));
@@ -722,6 +1105,65 @@ impl App {
                     self.rebuild_filtered(keep_id.as_deref());
                     self.thumbs_dirty = true;
                 }
+            }
+            AppMessage::DirectVideoLoaded {
+                search_id,
+                video,
+                start_secs,
+            } => {
+                if search_id != self.search_id {
+                    return;
+                }
+                let video = *video;
+                self.is_searching = false;
+                self.is_loading_more = false;
+                self.continuation = None;
+                self.browse_source = BrowseSource::DirectVideo(video.title.clone());
+                self.active_query = video.title.clone();
+                self.sort_mode = SortMode::Relevance;
+                if let Some(secs) = start_secs {
+                    self.url_start_override = Some((video.id.clone(), secs));
+                }
+                self.videos = vec![video];
+                self.selected = 0;
+                self.scroll_offset = 0;
+                self.screen = Screen::Browse;
+                self.rebuild_filtered(None);
+                self.thumbs_dirty = true;
+                self.trigger_primary_action();
+            }
+            AppMessage::PlaylistLoaded {
+                search_id,
+                source,
+                videos,
+                continuation,
+                focus_video_id,
+                start_secs,
+            } => {
+                if search_id != self.search_id {
+                    return;
+                }
+                self.is_searching = false;
+                self.is_loading_more = false;
+                self.active_query = match &source {
+                    BrowseSource::Playlist(title)
+                    | BrowseSource::Channel(title)
+                    | BrowseSource::Search(title)
+                    | BrowseSource::DirectVideo(title) => title.clone(),
+                    BrowseSource::WatchHistory => "Watch History".to_string(),
+                };
+                self.browse_source = source;
+                self.sort_mode = SortMode::Relevance; // Preserve playlist / channel order by default
+                self.videos = videos;
+                self.continuation = continuation;
+                if let (Some(fid), Some(secs)) = (&focus_video_id, start_secs) {
+                    self.url_start_override = Some((fid.clone(), secs));
+                }
+                self.selected = 0;
+                self.scroll_offset = 0;
+                self.screen = Screen::Browse;
+                self.rebuild_filtered(focus_video_id.as_deref());
+                self.thumbs_dirty = true;
             }
             AppMessage::SearchAutoDone { search_id } => {
                 if search_id == self.search_id {
@@ -892,7 +1334,8 @@ impl App {
                     }
                 }
             }
-            AppMessage::PlaybackAuthProbe { mut req, reason } => {
+            AppMessage::PlaybackAuthProbe { req, reason } => {
+                let mut req = *req;
                 self.probe_task = None;
                 // Never hijack an active modal or Search screen if user already moved on
                 if self.modal.is_some() || self.screen != Screen::Browse {
@@ -906,7 +1349,7 @@ impl App {
                     );
                     return;
                 };
-                self.auth_required_videos.insert(req.video_id.clone());
+                self.auth_required_videos.insert(req.video.id.clone());
                 if self.config.cookies_disabled {
                     self.set_toast(
                         ToastKind::Err,
@@ -1324,9 +1767,21 @@ impl App {
         }
     }
 
+    pub fn sort_label(&self) -> &'static str {
+        match self.sort_mode {
+            SortMode::Relevance => match &self.browse_source {
+                BrowseSource::Playlist(_) => "Order",
+                BrowseSource::Channel(_) => "Order",
+                BrowseSource::WatchHistory => "Recent",
+                BrowseSource::Search(_) | BrowseSource::DirectVideo(_) => "Relevance",
+            },
+            other => other.label(),
+        }
+    }
+
     /// Returns `true` only if UI state changed (avoids redrawing on MouseMoved!).
     pub fn handle_mouse(&mut self, mouse: MouseEvent, areas: &RenderAreas) -> bool {
-        // Handle scroll inside Resolution & CookieConsent modals
+        // Handle scroll inside Resolution, CookieConsent & Help modals
         match &mut self.modal {
             Some(Modal::Resolution {
                 options, selected, ..
@@ -1360,6 +1815,25 @@ impl App {
                 MouseEventKind::ScrollUp => {
                     if *selected > 0 {
                         *selected -= 1;
+                        return true;
+                    }
+                    return false;
+                }
+                _ => return false,
+            },
+            Some(Modal::Help { scroll }) => match mouse.kind {
+                MouseEventKind::ScrollDown => {
+                    let next = (*scroll + 2).min(self.help_max_scroll);
+                    if next != *scroll {
+                        *scroll = next;
+                        return true;
+                    }
+                    return false;
+                }
+                MouseEventKind::ScrollUp => {
+                    let next = scroll.saturating_sub(2);
+                    if next != *scroll {
+                        *scroll = next;
                         return true;
                     }
                     return false;
@@ -1577,6 +2051,20 @@ impl App {
         }
 
         match key.code {
+            KeyCode::F(1) => {
+                self.modal = Some(Modal::Help { scroll: 0 });
+            }
+            KeyCode::Char('?')
+                if self.search_input.is_empty()
+                    && !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
+            {
+                self.modal = Some(Modal::Help { scroll: 0 });
+            }
+            KeyCode::Char('h') if ctrl => {
+                self.open_watch_history();
+            }
             KeyCode::Char('c') if ctrl => {
                 self.should_quit = true;
             }
@@ -1725,13 +2213,15 @@ impl App {
             match self.config.mode {
                 LaunchMode::Audio => {
                     let cookie_source = self.cookie_for_video(&video.id);
+                    let (start_secs, from_url_timestamp) = self.resolve_start_secs(&video, true);
                     self.pending_playback = Some(PlaybackRequest {
-                        video_id: video.id,
-                        url: video.url,
+                        video,
                         audio_only: true,
                         format: None,
                         format_label: None,
                         cookie_source,
+                        start_secs,
+                        from_url_timestamp,
                     });
                 }
                 LaunchMode::Download => {
@@ -1750,13 +2240,16 @@ impl App {
                 LaunchMode::Default => {
                     if let Some(opt) = self.config.default_quality.to_format_option() {
                         let cookie_source = self.cookie_for_video(&video.id);
+                        let (start_secs, from_url_timestamp) =
+                            self.resolve_start_secs(&video, true);
                         self.pending_playback = Some(PlaybackRequest {
-                            video_id: video.id,
-                            url: video.url,
+                            video,
                             audio_only: false,
                             format: Some(opt.ytdl_format),
                             format_label: Some(opt.label),
                             cookie_source,
+                            start_secs,
+                            from_url_timestamp,
                         });
                     } else {
                         self.open_resolution_modal(video, ResolutionPurpose::Play);
@@ -1773,6 +2266,26 @@ impl App {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
 
         match key.code {
+            KeyCode::F(1) => {
+                self.modal = Some(Modal::Help { scroll: 0 });
+            }
+            KeyCode::Char('?') if !non_text_mod && self.filter_input.is_empty() => {
+                self.modal = Some(Modal::Help { scroll: 0 });
+            }
+            KeyCode::Char('h') if ctrl => {
+                self.open_watch_history();
+            }
+            KeyCode::Char('x') if ctrl && self.browse_source == BrowseSource::WatchHistory => {
+                self.delete_selected_watch_history();
+            }
+            KeyCode::Char('k') if ctrl && self.browse_source == BrowseSource::WatchHistory => {
+                let count = self.watch_history.entries().len();
+                if count == 0 {
+                    self.set_toast(ToastKind::Info, "Watch history is already empty.", 2);
+                } else {
+                    self.modal = Some(Modal::ConfirmClearWatchHistory { count });
+                }
+            }
             KeyCode::Char('c') if ctrl => {
                 self.should_quit = true;
             }
@@ -1801,7 +2314,7 @@ impl App {
                 self.thumbs_dirty = true;
                 self.set_toast(
                     ToastKind::Info,
-                    format!("Sorted by {}", self.sort_mode.label()),
+                    format!("Sorted by {}", self.sort_label()),
                     2,
                 );
             }
@@ -1895,8 +2408,10 @@ impl App {
         let mut launch_download: Option<(Video, DownloadKind, Option<CookieSource>)> = None;
         let mut launch_play: Option<PlaybackRequest> = None;
         let mut confirm_clear_history = false;
+        let mut confirm_clear_watch_history = false;
         let mut approve_cookie: Option<(PendingCookieAction, CookieSource, bool)> = None;
         let mut forget_saved_cookie = false;
+        let help_max = self.help_max_scroll;
 
         if let Some(modal) = &mut self.modal {
             match modal {
@@ -1904,6 +2419,9 @@ impl App {
                     video,
                     purpose,
                     used_cookies,
+                    resume_secs,
+                    resume_enabled,
+                    from_url_timestamp,
                     options,
                     selected,
                     task,
@@ -1920,6 +2438,13 @@ impl App {
                             h.abort();
                         }
                         close_modal = true;
+                    }
+                    KeyCode::Char('0' | 'r' | 'R')
+                        if !ctrl
+                            && *purpose == ResolutionPurpose::Play
+                            && resume_secs.is_some() =>
+                    {
+                        *resume_enabled = !*resume_enabled;
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
                         if !options.is_empty() {
@@ -1960,13 +2485,15 @@ impl App {
                         let cookie_src = used_cookies.clone();
                         match *purpose {
                             ResolutionPurpose::Play => {
+                                let start_secs = if *resume_enabled { *resume_secs } else { None };
                                 launch_play = Some(PlaybackRequest {
-                                    video_id: video.id.clone(),
-                                    url: video.url.clone(),
+                                    video: video.clone(),
                                     audio_only: false,
                                     format: Some(chosen.ytdl_format),
                                     format_label: Some(chosen.label),
                                     cookie_source: cookie_src,
+                                    start_secs,
+                                    from_url_timestamp: *from_url_timestamp && *resume_enabled,
                                 });
                             }
                             ResolutionPurpose::Download => {
@@ -2080,6 +2607,55 @@ impl App {
                     }
                     _ => {}
                 },
+                Modal::ConfirmClearWatchHistory { .. } => match key.code {
+                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        confirm_clear_watch_history = true;
+                        close_modal = true;
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                        close_modal = true;
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        close_modal = true;
+                    }
+                    _ => {}
+                },
+                Modal::Help { scroll } => match key.code {
+                    KeyCode::Esc
+                    | KeyCode::Char('q' | 'Q' | '?')
+                    | KeyCode::F(1)
+                    | KeyCode::Enter => {
+                        close_modal = true;
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        close_modal = true;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *scroll = scroll.saturating_sub(1);
+                    }
+                    KeyCode::Char('p') if ctrl => {
+                        *scroll = scroll.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *scroll = (*scroll + 1).min(help_max);
+                    }
+                    KeyCode::Char('n') if ctrl => {
+                        *scroll = (*scroll + 1).min(help_max);
+                    }
+                    KeyCode::PageUp => {
+                        *scroll = scroll.saturating_sub(6);
+                    }
+                    KeyCode::PageDown => {
+                        *scroll = (*scroll + 6).min(help_max);
+                    }
+                    KeyCode::Home => {
+                        *scroll = 0;
+                    }
+                    KeyCode::End => {
+                        *scroll = help_max;
+                    }
+                    _ => {}
+                },
             }
         }
 
@@ -2106,6 +2682,23 @@ impl App {
             self.set_toast(
                 ToastKind::Ok,
                 format!("Cleared {removed} search history {noun}."),
+                3,
+            );
+        }
+        if confirm_clear_watch_history {
+            let removed = self.watch_history.clear();
+            if self.browse_source == BrowseSource::WatchHistory {
+                self.videos.clear();
+                self.filtered.clear();
+                self.selected = 0;
+                self.scroll_offset = 0;
+                self.browse_source = BrowseSource::Search(String::new());
+                self.open_search_screen();
+            }
+            let noun = if removed == 1 { "entry" } else { "entries" };
+            self.set_toast(
+                ToastKind::Ok,
+                format!("Cleared {removed} watch history {noun}."),
                 3,
             );
         }
@@ -2154,7 +2747,15 @@ impl App {
         }
         if let Some(mut req) = launch_play {
             if req.cookie_source.is_none() {
-                req.cookie_source = self.cookie_for_video(&req.video_id);
+                req.cookie_source = self.cookie_for_video(&req.video.id);
+            }
+            // Consume any one-shot URL timestamp override for this video
+            if self
+                .url_start_override
+                .as_ref()
+                .is_some_and(|(id, _)| id == &req.video.id)
+            {
+                self.url_start_override = None;
             }
             self.pending_playback = Some(req);
         }
@@ -2204,6 +2805,11 @@ impl App {
             h.abort();
         }
         let used_cookies = self.cookie_for_video(&video.id);
+        let (resume_secs, from_url_timestamp) = if purpose == ResolutionPurpose::Play {
+            self.resolve_start_secs(&video, false)
+        } else {
+            (None, false)
+        };
         if let Some(cached) = self.format_cache.get(&video.id).cloned() {
             self.modal = Some(Modal::Resolution {
                 video,
@@ -2211,6 +2817,9 @@ impl App {
                 loading: false,
                 loading_msg: String::new(),
                 used_cookies,
+                resume_secs,
+                resume_enabled: resume_secs.is_some(),
+                from_url_timestamp,
                 options: cached,
                 selected: 0,
                 task: None,
@@ -2228,6 +2837,11 @@ impl App {
         cookie_source: Option<CookieSource>,
         custom_loading_msg: Option<String>,
     ) {
+        let (resume_secs, from_url_timestamp) = if purpose == ResolutionPurpose::Play {
+            self.resolve_start_secs(&video, false)
+        } else {
+            (None, false)
+        };
         let vid = video.id.clone();
         let url = video.url.clone();
         let js_args = self.config.ytdlp_js_args.clone();
@@ -2254,6 +2868,9 @@ impl App {
             loading: true,
             loading_msg,
             used_cookies: cookie_source,
+            resume_secs,
+            resume_enabled: resume_secs.is_some(),
+            from_url_timestamp,
             options: vec![FormatOption::best_auto()],
             selected: 0,
             task: Some(task),
@@ -2350,7 +2967,10 @@ impl App {
                         let _ = tokio::time::timeout(Duration::from_millis(1500), h).await;
                     }
                 }
-                Modal::CookieConsent { .. } | Modal::ConfirmClearHistory { .. } => {}
+                Modal::CookieConsent { .. }
+                | Modal::ConfirmClearHistory { .. }
+                | Modal::ConfirmClearWatchHistory { .. }
+                | Modal::Help { .. } => {}
             }
         }
     }
@@ -2411,6 +3031,7 @@ mod tests {
             panic!();
         };
         cfg.history_file = tmp.clone();
+        cfg.watch_history_file = tmp.with_extension("watch_history.json");
         cfg.cookie_pref_file = tmp.with_extension("cookie_browser");
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut app = App::new(*cfg, build_http_client(), Picker::halfblocks(), tx);
@@ -2622,6 +3243,9 @@ mod tests {
             loading: true,
             loading_msg: "Fetching available formats...".into(),
             used_cookies: None,
+            resume_secs: None,
+            resume_enabled: false,
+            from_url_timestamp: false,
             options: vec![FormatOption::best_auto()],
             selected: 0,
             task: None,
@@ -2640,12 +3264,13 @@ mod tests {
         app.modal = Some(Modal::CookieConsent {
             action: PendingCookieAction::Play {
                 req: PlaybackRequest {
-                    video_id: video.id.clone(),
-                    url: video.url.clone(),
+                    video: video.clone(),
                     audio_only: true,
                     format: None,
                     format_label: None,
                     cookie_source: None,
+                    start_secs: None,
+                    from_url_timestamp: false,
                 },
             },
             reason: "Age-restricted".into(),
@@ -2690,12 +3315,13 @@ mod tests {
         app.modal = Some(Modal::CookieConsent {
             action: PendingCookieAction::Play {
                 req: PlaybackRequest {
-                    video_id: video.id.clone(),
-                    url: video.url.clone(),
+                    video: video.clone(),
                     audio_only: true,
                     format: None,
                     format_label: None,
                     cookie_source: None,
+                    start_secs: None,
+                    from_url_timestamp: false,
                 },
             },
             reason: "Age-restricted".into(),
@@ -2733,6 +3359,9 @@ mod tests {
             loading: true,
             loading_msg: "Retrying...".into(),
             used_cookies: Some(CookieSource::from_browser_spec("brave")),
+            resume_secs: None,
+            resume_enabled: false,
+            from_url_timestamp: false,
             options: vec![FormatOption::best_auto()],
             selected: 0,
             task: None,
@@ -2769,6 +3398,9 @@ mod tests {
             loading: true,
             loading_msg: String::new(),
             used_cookies: None,
+            resume_secs: None,
+            resume_enabled: false,
+            from_url_timestamp: false,
             options: vec![FormatOption::best_auto()],
             selected: 0,
             task: None,
@@ -2788,14 +3420,15 @@ mod tests {
         app.screen = Screen::Browse;
         app.modal = Some(Modal::ConfirmClearHistory { count: 3 });
         app.handle_message(AppMessage::PlaybackAuthProbe {
-            req: PlaybackRequest {
-                video_id: video.id.clone(),
-                url: video.url.clone(),
+            req: Box::new(PlaybackRequest {
+                video: video.clone(),
                 audio_only: true,
                 format: None,
                 format_label: None,
                 cookie_source: None,
-            },
+                start_secs: None,
+                from_url_timestamp: false,
+            }),
             reason: Some("Age-restricted".into()),
         });
         assert!(matches!(
@@ -2820,5 +3453,138 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&pref_path);
+        let _ = std::fs::remove_file(tmp.with_extension("watch_history.json"));
+    }
+
+    #[test]
+    fn test_watch_history_resume_direct_url_playlist_and_help_modal() {
+        let (mut app, tmp) = make_app_with_history(&[]);
+        let wh_path = tmp.with_extension("watch_history.json");
+
+        // 1. Quick Help modal via '?' when input empty; typing '?' when non-empty inserts '?'
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Some(Modal::Help { scroll: 0 })));
+        app.help_max_scroll = 10;
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Some(Modal::Help { scroll: 1 })));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        assert_eq!(app.search_input, "a?");
+        // F1 opens Quick Help even when search input is non-empty!
+        app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Some(Modal::Help { .. })));
+        app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+
+        // 2. PlaylistLoaded preserves playlist order & pre-selects focused video
+        let v1 = Video {
+            id: "11111111111".into(),
+            title: "Episode 1".into(),
+            channel: "Creator".into(),
+            duration: "10:00".into(),
+            is_live: false,
+            view_count: Some(500),
+            views_display: "500".into(),
+            age_display: "2 weeks ago".into(),
+            upload_ts: Some(1_700_000_000),
+            thumb_url: None,
+            url: "https://www.youtube.com/watch?v=11111111111".into(),
+            relevance_rank: 0,
+        };
+        let v2 = Video {
+            id: "22222222222".into(),
+            title: "Episode 2".into(),
+            channel: "Creator".into(),
+            duration: "15:00".into(),
+            is_live: false,
+            view_count: Some(900),
+            views_display: "900".into(),
+            age_display: "1 week ago".into(),
+            upload_ts: Some(1_701_000_000),
+            thumb_url: None,
+            url: "https://www.youtube.com/watch?v=22222222222".into(),
+            relevance_rank: 1,
+        };
+        app.search_id = 1;
+        app.handle_message(AppMessage::PlaylistLoaded {
+            search_id: 1,
+            source: BrowseSource::Playlist("Rust Course".into()),
+            videos: vec![v1.clone(), v2.clone()],
+            continuation: None,
+            focus_video_id: Some("22222222222".into()),
+            start_secs: Some(75),
+        });
+        assert_eq!(app.screen, Screen::Browse);
+        assert_eq!(app.sort_mode, SortMode::Relevance);
+        assert_eq!(app.sort_label(), "Order");
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.selected_video().unwrap().id, "22222222222");
+
+        // 3. Resolution modal shows URL timestamp & toggles resume on '0'
+        app.format_cache
+            .insert("22222222222".into(), vec![FormatOption::best_auto()]);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.modal {
+            Some(Modal::Resolution {
+                resume_secs: Some(s),
+                resume_enabled: true,
+                from_url_timestamp: true,
+                ..
+            }) => assert!((*s - 75.0).abs() < 1e-6),
+            other => panic!("expected Resolution modal with resume=75s, got {other:?}"),
+        }
+        // Toggle off with '0' -> launches from 0:00
+        app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let pb0 = app.pending_playback.take().unwrap();
+        assert_eq!(pb0.start_secs, None);
+
+        // 4. Simulate mpv exit at 240s / 900s -> recorded in Watch History & auto-resumes next time
+        app.on_mpv_exit(
+            pb0,
+            PlaybackOutcome {
+                exit_code: Some(0),
+                position_secs: Some(240.0),
+                duration_secs: Some(900.0),
+                eof: false,
+                played: true,
+            },
+        );
+        assert_eq!(
+            app.watch_history.resume_position("22222222222"),
+            Some(240.0)
+        );
+
+        // 5. Ctrl+H opens Watch History view; Ctrl+X removes entry cleanly
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert_eq!(app.browse_source, BrowseSource::WatchHistory);
+        assert_eq!(app.sort_label(), "Recent");
+        assert_eq!(app.videos.len(), 1);
+        assert_eq!(app.selected_video().unwrap().id, "22222222222");
+
+        // Direct play with default_quality uses saved resume_position (240s)
+        app.config.default_quality = crate::config::DefaultQuality::Best;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let pb_resume = app.pending_playback.take().unwrap();
+        assert_eq!(pb_resume.start_secs, Some(240.0));
+        assert!(!pb_resume.from_url_timestamp);
+
+        // Ctrl+K opens ConfirmClearWatchHistory -> 'y' clears and returns to Search
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ConfirmClearWatchHistory { count: 1 })
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(app.watch_history.is_empty());
+        assert_eq!(app.screen, Screen::Search);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&wh_path);
+        let _ = std::fs::remove_file(tmp.with_extension("cookie_browser"));
     }
 }

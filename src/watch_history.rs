@@ -1,0 +1,507 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::models::{
+    Video, format_duration_secs, is_valid_video_id, now_unix_secs, parse_duration_str_to_secs,
+    sanitize_text,
+};
+
+pub const WATCH_HISTORY_MAX: usize = 200;
+pub const MIN_RESUME_SECS: f64 = 5.0;
+const COMPLETE_RATIO: f64 = 0.95;
+const COMPLETE_TAIL_SECS: f64 = 10.0;
+const COMPLETE_TAIL_MIN_DUR: f64 = 60.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchEntry {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub duration: String,
+    #[serde(default)]
+    pub is_live: bool,
+    #[serde(default)]
+    pub view_count: Option<u64>,
+    #[serde(default)]
+    pub views_display: String,
+    #[serde(default)]
+    pub age_display: String,
+    #[serde(default)]
+    pub upload_ts: Option<i64>,
+    #[serde(default)]
+    pub thumb_url: Option<String>,
+    pub url: String,
+    #[serde(default)]
+    pub position_secs: f64,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub last_watched: i64,
+}
+
+impl WatchEntry {
+    pub fn to_video(&self, rank: usize) -> Video {
+        let thumb_url = self.thumb_url.clone().or_else(|| {
+            if is_valid_video_id(&self.id) {
+                Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", self.id))
+            } else {
+                None
+            }
+        });
+        let channel = if self.channel.is_empty() {
+            "Unknown".to_string()
+        } else {
+            self.channel.clone()
+        };
+        let duration = if !self.duration.is_empty() {
+            self.duration.clone()
+        } else if self.is_live {
+            "LIVE".to_string()
+        } else if let Some(d) = self.duration_secs {
+            format_duration_secs(d)
+        } else {
+            "N/A".to_string()
+        };
+        let views_display = if self.views_display.is_empty() {
+            "N/A".to_string()
+        } else {
+            self.views_display.clone()
+        };
+        let age_display = if self.age_display.is_empty() {
+            "N/A".to_string()
+        } else {
+            self.age_display.clone()
+        };
+
+        Video {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            channel,
+            duration,
+            is_live: self.is_live,
+            view_count: self.view_count,
+            views_display,
+            age_display,
+            upload_ts: self.upload_ts,
+            thumb_url,
+            url: self.url.clone(),
+            relevance_rank: rank,
+        }
+    }
+
+    pub fn resume_position(&self) -> Option<f64> {
+        if self.is_live
+            || self.completed
+            || !self.position_secs.is_finite()
+            || self.position_secs < MIN_RESUME_SECS
+        {
+            return None;
+        }
+        Some(self.position_secs)
+    }
+
+    pub fn status(&self) -> WatchStatus {
+        if let Some(pos) = self.resume_position() {
+            let pct = self
+                .duration_secs
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .map(|d| ((pos / d) * 100.0).clamp(1.0, 99.0).round() as u8);
+            WatchStatus::InProgress {
+                position_secs: pos,
+                duration_secs: self.duration_secs.filter(|d| d.is_finite() && *d > 0.0),
+                percent: pct,
+                last_watched: self.last_watched,
+            }
+        } else if self.completed {
+            WatchStatus::Completed {
+                last_watched: self.last_watched,
+            }
+        } else {
+            WatchStatus::Watched {
+                last_watched: self.last_watched,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WatchStatus {
+    InProgress {
+        position_secs: f64,
+        duration_secs: Option<f64>,
+        percent: Option<u8>,
+        last_watched: i64,
+    },
+    Completed {
+        last_watched: i64,
+    },
+    Watched {
+        last_watched: i64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchHistory {
+    path: PathBuf,
+    entries: Vec<WatchEntry>,
+}
+
+impl WatchHistory {
+    pub fn load(path: PathBuf) -> Self {
+        let entries = fs::read_to_string(&path).map_or_else(
+            |_| Vec::new(),
+            |content| match serde_json::from_str::<Vec<WatchEntry>>(&content) {
+                Ok(raw) => {
+                    let mut seen = HashSet::new();
+                    let mut out = Vec::new();
+                    for mut entry in raw {
+                        entry.id = entry.id.trim().to_string();
+                        entry.title = sanitize_text(&entry.title);
+                        entry.channel = sanitize_text(&entry.channel);
+                        if entry.id.is_empty() || entry.title.is_empty() || entry.url.is_empty() {
+                            continue;
+                        }
+                        if !entry.position_secs.is_finite() || entry.position_secs < 0.0 {
+                            entry.position_secs = 0.0;
+                        }
+                        if entry
+                            .duration_secs
+                            .is_some_and(|d| !d.is_finite() || d <= 0.0)
+                        {
+                            entry.duration_secs = None;
+                        }
+                        if seen.insert(entry.id.clone()) {
+                            out.push(entry);
+                            if out.len() >= WATCH_HISTORY_MAX {
+                                break;
+                            }
+                        }
+                    }
+                    out
+                }
+                Err(_) => Vec::new(),
+            },
+        );
+        Self { path, entries }
+    }
+
+    pub fn entries(&self) -> &[WatchEntry] {
+        &self.entries
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, video_id: &str) -> Option<&WatchEntry> {
+        self.entries.iter().find(|e| e.id == video_id)
+    }
+
+    pub fn resume_position(&self, video_id: &str) -> Option<f64> {
+        self.get(video_id).and_then(WatchEntry::resume_position)
+    }
+
+    pub fn status(&self, video_id: &str) -> Option<WatchStatus> {
+        self.get(video_id).map(WatchEntry::status)
+    }
+
+    pub fn to_videos(&self) -> Vec<Video> {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| e.to_video(i))
+            .collect()
+    }
+
+    /// Record or update a video playback session in MRU order and persist atomically.
+    pub fn record_playback(
+        &mut self,
+        video: &Video,
+        position_secs: Option<f64>,
+        duration_secs: Option<f64>,
+        eof: bool,
+    ) {
+        if video.id.trim().is_empty() || video.url.trim().is_empty() {
+            return;
+        }
+
+        let prev = self.entries.iter().find(|e| e.id == video.id).cloned();
+
+        let clean_pos = position_secs
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let clean_dur = duration_secs
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| parse_duration_str_to_secs(&video.duration))
+            .or_else(|| prev.as_ref().and_then(|p| p.duration_secs));
+
+        let (stored_pos, completed) = if video.is_live {
+            (0.0, false)
+        } else {
+            let near_end = clean_dur.is_some_and(|dur| {
+                (clean_pos / dur) >= COMPLETE_RATIO
+                    || (dur >= COMPLETE_TAIL_MIN_DUR
+                        && dur.saturating_sub_f64(clean_pos) <= COMPLETE_TAIL_SECS)
+            });
+            if eof || near_end {
+                (0.0, true)
+            } else if clean_pos >= MIN_RESUME_SECS {
+                (clean_pos, false)
+            } else {
+                (0.0, false)
+            }
+        };
+
+        let duration_label = if !video.duration.is_empty() && video.duration != "N/A" {
+            video.duration.clone()
+        } else if video.is_live {
+            "LIVE".to_string()
+        } else if let Some(d) = clean_dur {
+            format_duration_secs(d)
+        } else {
+            prev.as_ref()
+                .map(|p| p.duration.clone())
+                .unwrap_or_else(|| "N/A".to_string())
+        };
+
+        let thumb_url = video
+            .thumb_url
+            .clone()
+            .or_else(|| prev.as_ref().and_then(|p| p.thumb_url.clone()))
+            .or_else(|| {
+                if is_valid_video_id(&video.id) {
+                    Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", video.id))
+                } else {
+                    None
+                }
+            });
+
+        let entry = WatchEntry {
+            id: video.id.clone(),
+            title: sanitize_text(&video.title),
+            channel: sanitize_text(&video.channel),
+            duration: duration_label,
+            is_live: video.is_live,
+            view_count: video
+                .view_count
+                .or_else(|| prev.as_ref().and_then(|p| p.view_count)),
+            views_display: if video.views_display != "N/A" && !video.views_display.is_empty() {
+                video.views_display.clone()
+            } else {
+                prev.as_ref()
+                    .map(|p| p.views_display.clone())
+                    .unwrap_or_else(|| "N/A".to_string())
+            },
+            age_display: if video.age_display != "N/A" && !video.age_display.is_empty() {
+                video.age_display.clone()
+            } else {
+                prev.as_ref()
+                    .map(|p| p.age_display.clone())
+                    .unwrap_or_else(|| "N/A".to_string())
+            },
+            upload_ts: video
+                .upload_ts
+                .or_else(|| prev.as_ref().and_then(|p| p.upload_ts)),
+            thumb_url,
+            url: video.url.clone(),
+            position_secs: stored_pos,
+            duration_secs: if video.is_live { None } else { clean_dur },
+            completed,
+            last_watched: now_unix_secs(),
+        };
+
+        self.entries.retain(|e| e.id != entry.id);
+        self.entries.insert(0, entry);
+        if self.entries.len() > WATCH_HISTORY_MAX {
+            self.entries.truncate(WATCH_HISTORY_MAX);
+        }
+        let _ = self.save_atomic();
+    }
+
+    pub fn remove(&mut self, video_id: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.id != video_id);
+        if self.entries.len() != before {
+            let _ = self.save_atomic();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&mut self) -> usize {
+        let count = self.entries.len();
+        if count > 0 {
+            self.entries.clear();
+            let _ = self.save_atomic();
+        }
+        count
+    }
+
+    fn save_atomic(&self) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_path = temp_path_for(&self.path);
+        let json = serde_json::to_string_pretty(&self.entries)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut file = create_private_file(&tmp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &self.path).inspect_err(|_e| {
+            let _ = fs::remove_file(&tmp_path);
+        })
+    }
+}
+
+trait F64SaturatingSub {
+    fn saturating_sub_f64(self, rhs: Self) -> Self;
+}
+
+impl F64SaturatingSub for f64 {
+    fn saturating_sub_f64(self, rhs: Self) -> Self {
+        (self - rhs).max(0.0)
+    }
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::create(path)
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".{pid}.tmp"));
+    PathBuf::from(tmp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_video(id: &str, title: &str, dur: &str, is_live: bool) -> Video {
+        Video {
+            id: id.into(),
+            title: title.into(),
+            channel: "Fireship".into(),
+            duration: dur.into(),
+            is_live,
+            view_count: Some(123_456),
+            views_display: "123.5K".into(),
+            age_display: "2 days ago".into(),
+            upload_ts: Some(1_700_000_000),
+            thumb_url: None,
+            url: format!("https://www.youtube.com/watch?v={id}"),
+            relevance_rank: 0,
+        }
+    }
+
+    #[test]
+    fn test_watch_history_record_resume_complete_and_persist() {
+        let tmp = std::env::temp_dir().join(format!(
+            "yfyt_watch_hist_{}_{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let mut wh = WatchHistory::load(tmp.clone());
+        assert!(wh.is_empty());
+
+        let v1 = sample_video("aaaaaaaaaaa", "Rust Tutorial", "10:00", false);
+        let v2 = sample_video("bbbbbbbbbbb", "Live Stream", "LIVE", true);
+        let v3 = sample_video("ccccccccccc", "Short Clip", "0:40", false);
+
+        // 1. Mid-video stop (120s / 600s) -> resumable at 20%
+        wh.record_playback(&v1, Some(120.0), Some(600.0), false);
+        assert_eq!(wh.resume_position("aaaaaaaaaaa"), Some(120.0));
+        match wh.status("aaaaaaaaaaa") {
+            Some(WatchStatus::InProgress {
+                position_secs,
+                percent,
+                ..
+            }) => {
+                assert!((position_secs - 120.0).abs() < 1e-6);
+                assert_eq!(percent, Some(20));
+            }
+            other => panic!("expected InProgress, got {other:?}"),
+        }
+
+        // 2. Live stream -> recorded in MRU without resume position or completed flag
+        wh.record_playback(&v2, Some(500.0), None, false);
+        assert_eq!(wh.resume_position("bbbbbbbbbbb"), None);
+        assert!(matches!(
+            wh.status("bbbbbbbbbbb"),
+            Some(WatchStatus::Watched { .. })
+        ));
+        assert_eq!(wh.entries()[0].id, "bbbbbbbbbbb");
+
+        // 3. Watched < 5s -> recorded as Watched without resume
+        wh.record_playback(&v3, Some(3.2), Some(40.0), false);
+        assert_eq!(wh.resume_position("ccccccccccc"), None);
+        assert!(matches!(
+            wh.status("ccccccccccc"),
+            Some(WatchStatus::Watched { .. })
+        ));
+
+        // 4. Reload from disk preserves MRU order & resume progress
+        let reloaded = WatchHistory::load(tmp.clone());
+        assert_eq!(reloaded.entries().len(), 3);
+        assert_eq!(reloaded.entries()[0].id, "ccccccccccc");
+        assert_eq!(reloaded.resume_position("aaaaaaaaaaa"), Some(120.0));
+
+        // 5. Watching v1 to >= 95% (575s / 600s) marks completed & clears resume position
+        wh.record_playback(&v1, Some(575.0), Some(600.0), false);
+        assert_eq!(wh.resume_position("aaaaaaaaaaa"), None);
+        assert!(matches!(
+            wh.status("aaaaaaaaaaa"),
+            Some(WatchStatus::Completed { .. })
+        ));
+        assert_eq!(wh.entries()[0].id, "aaaaaaaaaaa");
+
+        // 6. Watching v3 to EOF marks completed
+        wh.record_playback(&v3, Some(20.0), Some(40.0), true);
+        assert!(matches!(
+            wh.status("ccccccccccc"),
+            Some(WatchStatus::Completed { .. })
+        ));
+
+        // 7. Remove & clear
+        assert!(wh.remove("bbbbbbbbbbb"));
+        assert!(!wh.remove("nonexistent"));
+        assert_eq!(wh.entries().len(), 2);
+        assert_eq!(wh.clear(), 2);
+        assert!(wh.is_empty());
+
+        // 8. Corrupt JSON never panics
+        fs::write(&tmp, "{not valid json").unwrap();
+        let corrupt = WatchHistory::load(tmp.clone());
+        assert!(corrupt.is_empty());
+
+        let _ = fs::remove_file(&tmp);
+    }
+}

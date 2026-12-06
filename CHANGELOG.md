@@ -5,6 +5,13 @@ All notable changes to `yfyt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Direct URL, Playlist & Channel Support**: Pass or paste any YouTube video URL (`watch?v=`, `youtu.be/`, `shorts/`, `live/`, `embed/`, including `&t=` timestamps), playlist URL (`playlist?list=` or `watch?v=...&list=...` pre-focusing that video in playlist order with live InnerTube `/browse` pagination & `yt-dlp` fallback), or channel URL (`/@handle`, `/channel/...`, `/c/...`, `/user/...`) via CLI or the Search screen.
+- **Continue Watching (Watch History & Resume)**: Captures playback progress cleanly via an ephemeral `mpv` Lua tracker hook, persists MRU watch history privately (`0600` atomic JSON in `watch_history.json`), auto-resumes unfinished videos (`>= 5s` and `< 95%`), shows inline `↺` / `✓` badges and progress timestamps, adds a `Ctrl+H` Watch History browser (plus `--history` CLI flag, `Ctrl+X` delete, `Ctrl+K` clear), a `0`/`R` resume toggle in the resolution modal, and `--no-resume` / `resume = false` configuration.
+- **Quick Help Overlay**: Press `F1` anywhere (or `?` when the search/filter box is empty) to open a responsive keyboard & mouse cheatsheet modal (2-column on wide terminals, scrollable 1-column on compact terminals) displaying active session settings.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

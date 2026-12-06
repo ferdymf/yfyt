@@ -6,10 +6,13 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui_image::{Resize, StatefulImage};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Modal, ResolutionPurpose, Screen, ToastKind};
-use crate::config::LaunchMode;
-use crate::models::{DownloadStage, render_braille_bar};
-use crate::youtube::DownloadKind;
+use crate::app::{App, BrowseSource, Modal, ResolutionPurpose, Screen, ToastKind};
+use crate::config::{DefaultQuality, LaunchMode};
+use crate::models::{
+    DownloadStage, format_duration_secs, format_relative_time, render_braille_bar,
+};
+use crate::watch_history::WatchStatus;
+use crate::youtube::{DownloadKind, parse_youtube_input};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RenderAreas {
@@ -104,11 +107,15 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
         Screen::Browse => {
             let total = app.videos.len();
             let shown = app.filtered.len();
+            let (unit_sg, unit_pl) = match &app.browse_source {
+                BrowseSource::Search(_) => ("result", "results"),
+                _ => ("video", "videos"),
+            };
             let count_str = if app.filter_input.is_empty() {
                 if total == 1 {
-                    "1 result".to_string()
+                    format!("1 {unit_sg}")
                 } else {
-                    format!("{total} results")
+                    format!("{total} {unit_pl}")
                 }
             } else {
                 format!("{shown}/{total}")
@@ -118,16 +125,81 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
                 "   ·   ",
                 Style::default().fg(Color::DarkGray),
             ));
-            let q_max = (area.width as usize).saturating_sub(54).clamp(10, 40);
-            let q_trunc = truncate_width(&app.active_query, q_max);
-            left_spans.push(Span::styled(
-                format!("\"{q_trunc}\""),
-                Style::default().fg(Color::White),
-            ));
-            left_spans.push(Span::styled(
-                format!("  ({count_str})"),
-                Style::default().fg(Color::DarkGray),
-            ));
+
+            let q_max = (area.width as usize).saturating_sub(58).clamp(10, 40);
+            match &app.browse_source {
+                BrowseSource::Search(q) => {
+                    let q_trunc = truncate_width(q, q_max);
+                    left_spans.push(Span::styled(
+                        format!("\"{q_trunc}\""),
+                        Style::default().fg(Color::White),
+                    ));
+                    left_spans.push(Span::styled(
+                        format!("  ({count_str})"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                BrowseSource::DirectVideo(title) => {
+                    left_spans.push(Span::styled(
+                        "Direct",
+                        Style::default()
+                            .fg(Color::Gray)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    left_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+                    left_spans.push(Span::styled(
+                        truncate_width(title, q_max),
+                        Style::default().fg(Color::White),
+                    ));
+                }
+                BrowseSource::Playlist(title) => {
+                    left_spans.push(Span::styled(
+                        "Playlist",
+                        Style::default()
+                            .fg(Color::Gray)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    left_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+                    left_spans.push(Span::styled(
+                        truncate_width(title, q_max),
+                        Style::default().fg(Color::White),
+                    ));
+                    left_spans.push(Span::styled(
+                        format!("  ({count_str})"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                BrowseSource::Channel(title) => {
+                    left_spans.push(Span::styled(
+                        "Channel",
+                        Style::default()
+                            .fg(Color::Gray)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    left_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+                    left_spans.push(Span::styled(
+                        truncate_width(title, q_max),
+                        Style::default().fg(Color::White),
+                    ));
+                    left_spans.push(Span::styled(
+                        format!("  ({count_str})"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                BrowseSource::WatchHistory => {
+                    left_spans.push(Span::styled(
+                        "Watch History",
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    left_spans.push(Span::styled(
+                        format!("  ({count_str})"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+            }
+
             if app.is_loading_more {
                 left_spans.push(Span::styled(
                     format!("  {}", app.spinner_char()),
@@ -137,14 +209,30 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
 
-    // Right-aligned pills (Sort mode + Launch mode)
+    // Right-aligned pills (History badge / Sort mode + Launch mode)
     let mut right_spans: Vec<Span> = Vec::new();
-    if app.screen == Screen::Browse {
-        right_spans.push(Span::styled("Sort: ", Style::default().fg(Color::DarkGray)));
-        right_spans.push(Span::styled(
-            app.sort_mode.label(),
-            Style::default().fg(Color::Gray),
-        ));
+    match app.screen {
+        Screen::Search => {
+            let wh_len = app.watch_history.entries().len();
+            if wh_len > 0 && area.width >= 56 {
+                right_spans.push(Span::styled("↺ ", Style::default().fg(Color::DarkGray)));
+                right_spans.push(Span::styled(
+                    format!("Watch History: {wh_len}"),
+                    Style::default().fg(Color::Gray),
+                ));
+                right_spans.push(Span::styled(
+                    " [Ctrl+H]",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+        }
+        Screen::Browse => {
+            right_spans.push(Span::styled("Sort: ", Style::default().fg(Color::DarkGray)));
+            right_spans.push(Span::styled(
+                app.sort_label(),
+                Style::default().fg(Color::Gray),
+            ));
+        }
     }
     match app.config.mode {
         LaunchMode::Audio => {
@@ -220,10 +308,12 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
     let hints: Vec<(&str, &str)> = match app.screen {
         Screen::Search => {
             if app.is_searching {
-                vec![("[Esc]", "Cancel search")]
+                vec![("[Esc]", "Cancel")]
             } else {
                 let enter_lbl = if app.search_input.trim().is_empty() {
                     "Quit"
+                } else if let Some(target) = parse_youtube_input(&app.search_input) {
+                    target.open_hint()
                 } else {
                     "Search"
                 };
@@ -232,14 +322,15 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                 } else if app.videos.is_empty() {
                     "Quit"
                 } else {
-                    "Back to results"
+                    "Back"
                 };
                 vec![
                     ("[Enter]", enter_lbl),
-                    ("[↓/↑]", "History"),
+                    ("[Ctrl+H]", "History"),
+                    ("[↓/↑]", "Recent"),
                     ("[→/Tab]", "Complete"),
                     ("[Ctrl+X]", "Delete"),
-                    ("[Ctrl+K]", "Clear all"),
+                    ("[?]", "Help"),
                     ("[Esc]", esc_lbl),
                 ]
             }
@@ -248,23 +339,50 @@ fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
             let enter_lbl = match app.config.mode {
                 LaunchMode::Audio => "Audio",
                 LaunchMode::Download => "Download",
-                LaunchMode::Default => "Play",
+                LaunchMode::Default => {
+                    if app
+                        .selected_video()
+                        .and_then(|v| app.watch_history.resume_position(&v.id))
+                        .is_some()
+                        && app.config.resume
+                    {
+                        "Resume"
+                    } else {
+                        "Play"
+                    }
+                }
             };
             let esc_lbl = if app.filter_input.is_empty() {
                 "Search"
             } else {
-                "Clear filter"
+                "Clear"
             };
-            vec![
-                ("[Enter]", enter_lbl),
-                ("[Ctrl+D]", "Download"),
-                ("[Ctrl+A]", "MP3"),
-                ("[Ctrl+Y]", "Copy"),
-                ("[Ctrl+O]", "Sort"),
-                ("[Ctrl+S]", "Search"),
-                ("[Ctrl+L]", "More"),
-                ("[Esc]", esc_lbl),
-            ]
+            if app.browse_source == BrowseSource::WatchHistory {
+                vec![
+                    ("[Enter]", enter_lbl),
+                    ("[Ctrl+D]", "Download"),
+                    ("[Ctrl+A]", "MP3"),
+                    ("[Ctrl+Y]", "Copy"),
+                    ("[Ctrl+X]", "Remove"),
+                    ("[Ctrl+K]", "Clear"),
+                    ("[Ctrl+S]", "Search"),
+                    ("[?]", "Help"),
+                    ("[Esc]", esc_lbl),
+                ]
+            } else {
+                vec![
+                    ("[Enter]", enter_lbl),
+                    ("[Ctrl+D]", "Download"),
+                    ("[Ctrl+A]", "MP3"),
+                    ("[Ctrl+Y]", "Copy"),
+                    ("[Ctrl+O]", "Sort"),
+                    ("[Ctrl+H]", "History"),
+                    ("[Ctrl+S]", "Search"),
+                    ("[Ctrl+L]", "More"),
+                    ("[?]", "Help"),
+                    ("[Esc]", esc_lbl),
+                ]
+            }
         }
     };
 
@@ -319,9 +437,13 @@ fn render_search_body(frame: &mut Frame, app: &mut App, area: Rect) -> Rect {
     } else {
         Color::Gray
     };
+    let box_title = match parse_youtube_input(&app.search_input) {
+        Some(target) => format!(" {} ", target.kind_badge()),
+        None => " Search ".to_string(),
+    };
     let search_block = Block::default()
         .title(Span::styled(
-            " Search ",
+            box_title,
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
@@ -366,7 +488,7 @@ fn render_search_body(frame: &mut Frame, app: &mut App, area: Rect) -> Rect {
                 }
             } else if app.search_input.is_empty() && rem_w > 0 {
                 prompt_spans.push(Span::styled(
-                    truncate_width("Type a YouTube query...", rem_w),
+                    truncate_width("Search YouTube or paste a video / playlist URL...", rem_w),
                     Style::default()
                         .fg(Color::DarkGray)
                         .add_modifier(Modifier::DIM),
@@ -385,6 +507,11 @@ fn render_search_body(frame: &mut Frame, app: &mut App, area: Rect) -> Rect {
 
     // 2. Searching spinner OR Error message
     if app.is_searching {
+        let status = if app.loading_label.is_empty() {
+            format!("Searching \"{}\"...", app.active_query)
+        } else {
+            app.loading_label.clone()
+        };
         let spin_line = Line::from(vec![
             Span::raw(" "),
             Span::styled(
@@ -392,7 +519,7 @@ fn render_search_body(frame: &mut Frame, app: &mut App, area: Rect) -> Rect {
                 Style::default().fg(Color::White),
             ),
             Span::styled(
-                format!("Searching \"{}\"...", app.active_query),
+                truncate_width(&status, chunks[1].width.saturating_sub(5) as usize),
                 Style::default().fg(Color::White),
             ),
         ]);
@@ -698,9 +825,22 @@ fn render_video_list(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
+    let vh = area.height as usize;
+    let start = app.scroll_offset;
+    let end = (start + vh).min(app.filtered.len());
+
+    let has_watch_badges = (start..end).any(|pos| {
+        let vid = &app.videos[app.filtered[pos].video_idx].id;
+        matches!(
+            app.watch_history.status(vid),
+            Some(WatchStatus::InProgress { .. } | WatchStatus::Completed { .. })
+        )
+    });
+    let badge_w: usize = if has_watch_badges { 2 } else { 0 };
+
     let list_w = area.width.saturating_sub(2) as usize;
     let num_w: usize = app.filtered.len().max(10).to_string().len();
-    let prefix_w: usize = 2 + num_w + 2; // "▶ " + index + "  "
+    let prefix_w: usize = 2 + num_w + 2 + badge_w; // "▶ " + index + "  " + optional "↺ "/"✓ "
     let show_duration = list_w >= 62;
     let dur_col: usize = if show_duration { 8 } else { 0 }; // e.g. "10:59:12" or "  ● LIVE"
     let ch_cap: usize = if list_w >= 74 {
@@ -719,7 +859,7 @@ fn render_video_list(frame: &mut Frame, app: &App, area: Rect) {
         .unwrap_or(0);
     let ch_col = max_ch.min(ch_cap);
 
-    // Row layout: `▶ 01  <title>  [dur]  ·  <channel>`
+    // Row layout: `▶ 01  [↺ ]<title>  [dur]  ·  <channel>`
     let dur_total = if show_duration { dur_col + 2 } else { 0 };
     let show_channel = list_w >= prefix_w + 18 + dur_total + 5 + 6 && ch_col > 0;
     let title_max = if show_channel {
@@ -731,10 +871,6 @@ fn render_video_list(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         list_w.saturating_sub(prefix_w).max(16)
     };
-
-    let vh = area.height as usize;
-    let start = app.scroll_offset;
-    let end = (start + vh).min(app.filtered.len());
 
     let mut lines = Vec::with_capacity(end - start);
 
@@ -767,6 +903,34 @@ fn render_video_list(frame: &mut Frame, app: &App, area: Rect) {
             ));
         }
         spans.push(Span::raw("  "));
+
+        if has_watch_badges {
+            match app.watch_history.status(&video.id) {
+                Some(WatchStatus::InProgress { .. }) => {
+                    spans.push(Span::styled(
+                        "↺ ",
+                        Style::default().fg(if is_selected {
+                            Color::Yellow
+                        } else {
+                            Color::Gray
+                        }),
+                    ));
+                }
+                Some(WatchStatus::Completed { .. }) => {
+                    spans.push(Span::styled(
+                        "✓ ",
+                        Style::default().fg(if is_selected {
+                            Color::Green
+                        } else {
+                            Color::DarkGray
+                        }),
+                    ));
+                }
+                _ => {
+                    spans.push(Span::raw("  "));
+                }
+            }
+        }
 
         let base_title_style = if is_selected {
             Style::default()
@@ -909,6 +1073,21 @@ fn render_compact_preview_strip(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled("  ·  󰃰 ", Style::default().fg(Color::DarkGray)),
         Span::styled(video.age_display.as_str(), Style::default().fg(Color::Gray)),
     ]);
+    match app.watch_history.status(&video.id) {
+        Some(WatchStatus::InProgress { position_secs, .. }) => {
+            meta_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+            meta_spans.push(Span::styled("↺ ", Style::default().fg(Color::Yellow)));
+            meta_spans.push(Span::styled(
+                format_duration_secs(position_secs),
+                Style::default().fg(Color::White),
+            ));
+        }
+        Some(WatchStatus::Completed { .. }) => {
+            meta_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+            meta_spans.push(Span::styled("✓ Watched", Style::default().fg(Color::Green)));
+        }
+        _ => {}
+    }
     frame.render_widget(Paragraph::new(Line::from(meta_spans)), chunks[2]);
 
     frame.render_widget(
@@ -948,22 +1127,29 @@ fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     let Some(video) = app.selected_video().cloned() else {
         return;
     };
+    let watch_status = app.watch_history.status(&video.id);
 
     let title_lines = estimate_wrapped_lines(&video.title, inner.width as usize).clamp(1, 3) as u16;
-    let show_url_footer = inner.height >= title_lines + 12;
+    let watch_row_h: u16 = if watch_status.is_some() && inner.height >= title_lines + 10 {
+        1
+    } else {
+        0
+    };
+    let show_url_footer = inner.height >= title_lines + 12 + watch_row_h;
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(title_lines), // Bold white title
-            Constraint::Length(1),           // Divider
-            Constraint::Length(1),           // Channel
-            Constraint::Length(1),           // Duration / LIVE
-            Constraint::Length(1),           // Views
-            Constraint::Length(1),           // Age
-            Constraint::Length(1),           // Spacer
-            Constraint::Min(2),              // Thumbnail image
-            Constraint::Length(if show_url_footer { 1 } else { 0 }), // Subtle URL
+            Constraint::Length(title_lines), // 0: Bold white title
+            Constraint::Length(1),           // 1: Divider
+            Constraint::Length(1),           // 2: Channel
+            Constraint::Length(1),           // 3: Duration / LIVE
+            Constraint::Length(1),           // 4: Views
+            Constraint::Length(1),           // 5: Age
+            Constraint::Length(watch_row_h), // 6: Optional Watch History / Resume status
+            Constraint::Length(1),           // 7: Spacer
+            Constraint::Min(2),              // 8: Thumbnail image
+            Constraint::Length(if show_url_footer { 1 } else { 0 }), // 9: Subtle URL
         ])
         .split(inner);
 
@@ -1040,8 +1226,57 @@ fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
         chunks[5],
     );
 
+    if watch_row_h > 0
+        && let Some(status) = watch_status
+    {
+        let status_line = match status {
+            WatchStatus::InProgress {
+                position_secs,
+                duration_secs,
+                percent,
+                ..
+            } => {
+                let mut detail = format!("Resume {}", format_duration_secs(position_secs));
+                if let Some(d) = duration_secs {
+                    detail.push_str(&format!(" / {}", format_duration_secs(d)));
+                }
+                if let Some(p) = percent {
+                    detail.push_str(&format!(" ({p}%)"));
+                }
+                Line::from(vec![
+                    Span::styled("↺  ", Style::default().fg(Color::Yellow)),
+                    Span::styled(
+                        truncate_width(&detail, inner.width.saturating_sub(3) as usize),
+                        Style::default().fg(Color::White),
+                    ),
+                ])
+            }
+            WatchStatus::Completed { last_watched } => {
+                let detail = format!("Watched · {}", format_relative_time(last_watched));
+                Line::from(vec![
+                    Span::styled("✓  ", Style::default().fg(Color::Green)),
+                    Span::styled(
+                        truncate_width(&detail, inner.width.saturating_sub(3) as usize),
+                        Style::default().fg(Color::Gray),
+                    ),
+                ])
+            }
+            WatchStatus::Watched { last_watched } => {
+                let detail = format!("Watched · {}", format_relative_time(last_watched));
+                Line::from(vec![
+                    Span::styled("›  ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        truncate_width(&detail, inner.width.saturating_sub(3) as usize),
+                        Style::default().fg(Color::Gray),
+                    ),
+                ])
+            }
+        };
+        frame.render_widget(Paragraph::new(status_line), chunks[6]);
+    }
+
     // Thumbnail area: uses full clean inner space (Resize::Fit preserves exact 16:9 ratio!)
-    let thumb_area = chunks[7];
+    let thumb_area = chunks[8];
     if thumb_area.width >= 4 && thumb_area.height >= 2 {
         let target_w = thumb_area.width;
         let target_h = thumb_area.height.saturating_sub(1).max(2);
@@ -1079,12 +1314,19 @@ fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) {
                 url_trunc,
                 Style::default().fg(Color::DarkGray),
             )),
-            chunks[8],
+            chunks[9],
         );
     }
 }
 
-fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
+fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
+    if let Some(Modal::Help { scroll }) = app.modal {
+        let clamped = render_help_modal(frame, app, scroll, area);
+        if let Some(Modal::Help { scroll: ref mut s }) = app.modal {
+            *s = clamped;
+        }
+        return;
+    }
     let Some(modal) = &app.modal else {
         return;
     };
@@ -1095,17 +1337,22 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
             loading,
             loading_msg,
             used_cookies,
+            resume_secs,
+            resume_enabled,
+            from_url_timestamp,
             options,
             selected,
             ..
         } => {
-            let popup_w = area.width.saturating_sub(4).clamp(32, 56);
+            let show_resume_row = *purpose == ResolutionPurpose::Play && resume_secs.is_some();
+            let popup_w = area.width.saturating_sub(4).clamp(36, 58);
             let list_rows = if *loading {
                 3u16
             } else {
                 (options.len() as u16).clamp(2, 10)
             };
-            let popup_h = (list_rows + 6).min(area.height.saturating_sub(2));
+            let extra_h: u16 = if show_resume_row { 1 } else { 0 };
+            let popup_h = (list_rows + 6 + extra_h).min(area.height.saturating_sub(2));
             let rect = centered_rect(popup_w, popup_h, area);
 
             frame.render_widget(Clear, rect);
@@ -1142,10 +1389,11 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(1),
-                    Constraint::Length(1),
-                    Constraint::Min(1),
-                    Constraint::Length(1),
+                    Constraint::Length(1),       // 0: Video title
+                    Constraint::Length(1),       // 1: Divider
+                    Constraint::Length(extra_h), // 2: Optional Resume toggle row
+                    Constraint::Min(1),          // 3: Loading / options list
+                    Constraint::Length(1),       // 4: Hints
                 ])
                 .split(Rect {
                     x: inner.x + 1,
@@ -1171,6 +1419,45 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
                 chunks[1],
             );
 
+            if show_resume_row && let Some(secs) = *resume_secs {
+                let ts = format_duration_secs(secs);
+                let row_w = chunks[2].width as usize;
+                let (left_txt, right_hint, icon_color, left_color) = if *resume_enabled {
+                    let verb = if *from_url_timestamp {
+                        "Starts at"
+                    } else {
+                        "Resumes at"
+                    };
+                    (
+                        format!("{verb} {ts}"),
+                        "[0] From 0:00",
+                        Color::Yellow,
+                        Color::White,
+                    )
+                } else {
+                    (
+                        "Starting from 0:00".to_string(),
+                        "[0] Resume",
+                        Color::DarkGray,
+                        Color::DarkGray,
+                    )
+                };
+                let mut r_spans = vec![
+                    Span::styled("↺ ", Style::default().fg(icon_color)),
+                    Span::styled(left_txt.clone(), Style::default().fg(left_color)),
+                ];
+                let left_w = 2 + UnicodeWidthStr::width(left_txt.as_str());
+                let right_w = UnicodeWidthStr::width(right_hint);
+                if row_w > left_w + right_w + 2 {
+                    r_spans.push(Span::raw(" ".repeat(row_w - left_w - right_w)));
+                    r_spans.push(Span::styled(
+                        right_hint,
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                frame.render_widget(Paragraph::new(Line::from(r_spans)), chunks[2]);
+            }
+
             if *loading {
                 let status_text = if loading_msg.is_empty() {
                     "Fetching available formats..."
@@ -1178,7 +1465,7 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
                     loading_msg.as_str()
                 };
                 let clipped_status =
-                    truncate_width(status_text, chunks[2].width.saturating_sub(3) as usize);
+                    truncate_width(status_text, chunks[3].width.saturating_sub(3) as usize);
                 let lines = vec![
                     Line::default(),
                     Line::from(vec![
@@ -1189,7 +1476,7 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
                         Span::styled(clipped_status, Style::default().fg(Color::White)),
                     ]),
                 ];
-                frame.render_widget(Paragraph::new(lines), chunks[2]);
+                frame.render_widget(Paragraph::new(lines), chunks[3]);
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![
                         Span::styled("[Enter]", Style::default().fg(Color::DarkGray)),
@@ -1197,10 +1484,10 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
                         Span::styled("[Esc]", Style::default().fg(Color::DarkGray)),
                         Span::styled(" Cancel", Style::default().fg(Color::Gray)),
                     ])),
-                    chunks[3],
+                    chunks[4],
                 );
             } else {
-                let max_vis = (chunks[2].height as usize).max(1);
+                let max_vis = (chunks[3].height as usize).max(1);
                 let scroll_start = selected.saturating_sub(max_vis - 1);
                 let mut lines = Vec::with_capacity(options.len().min(max_vis));
                 for (i, opt) in options.iter().enumerate().skip(scroll_start).take(max_vis) {
@@ -1228,7 +1515,7 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
                     };
                     lines.push(line);
                 }
-                frame.render_widget(Paragraph::new(lines), chunks[2]);
+                frame.render_widget(Paragraph::new(lines), chunks[3]);
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![
                         Span::styled("[Enter]", Style::default().fg(Color::DarkGray)),
@@ -1238,7 +1525,7 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
                         Span::styled("[Esc]", Style::default().fg(Color::DarkGray)),
                         Span::styled(" Cancel", Style::default().fg(Color::Gray)),
                     ])),
-                    chunks[3],
+                    chunks[4],
                 );
             }
         }
@@ -1681,74 +1968,354 @@ fn render_modal(frame: &mut Frame, app: &App, area: Rect) {
             frame.render_widget(Paragraph::new(Line::from(hints)), chunks[5]);
         }
         Modal::ConfirmClearHistory { count } => {
-            let popup_w = area.width.saturating_sub(4).clamp(36, 52);
-            let popup_h = 7u16.min(area.height.saturating_sub(2));
-            let rect = centered_rect(popup_w, popup_h, area);
-
-            frame.render_widget(Clear, rect);
-
-            let block = Block::default()
-                .title(Span::styled(
-                    " Clear Search History ",
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Gray));
-
-            let inner = block.inner(rect);
-            frame.render_widget(block, rect);
-
-            if inner.width < 12 || inner.height < 4 {
-                return;
-            }
-
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1),
-                    Constraint::Length(1),
-                    Constraint::Min(1),
-                    Constraint::Length(1),
-                ])
-                .split(Rect {
-                    x: inner.x + 1,
-                    y: inner.y,
-                    width: inner.width.saturating_sub(2),
-                    height: inner.height,
-                });
-
-            let noun = if *count == 1 { "entry" } else { "entries" };
-            let prompt_msg = truncate_width(
-                &format!("Delete all {count} saved history {noun}?"),
-                chunks[1].width.saturating_sub(3) as usize,
-            );
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        "⚠  ",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(prompt_msg, Style::default().fg(Color::White)),
-                ])),
-                chunks[1],
-            );
-
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("[Enter / Y]", Style::default().fg(Color::DarkGray)),
-                    Span::styled(" Clear all   ", Style::default().fg(Color::White)),
-                    Span::styled("[Esc / N]", Style::default().fg(Color::DarkGray)),
-                    Span::styled(" Cancel", Style::default().fg(Color::Gray)),
-                ])),
-                chunks[3],
+            render_confirm_clear_modal(
+                frame,
+                area,
+                " Clear Search History ",
+                &format!(
+                    "Delete all {count} saved history {}?",
+                    if *count == 1 { "entry" } else { "entries" }
+                ),
             );
         }
+        Modal::ConfirmClearWatchHistory { count } => {
+            render_confirm_clear_modal(
+                frame,
+                area,
+                " Clear Watch History ",
+                &format!(
+                    "Delete all {count} watch history {} & resume points?",
+                    if *count == 1 { "entry" } else { "entries" }
+                ),
+            );
+        }
+        Modal::Help { .. } => unreachable!("handled before borrow"),
     }
+}
+
+fn render_confirm_clear_modal(frame: &mut Frame, area: Rect, title: &str, prompt: &str) {
+    let popup_w = area.width.saturating_sub(4).clamp(36, 58);
+    let popup_h = 7u16.min(area.height.saturating_sub(2));
+    let rect = centered_rect(popup_w, popup_h, area);
+
+    frame.render_widget(Clear, rect);
+
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Gray));
+
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if inner.width < 12 || inner.height < 4 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(Rect {
+            x: inner.x + 1,
+            y: inner.y,
+            width: inner.width.saturating_sub(2),
+            height: inner.height,
+        });
+
+    let prompt_msg = truncate_width(prompt, chunks[1].width.saturating_sub(3) as usize);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "⚠  ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(prompt_msg, Style::default().fg(Color::White)),
+        ])),
+        chunks[1],
+    );
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("[Enter / Y]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" Clear all   ", Style::default().fg(Color::White)),
+            Span::styled("[Esc / N]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" Cancel", Style::default().fg(Color::Gray)),
+        ])),
+        chunks[3],
+    );
+}
+
+fn help_section_header(title: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        title.to_string(),
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn help_row(key: &str, desc: &str, key_w: usize, total_w: usize) -> Line<'static> {
+    let kw = UnicodeWidthStr::width(key);
+    let pad = key_w.saturating_sub(kw);
+    let desc_max = total_w.saturating_sub(key_w + 2);
+    Line::from(vec![
+        Span::styled(key.to_string(), Style::default().fg(Color::White)),
+        Span::raw(" ".repeat(pad + 2)),
+        Span::styled(
+            truncate_width(desc, desc_max),
+            Style::default().fg(Color::Gray),
+        ),
+    ])
+}
+
+fn render_help_modal(frame: &mut Frame, app: &mut App, scroll: usize, area: Rect) -> usize {
+    let browse_rows: &[(&str, &str)] = &[
+        ("Type", "Live fuzzy-filter results"),
+        ("↑/↓  PgUp/Dn", "Move / jump selection"),
+        ("Enter", "Play or resume video"),
+        ("Ctrl+R", "Always open resolution picker"),
+        ("Ctrl+D", "Download video (MKV)"),
+        ("Ctrl+A", "Download audio (MP3)"),
+        ("Ctrl+Y", "Copy video URL to clipboard"),
+        ("Ctrl+O", "Cycle sort order"),
+        ("Ctrl+H", "Open Watch History"),
+        ("Ctrl+S", "New search / paste URL"),
+        ("Ctrl+L", "Load more results / playlist"),
+        ("Esc", "Clear filter / back to search"),
+    ];
+
+    let search_rows: &[(&str, &str)] = &[
+        ("Enter", "Search query or open URL"),
+        ("Paste URL", "Video, playlist, or @channel"),
+        ("↓/↑  Ctrl+N/P", "Navigate search history"),
+        ("→ / Tab", "Accept ghost-text suggestion"),
+        ("Ctrl+H", "Open Watch History"),
+        ("Ctrl+X / Del", "Delete selected history item"),
+        ("Ctrl+K", "Clear all search history"),
+        ("Ctrl+W / U", "Delete word / clear line"),
+    ];
+
+    let history_rows: &[(&str, &str)] = &[
+        ("Ctrl+H", "Open Watch History (MRU)"),
+        ("0 / R", "Toggle Resume / 0:00 in picker"),
+        ("Ctrl+X", "Remove item (in Watch History)"),
+        ("Ctrl+K", "Clear all (in Watch History)"),
+    ];
+
+    let modal_rows: &[(&str, &str)] = &[
+        ("↑/↓  j/k", "Move selection / scroll"),
+        ("Enter", "Confirm / skip to Best (auto)"),
+        ("S / X", "Remember / forget cookie browser"),
+        ("Esc / Ctrl+C", "Cancel modal or download"),
+        ("F1 / ?", "Toggle Quick Help (? if empty)"),
+    ];
+
+    let two_col = area.width >= 94 && area.height >= 24;
+    let popup_w = if two_col {
+        area.width.saturating_sub(6).clamp(88, 102)
+    } else {
+        area.width.saturating_sub(4).clamp(44, 72)
+    }
+    .min(area.width);
+
+    let inner_w = popup_w.saturating_sub(4) as usize;
+    let content_lines: Vec<Line<'static>> = if two_col {
+        let col_w = (inner_w.saturating_sub(3)) / 2;
+        let key_w = 13usize;
+
+        let mut left: Vec<Line<'static>> = Vec::new();
+        left.push(help_section_header("Browse & Playback"));
+        for &(k, d) in browse_rows {
+            left.push(help_row(k, d, key_w, col_w));
+        }
+        left.push(Line::default());
+        left.push(help_section_header("Watch History & Resume"));
+        for &(k, d) in history_rows {
+            left.push(help_row(k, d, key_w, col_w));
+        }
+
+        let mut right: Vec<Line<'static>> = Vec::new();
+        right.push(help_section_header("Search & Direct URLs"));
+        for &(k, d) in search_rows {
+            right.push(help_row(k, d, key_w, col_w));
+        }
+        right.push(Line::default());
+        right.push(help_section_header("Modals & Global"));
+        for &(k, d) in modal_rows {
+            right.push(help_row(k, d, key_w, col_w));
+        }
+        right.push(Line::default());
+        right.push(Line::from(Span::styled(
+            "Direct URLs: watch?v=, youtu.be/,",
+            Style::default().fg(Color::DarkGray),
+        )));
+        right.push(Line::from(Span::styled(
+            "shorts/, playlist?list=, @channel",
+            Style::default().fg(Color::DarkGray),
+        )));
+
+        let max_rows = left.len().max(right.len());
+        let mut combined = Vec::with_capacity(max_rows);
+        for i in 0..max_rows {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut lw = 0usize;
+            if let Some(l) = left.get(i) {
+                for s in &l.spans {
+                    lw += UnicodeWidthStr::width(s.content.as_ref());
+                    spans.push(s.clone());
+                }
+            }
+            if lw < col_w {
+                spans.push(Span::raw(" ".repeat(col_w - lw)));
+            }
+            spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+            if let Some(r) = right.get(i) {
+                spans.extend(r.spans.iter().cloned());
+            }
+            combined.push(Line::from(spans));
+        }
+        combined
+    } else {
+        let key_w = 13usize;
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        lines.push(help_section_header("Browse & Playback"));
+        for &(k, d) in browse_rows {
+            lines.push(help_row(k, d, key_w, inner_w));
+        }
+        lines.push(Line::default());
+        lines.push(help_section_header("Search & Direct URLs"));
+        for &(k, d) in search_rows {
+            lines.push(help_row(k, d, key_w, inner_w));
+        }
+        lines.push(Line::default());
+        lines.push(help_section_header("Watch History & Resume"));
+        for &(k, d) in history_rows {
+            lines.push(help_row(k, d, key_w, inner_w));
+        }
+        lines.push(Line::default());
+        lines.push(help_section_header("Modals & Global"));
+        for &(k, d) in modal_rows {
+            lines.push(help_row(k, d, key_w, inner_w));
+        }
+        lines
+    };
+
+    let desired_h = (content_lines.len() as u16).saturating_add(6);
+    let popup_h = desired_h.min(area.height.saturating_sub(2)).max(10);
+    let rect = centered_rect(popup_w, popup_h, area);
+
+    frame.render_widget(Clear, rect);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " ❯ Quick Help & Shortcuts ",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Gray));
+
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if inner.width < 16 || inner.height < 5 {
+        app.help_max_scroll = 0;
+        return 0;
+    }
+
+    let pad_area = Rect {
+        x: inner.x + 1,
+        y: inner.y,
+        width: inner.width.saturating_sub(2),
+        height: inner.height,
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(1),    // 0: Scrollable shortcut body
+            Constraint::Length(1), // 1: Divider
+            Constraint::Length(1), // 2: Active session summary
+            Constraint::Length(1), // 3: Footer hints
+        ])
+        .split(pad_area);
+
+    let vis_h = chunks[0].height as usize;
+    let max_scroll = content_lines.len().saturating_sub(vis_h);
+    app.help_max_scroll = max_scroll;
+    let clamped_scroll = scroll.min(max_scroll);
+
+    let slice: Vec<Line<'static>> = content_lines
+        .into_iter()
+        .skip(clamped_scroll)
+        .take(vis_h)
+        .collect();
+    frame.render_widget(Paragraph::new(slice), chunks[0]);
+
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(chunks[1].width as usize),
+            Style::default().fg(Color::DarkGray),
+        )),
+        chunks[1],
+    );
+
+    let mode_lbl = match app.config.mode {
+        LaunchMode::Default => "video",
+        LaunchMode::Audio => "audio",
+        LaunchMode::Download => "download",
+    };
+    let qual_lbl = match app.config.default_quality {
+        DefaultQuality::Ask => "ask".to_string(),
+        DefaultQuality::Best => "best".to_string(),
+        DefaultQuality::Height(h) => format!("{h}p"),
+    };
+    let resume_lbl = if app.config.resume { "on" } else { "off" };
+    let session_str = format!(
+        "Session: mode={mode_lbl} · sort={} · quality={qual_lbl} · resume={resume_lbl} · history={}",
+        app.sort_label(),
+        app.watch_history.entries().len()
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_width(&session_str, chunks[2].width as usize),
+            Style::default().fg(Color::DarkGray),
+        )),
+        chunks[2],
+    );
+
+    let mut footer_spans = Vec::new();
+    if max_scroll > 0 {
+        footer_spans.push(Span::styled("[↑/↓]", Style::default().fg(Color::DarkGray)));
+        footer_spans.push(Span::styled(" Scroll   ", Style::default().fg(Color::Gray)));
+        footer_spans.push(Span::styled(
+            format!("({}/{})   ", clamped_scroll + 1, max_scroll + 1),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    footer_spans.push(Span::styled(
+        "[Esc / F1 / ?]",
+        Style::default().fg(Color::DarkGray),
+    ));
+    footer_spans.push(Span::styled(" Close", Style::default().fg(Color::White)));
+    frame.render_widget(Paragraph::new(Line::from(footer_spans)), chunks[3]);
+
+    clamped_scroll
 }
 
 fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
@@ -1940,11 +2507,23 @@ mod tests {
     use crate::youtube::{DownloadKind, build_http_client};
 
     fn make_test_app() -> App {
-        let CliOutcome::Run(cfg) =
+        let CliOutcome::Run(mut cfg) =
             AppConfig::from_args_no_default_config(["yfyt".to_string()]).unwrap()
         else {
             panic!("expected Run");
         };
+        let unique = format!(
+            "yfyt_ui_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        );
+        let tmp_base = std::env::temp_dir().join(unique);
+        cfg.history_file = tmp_base.with_extension("search_history");
+        cfg.watch_history_file = tmp_base.with_extension("watch_history.json");
+        cfg.cookie_pref_file = tmp_base.with_extension("cookie_browser");
         let (tx, _rx) = mpsc::unbounded_channel::<AppMessage>();
         App::new(*cfg, build_http_client(), Picker::halfblocks(), tx)
     }
@@ -1974,21 +2553,33 @@ mod tests {
         app.search_input = "rust".into();
         app.search_cursor = 4;
 
-        // 1. Search screen (wide & compact)
+        // 1. Search screen (wide & compact) + live URL badge detection
         let s1 = render_to_string(&mut app, 120, 32);
         assert!(s1.contains("yfyt"));
         assert!(s1.contains("Search"));
         let _s1_small = render_to_string(&mut app, 72, 20);
 
-        // 2. ConfirmClearHistory modal
+        app.search_input =
+            "https://www.youtube.com/playlist?list=PL0vfts4VzfNiI1BsIK5u7LpPaIDKMJIDN".into();
+        app.search_cursor = app.search_input.chars().count();
+        let s1_pl = render_to_string(&mut app, 120, 32);
+        assert!(s1_pl.contains("Playlist URL"));
+        assert!(s1_pl.contains("Open Playlist"));
+
+        // 2. ConfirmClearHistory & ConfirmClearWatchHistory modals
         app.modal = Some(Modal::ConfirmClearHistory { count: 5 });
         let s_clr = render_to_string(&mut app, 120, 32);
         assert!(s_clr.contains("Clear Search History"));
         assert!(s_clr.contains("Delete all 5 saved history entries?"));
+        app.modal = Some(Modal::ConfirmClearWatchHistory { count: 3 });
+        let s_clr_wh = render_to_string(&mut app, 120, 32);
+        assert!(s_clr_wh.contains("Clear Watch History"));
+        assert!(s_clr_wh.contains("Delete all 3 watch history entries"));
         app.modal = None;
 
-        // 3. Browse screen with Unicode / Emoji / CJK + fuzzy filter
+        // 3. Browse screen with Unicode / Emoji / CJK + Watch History badge + fuzzy filter
         app.screen = Screen::Browse;
+        app.browse_source = BrowseSource::Search("rust programming".into());
         app.active_query = "rust programming".into();
         app.videos = vec![
             Video {
@@ -2020,6 +2611,8 @@ mod tests {
                 relevance_rank: 1,
             },
         ];
+        app.watch_history
+            .record_playback(&app.videos[0], Some(90.0), Some(149.0), false);
         app.filter_input = "rust".into();
         app.rebuild_filtered(None);
 
@@ -2028,6 +2621,7 @@ mod tests {
         assert!(s2.contains("Fireship"));
         assert!(s2.contains("2.7M views"));
         assert!(s2.contains("2:29"));
+        assert!(s2.contains("Resume 1:30"));
 
         // Standard 80-col Kitty split-pane (72..99 cols — STILL shows preview pane!)
         let s2_std = render_to_string(&mut app, 80, 24);
@@ -2042,7 +2636,7 @@ mod tests {
         // Ultra-compact (< 16 rows)
         let _s2_tiny = render_to_string(&mut app, 64, 12);
 
-        // 4. Resolution picker modal
+        // 4. Resolution picker modal with Resume row
         let vid = app.videos[0].clone();
         app.modal = Some(Modal::Resolution {
             video: vid.clone(),
@@ -2050,6 +2644,9 @@ mod tests {
             loading: false,
             loading_msg: String::new(),
             used_cookies: None,
+            resume_secs: Some(90.0),
+            resume_enabled: true,
+            from_url_timestamp: false,
             options: vec![FormatOption::best_auto(), FormatOption::for_height(1080)],
             selected: 1,
             task: None,
@@ -2057,6 +2654,8 @@ mod tests {
         let s3 = render_to_string(&mut app, 120, 32);
         assert!(s3.contains("Resolution ❯"));
         assert!(s3.contains("1080p  · Full HD"));
+        assert!(s3.contains("Resumes at 1:30"));
+        assert!(s3.contains("[0] From 0:00"));
 
         // 5. Download progress modal with braille bar
         app.modal = Some(Modal::Download {
@@ -2112,7 +2711,22 @@ mod tests {
         assert!(s5.contains("Firefox"));
         assert!(s5.contains("Remember"));
 
-        // 7. Horizontal scroll window keeps long inputs & Unicode cursors visible
+        // 7. Quick Help overlay (wide 2-column & compact 1-column scrollable)
+        app.modal = Some(Modal::Help { scroll: 0 });
+        let s6_wide = render_to_string(&mut app, 120, 32);
+        assert!(s6_wide.contains("Quick Help & Shortcuts"));
+        assert!(s6_wide.contains("Browse & Playback"));
+        assert!(s6_wide.contains("Watch History & Resume"));
+        assert!(s6_wide.contains("Search & Direct URLs"));
+        assert_eq!(app.help_max_scroll, 0);
+
+        let s6_compact = render_to_string(&mut app, 80, 20);
+        assert!(s6_compact.contains("Quick Help & Shortcuts"));
+        assert!(s6_compact.contains("Scroll"));
+        assert!(app.help_max_scroll > 0);
+        let _ = std::fs::remove_file(&app.config.watch_history_file);
+
+        // 8. Horizontal scroll window keeps long inputs & Unicode cursors visible
         let (vis, col) = visible_input_window("abcdefghijklmnopqrstuvwxyz", 26, 10);
         assert_eq!(vis, "qrstuvwxyz");
         assert_eq!(col, 10);

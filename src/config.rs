@@ -25,6 +25,9 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# yfyt configuration file
 # "ask" (default) | "best" | "2160" | "1440" | "1080" | "720" | "480" | "360"
 # quality = "ask"
 
+# Automatically resume videos from their last watched position (default: true)
+# resume = true
+
 # Force yt-dlp search backend instead of fast native InnerTube API
 # force_ytdlp_search = false
 
@@ -125,6 +128,7 @@ struct FileConfig {
     mode: Option<String>,
     sort: Option<String>,
     quality: Option<String>,
+    resume: Option<bool>,
     force_ytdlp_search: Option<bool>,
     cache_dir: Option<String>,
     state_dir: Option<String>,
@@ -140,10 +144,13 @@ pub struct AppConfig {
     pub cache_dir: PathBuf,
     pub download_dir: PathBuf,
     pub history_file: PathBuf,
+    pub watch_history_file: PathBuf,
     pub cookie_pref_file: PathBuf,
     pub mode: LaunchMode,
     pub default_sort: SortMode,
     pub default_quality: DefaultQuality,
+    pub resume: bool,
+    pub start_in_history: bool,
     pub initial_query: Option<String>,
     pub force_ytdlp_search: bool,
     pub explicit_cookies: Option<CookieSource>,
@@ -184,6 +191,8 @@ impl AppConfig {
         let mut cli_mode: Option<LaunchMode> = None;
         let mut cli_sort: Option<SortMode> = None;
         let mut cli_quality: Option<DefaultQuality> = None;
+        let mut cli_resume: Option<bool> = None;
+        let mut cli_start_in_history = false;
         let mut cli_force_ytdlp = false;
         let mut cli_cookies: Option<CookieSource> = None;
         let mut cli_cookies_disabled: Option<bool> = None;
@@ -201,6 +210,14 @@ impl AppConfig {
                     }
                     "--download" => {
                         cli_mode = Some(LaunchMode::Download);
+                        continue;
+                    }
+                    "--history" => {
+                        cli_start_in_history = true;
+                        continue;
+                    }
+                    "--no-resume" => {
+                        cli_resume = Some(false);
                         continue;
                     }
                     "--ytdlp" => {
@@ -352,6 +369,7 @@ impl AppConfig {
         let mode = cli_mode.or(file_mode).unwrap_or(LaunchMode::Default);
         let default_sort = cli_sort.or(file_sort).unwrap_or(SortMode::Newest);
         let default_quality = cli_quality.or(file_quality).unwrap_or(DefaultQuality::Ask);
+        let resume = cli_resume.or(file_cfg.resume).unwrap_or(true);
         let force_ytdlp_search = cli_force_ytdlp || file_cfg.force_ytdlp_search.unwrap_or(false);
 
         let initial_query = {
@@ -368,6 +386,7 @@ impl AppConfig {
         let state_dir = resolve_state_dir(&home, file_cfg.state_dir.as_deref());
         let download_dir = resolve_download_dir(&home, file_cfg.download_dir.as_deref());
         let history_file = state_dir.join("search_history");
+        let watch_history_file = state_dir.join("watch_history.json");
         let cookie_pref_file = state_dir.join("cookie_browser");
 
         let env_cookies = if allow_default_config {
@@ -413,10 +432,13 @@ impl AppConfig {
             cache_dir,
             download_dir,
             history_file,
+            watch_history_file,
             cookie_pref_file,
             mode,
             default_sort,
             default_quality,
+            resume,
+            start_in_history: cli_start_in_history,
             initial_query,
             force_ytdlp_search,
             explicit_cookies,
@@ -818,10 +840,16 @@ pub fn print_help(bin_name: &str) {
     println!();
     println!("  \x1b[1;97myfyt\x1b[0m  —  Minimalist YouTube CLI & TUI (Rust)");
     println!();
-    println!("  \x1b[97mUsage:\x1b[0m  {bin_name} [options] [query]");
+    println!("  \x1b[97mUsage:\x1b[0m  {bin_name} [options] [query | YouTube URL]");
     println!();
     println!("  \x1b[90m--audio\x1b[0m                       Play audio only on Enter");
     println!("  \x1b[90m--download\x1b[0m                    Download video directly on Enter");
+    println!(
+        "  \x1b[90m--history\x1b[0m                     Open Watch History directly on startup"
+    );
+    println!(
+        "  \x1b[90m--no-resume\x1b[0m                   Start videos from 0:00 instead of resuming"
+    );
     println!(
         "  \x1b[90m--ytdlp\x1b[0m                       Force yt-dlp search backend instead of InnerTube"
     );
@@ -846,21 +874,27 @@ pub fn print_help(bin_name: &str) {
     println!("  \x1b[90m--version\x1b[0m                     Show version");
     println!();
     println!("  \x1b[97mControls (Browse):\x1b[0m");
-    println!("  \x1b[90mEnter\x1b[0m       Play video (or audio/download per mode/quality)");
-    println!("  \x1b[90mCtrl+R\x1b[0m      Always open resolution picker");
+    println!(
+        "  \x1b[90mEnter\x1b[0m       Play / resume video (or audio/download per mode/quality)"
+    );
+    println!("  \x1b[90mCtrl+R\x1b[0m      Always open resolution picker (with resume toggle)");
     println!("  \x1b[90mCtrl+D\x1b[0m      Download video (select resolution)");
     println!("  \x1b[90mCtrl+A\x1b[0m      Download MP3 audio");
     println!("  \x1b[90mCtrl+Y\x1b[0m      Copy video URL to clipboard");
     println!("  \x1b[90mCtrl+O\x1b[0m      Cycle sort (Newest / Relevance / Views)");
-    println!("  \x1b[90mCtrl+S\x1b[0m      New search");
-    println!("  \x1b[90mCtrl+L\x1b[0m      Load more results");
+    println!("  \x1b[90mCtrl+H\x1b[0m      Open Watch History (Continue Watching)");
+    println!("  \x1b[90mCtrl+S\x1b[0m      New search or paste YouTube URL / playlist");
+    println!("  \x1b[90mCtrl+L\x1b[0m      Load more results / playlist items");
+    println!("  \x1b[90mF1 / ?\x1b[0m      Quick help overlay (? when filter/input is empty)");
     println!("  \x1b[90mEsc\x1b[0m         Clear filter / Back to search / Quit");
     println!();
     println!("  \x1b[97mControls (Search):\x1b[0m");
     println!("  \x1b[90m↓ / ↑\x1b[0m       Navigate search history");
     println!("  \x1b[90m→ / Tab\x1b[0m     Accept ghost-text suggestion");
+    println!("  \x1b[90mCtrl+H\x1b[0m      Open Watch History");
     println!("  \x1b[90mCtrl+X\x1b[0m      Delete selected history item (or Del)");
     println!("  \x1b[90mCtrl+K\x1b[0m      Clear all search history");
+    println!("  \x1b[90mF1 / ?\x1b[0m      Quick help overlay (? when input is empty)");
     println!();
     println!("  \x1b[97mEnvironment:\x1b[0m");
     println!("  \x1b[90mYFYT_CONFIG\x1b[0m               Path to config.toml");
@@ -953,13 +987,19 @@ mod tests {
             Some(CookieSource::File(PathBuf::from("/tmp/c.txt")))
         );
 
-        let Ok(CliOutcome::Run(cfg6)) =
-            parse(&["bin", "--cookies-from-browser=brave", "--no-cookies"])
-        else {
+        let Ok(CliOutcome::Run(cfg6)) = parse(&[
+            "bin",
+            "--cookies-from-browser=brave",
+            "--no-cookies",
+            "--history",
+            "--no-resume",
+        ]) else {
             panic!("expected Run");
         };
         assert!(cfg6.cookies_disabled);
         assert_eq!(cfg6.explicit_cookies, None);
+        assert!(cfg6.start_in_history);
+        assert!(!cfg6.resume);
 
         assert!(parse(&["bin", "--cookies-from-browser"]).is_err());
         assert!(parse(&["bin", "--cookies="]).is_err());
@@ -991,6 +1031,7 @@ mod tests {
         assert_eq!(default_loaded.mode, LaunchMode::Default);
         assert_eq!(default_loaded.default_sort, SortMode::Newest);
         assert_eq!(default_loaded.default_quality, DefaultQuality::Ask);
+        assert!(default_loaded.resume);
 
         // 2. Populated config.toml sets defaults; CLI flags override them cleanly
         fs::write(
@@ -999,6 +1040,7 @@ mod tests {
 mode = "audio"
 sort = "relevance"
 quality = "1080p"
+resume = false
 force_ytdlp_search = true
 download_dir = "~/CustomVideos"
 mpv_args = ["--hwdec=vaapi", "--ao=pipewire"]
@@ -1013,6 +1055,7 @@ cookies_from_browser = "firefox"
         assert_eq!(from_file.mode, LaunchMode::Audio);
         assert_eq!(from_file.default_sort, SortMode::Relevance);
         assert_eq!(from_file.default_quality, DefaultQuality::Height(1080));
+        assert!(!from_file.resume);
         assert!(from_file.force_ytdlp_search);
         assert!(from_file.download_dir.ends_with("CustomVideos"));
         assert_eq!(
