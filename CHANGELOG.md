@@ -5,6 +5,17 @@ All notable changes to `yfyt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-07
+
+### Security
+- **Subprocess Argument Hardening (`mpv` & `yt-dlp`)**: Added explicit `--` end-of-options separators before positional URL / `ytsearch50:` arguments across `mpv` and all 6 `yt-dlp` invocations, strictly validated `http(s)://` whitespace-free URLs and `https://` thumbnail URLs in `WatchHistory::load`, validated channel handle/custom-URL segments (`is_safe_channel_segment`), and sanitized terminal status lines prior to `mpv` launch.
+- **Installer & Cache Hardening**: Added version tag validation (`validate_tag`), exclusive `mktemp` staging, and case-insensitive SHA-256 comparison in `install.sh`; enforced a 10 MiB streamed size cap on HTTP thumbnail responses, exclusive `.part` creation (`create_new(true)`), and `symlink_metadata` checks in `cleanup_cache` and `finalize_staged_downloads`.
+
+### Fixed
+- **Unified Atomic State Writer & Config Race Fix**: Consolidated search history, watch history, and cookie preference persistence onto a single exclusive `0600` atomic writer (`write_private_atomic` with automatic `.tmp` cleanup), removed the `path.exists()` TOCTOU check in `write_default_config`, and added `~/` expansion for `file:~/...` saved cookie preferences.
+- **TUI State & Metadata Edge Cases**: Handled `spawn_blocking` join failures on the in-RAM thumbnail fast path so `thumbs_in_flight` can never stall, reset mouse double-click timers across filter edits / keypresses / screen switches, normalized `relevance_rank` & duplicate IDs across paginated search pages, upgraded YouTube CDN `http://` thumbnail URLs to `https://`, supported `time_continue=` timestamps, and improved `"Yesterday"` / `"Premieres"` metadata parsing.
+- **Fuzzy-Filter Optimization, Docs & CI**: Reused a single buffer in `rebuild_filtered` to eliminate per-item heap allocations while typing, documented `Enter` in `yfyt --help`, clarified `/@channel` in Quick Help, aligned `README.md` Kitty/config docs, and added `PKGBUILD`/`.SRCINFO` validation to CI.
+
 ## [0.4.1] - 2026-12-07
 
 ### Fixed

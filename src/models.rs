@@ -1,4 +1,10 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct Video {
@@ -160,6 +166,82 @@ pub fn is_safe_cache_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Atomically write `bytes` to `path` via an exclusive (`create_new`, `0600` on Unix) temporary
+/// sibling file + `fsync` + `rename`, cleaning up the temporary file on any intermediate error.
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+
+    let (mut file, tmp_path) = {
+        let mut opened = None;
+        let mut last_err = None;
+        for _ in 0..16 {
+            let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut raw = path.as_os_str().to_os_string();
+            raw.push(format!(".{pid}.{seq}.{nanos}.tmp"));
+            let candidate = PathBuf::from(raw);
+            match open_exclusive_private_file(&candidate) {
+                Ok(f) => {
+                    opened = Some((f, candidate));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match opened {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "Failed to create unique temporary state file",
+                    )
+                }));
+            }
+        }
+    };
+
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
+
+    fs::rename(&tmp_path, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp_path);
+    })
+}
+
+#[cfg(unix)]
+fn open_exclusive_private_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_exclusive_private_file(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
 /// Format view counts compactly without printing `1000.0K` / `1000.0M`.
 pub fn format_views(count: Option<u64>) -> String {
     let Some(n) = count else {
@@ -184,6 +266,9 @@ pub fn parse_views_text(raw: &str) -> Option<u64> {
     let lower = raw.to_ascii_lowercase();
     if lower.contains("no views") {
         return Some(0);
+    }
+    if lower.contains("premiere") || lower.contains("scheduled") || lower.contains("waiting") {
+        return None;
     }
 
     // Grab the first token containing digits
@@ -249,8 +334,11 @@ pub fn parse_published_text_to_ts(raw: &str) -> Option<i64> {
     let lower = raw.to_ascii_lowercase();
     let now = now_unix_secs();
 
-    if lower.contains("just now") {
+    if lower.contains("just now") || lower.contains("moment") {
         return Some(now);
+    }
+    if lower.contains("yesterday") {
+        return Some(now.saturating_sub(86_400));
     }
 
     // Find the first non-negative integer in the string and the word immediately following it
@@ -490,5 +578,45 @@ mod tests {
         assert_eq!(parse_duration_str_to_secs("12:99"), None);
         assert_eq!(format_relative_time(now_unix_secs()), "Just now");
         assert_eq!(format_relative_time(now_unix_secs() - 3_600), "1h ago");
+    }
+
+    #[test]
+    fn test_write_private_atomic_and_metadata_edge_cases() {
+        assert_eq!(parse_views_text("Premieres 12/25/25, 4:00 PM"), None);
+        assert_eq!(parse_views_text("120 waiting"), None);
+        assert_eq!(parse_views_text("Scheduled for tomorrow"), None);
+
+        let now = now_unix_secs();
+        let y_ts = parse_published_text_to_ts("Streamed yesterday").expect("yesterday timestamp");
+        assert!((now - y_ts - 86_400).abs() <= 5);
+        let m_ts = parse_published_text_to_ts("moments ago").expect("moments ago timestamp");
+        assert!((now - m_ts).abs() <= 5);
+
+        let dir = std::env::temp_dir().join(format!(
+            "yfyt_atomic_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let target = dir.join("state.txt");
+        write_private_atomic(&target, b"first").unwrap();
+        write_private_atomic(&target, b"second").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1, "no leftover .tmp files should remain");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

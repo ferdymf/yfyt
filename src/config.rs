@@ -595,31 +595,45 @@ impl AppConfig {
     }
 
     pub fn display_download_dir(&self) -> String {
-        if let Some(home) = env::var_os("HOME") {
+        let raw = if let Some(home) = env::var_os("HOME") {
             let home_path = Path::new(&home);
             if let Ok(rel) = self.download_dir.strip_prefix(home_path) {
                 if rel.as_os_str().is_empty() {
-                    return "~".to_string();
+                    "~".to_string()
+                } else {
+                    format!("~/{}", rel.display())
                 }
-                return format!("~/{}", rel.display());
+            } else {
+                self.download_dir.display().to_string()
             }
-        }
-        self.download_dir.display().to_string()
+        } else {
+            self.download_dir.display().to_string()
+        };
+        sanitize_text(&raw)
     }
 }
 
 /// Write a commented default `config.toml` template if it does not already exist.
 /// Returns `Ok(true)` if created, `Ok(false)` if a file already existed at `path`.
 pub fn write_default_config(path: &Path) -> std::io::Result<bool> {
-    if path.exists() {
-        return Ok(false);
-    }
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
-    let mut file = create_config_file(path)?;
-    file.write_all(DEFAULT_CONFIG_TEMPLATE.as_bytes())?;
-    file.sync_all()?;
+    let mut file = match create_config_file(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if let Err(err) = file
+        .write_all(DEFAULT_CONFIG_TEMPLATE.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
     Ok(true)
 }
 
@@ -978,6 +992,7 @@ pub fn print_help(bin_name: &str) {
     println!("  \x1b[90mCtrl+C\x1b[0m      Quit");
     println!();
     println!("  \x1b[97mControls (Search):\x1b[0m");
+    println!("  \x1b[90mEnter\x1b[0m       Search query / open URL (or Quit when empty)");
     println!("  \x1b[90m↓ / ↑\x1b[0m       Navigate search history");
     println!("  \x1b[90m→ / Tab\x1b[0m     Accept ghost-text suggestion");
     println!("  \x1b[90mCtrl+W / U\x1b[0m  Delete word / delete to start of line");

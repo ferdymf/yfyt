@@ -2933,7 +2933,7 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, scroll: usize, area: Rect
             Style::default().fg(Color::DarkGray),
         )));
         right.push(Line::from(Span::styled(
-            "shorts/, playlist?list=, @channel",
+            "shorts/, playlist?list=, /@channel",
             Style::default().fg(Color::DarkGray),
         )));
 
@@ -2983,7 +2983,7 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, scroll: usize, area: Rect
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
             truncate_width(
-                "Direct URLs: watch?v=, youtu.be/, shorts/, playlist?list=, @channel",
+                "Direct URLs: watch?v=, youtu.be/, shorts/, playlist?list=, /@channel",
                 inner_w,
             ),
             Style::default().fg(Color::DarkGray),

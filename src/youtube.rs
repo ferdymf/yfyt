@@ -125,7 +125,7 @@ pub fn parse_youtube_input(raw: &str) -> Option<YouTubeTarget> {
                 match k {
                     "v" if q_v.is_none() => q_v = Some(v),
                     "list" if q_list.is_none() => q_list = Some(v),
-                    "t" | "start" if q_t.is_none() => q_t = Some(v),
+                    "t" | "start" | "time_continue" if q_t.is_none() => q_t = Some(v),
                     _ => {}
                 }
             }
@@ -136,7 +136,7 @@ pub fn parse_youtube_input(raw: &str) -> Option<YouTubeTarget> {
     {
         for pair in frag.split('&') {
             if let Some((k, v)) = pair.split_once('=')
-                && matches!(k, "t" | "start")
+                && matches!(k, "t" | "start" | "time_continue")
                 && !v.is_empty()
             {
                 q_t = Some(v);
@@ -206,7 +206,7 @@ pub fn parse_youtube_input(raw: &str) -> Option<YouTubeTarget> {
                 start_secs,
             })
         }
-        [handle, rest @ ..] if handle.starts_with('@') && handle.len() >= 2 => {
+        [handle, rest @ ..] if handle.starts_with('@') && is_safe_channel_segment(&handle[1..]) => {
             let tab = normalize_channel_tab(rest.first().copied());
             Some(YouTubeTarget::Channel {
                 url: format!("https://www.youtube.com/{handle}/{tab}"),
@@ -220,7 +220,7 @@ pub fn parse_youtube_input(raw: &str) -> Option<YouTubeTarget> {
                 label: (*cid).to_string(),
             })
         }
-        [kind @ ("c" | "user"), name, rest @ ..] if !name.is_empty() => {
+        [kind @ ("c" | "user"), name, rest @ ..] if is_safe_channel_segment(name) => {
             let tab = normalize_channel_tab(rest.first().copied());
             Some(YouTubeTarget::Channel {
                 url: format!("https://www.youtube.com/{kind}/{name}/{tab}"),
@@ -250,6 +250,19 @@ fn is_valid_playlist_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Validate a YouTube channel handle/custom URL path segment (blocks `..`, control chars, or
+/// URL injection characters while allowing standard handles, dots, hyphens, and percent-encoded UTF-8).
+fn is_safe_channel_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 128
+        && seg != "."
+        && seg != ".."
+        && !seg.starts_with('-')
+        && seg
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '%'))
 }
 
 /// Mix lists (`RD*`, except official `RDCLAK*`) and private user lists (`WL`, `LL`)
@@ -558,13 +571,7 @@ fn parse_video_renderer(vr: &Value, rank: usize) -> Option<Video> {
         .and_then(|arr| arr.last())
         .and_then(|t| t.get("url"))
         .and_then(Value::as_str)
-        .map(|u| {
-            if u.starts_with("//") {
-                format!("https:{u}")
-            } else {
-                u.to_string()
-            }
-        });
+        .map(normalize_thumb_url);
 
     Some(Video {
         url: format!("https://www.youtube.com/watch?v={id}"),
@@ -809,6 +816,17 @@ fn json_as_u64(val: &Value) -> Option<u64> {
 fn normalize_thumb_url(u: &str) -> String {
     if u.starts_with("//") {
         format!("https:{u}")
+    } else if let Some(rest) = strip_prefix_ascii_ci(u, "http://") {
+        // Upgrade HTTP thumbnail URLs on YouTube image CDNs so HTTPS-only cache fetches succeed
+        let host = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+        if host.ends_with("ytimg.com")
+            || host.ends_with("ggpht.com")
+            || host.ends_with("googleusercontent.com")
+        {
+            format!("https://{rest}")
+        } else {
+            u.to_string()
+        }
     } else {
         u.to_string()
     }
@@ -837,7 +855,8 @@ async fn fetch_single_video_ytdlp(
     if let Some(src) = cookie_source {
         cmd.args(src.ytdlp_args());
     }
-    cmd.arg(&url)
+    cmd.arg("--")
+        .arg(&url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1315,7 +1334,8 @@ pub async fn fetch_playlist_or_channel_ytdlp(
     if let Some(src) = cookie_source {
         cmd.args(src.ytdlp_args());
     }
-    cmd.arg(url)
+    cmd.arg("--")
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1487,6 +1507,7 @@ pub async fn search_ytdlp(query: &str, ytdlp_js_args: &[String]) -> Result<Vec<V
         "youtubetab:approximate_date",
     ])
     .args(ytdlp_js_args)
+    .arg("--")
     .arg(format!("ytsearch50:{query}"))
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
@@ -1540,7 +1561,8 @@ pub async fn fetch_formats(
     if let Some(src) = cookie_source {
         cmd.args(src.ytdlp_args());
     }
-    cmd.arg(url)
+    cmd.arg("--")
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1599,6 +1621,7 @@ pub async fn probe_auth_required(url: &str, ytdlp_js_args: &[String]) -> Option<
         "10",
     ])
     .args(ytdlp_js_args)
+    .arg("--")
     .arg(url)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
@@ -1815,7 +1838,9 @@ fn finalize_staged_downloads(
     let mut staged_files: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(staging_dir)?.flatten() {
         let path = entry.path();
-        if entry.metadata().is_ok_and(|m| m.is_file()) && !is_temp_partial_file(&path) {
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+            && !is_temp_partial_file(&path)
+        {
             staged_files.push(path);
         }
     }
@@ -1889,6 +1914,7 @@ pub async fn run_download(
                 "--no-overwrites",
                 "-o",
                 &output_tmpl,
+                "--",
                 &url,
             ]);
         }
@@ -1902,6 +1928,7 @@ pub async fn run_download(
                 "--no-overwrites",
                 "-o",
                 &output_tmpl,
+                "--",
                 &url,
             ]);
         }
@@ -2263,6 +2290,37 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
                 url: "https://www.youtube.com/@rust/streams".to_string(),
                 label: "@rust".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn test_url_channel_segment_validation_time_continue_and_thumb_upgrade() {
+        assert_eq!(
+            parse_youtube_input("https://www.youtube.com/@--exec=id"),
+            None
+        );
+        assert_eq!(
+            parse_youtube_input("https://www.youtube.com/c/bad;cmd"),
+            None
+        );
+        let tc =
+            parse_youtube_input("https://www.youtube.com/watch?v=dQw4w9WgXcQ&time_continue=95")
+                .expect("should parse time_continue");
+        assert_eq!(
+            tc,
+            YouTubeTarget::Video {
+                video_id: "dQw4w9WgXcQ".to_string(),
+                start_secs: Some(95),
+            }
+        );
+
+        assert_eq!(
+            normalize_thumb_url("http://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"),
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".to_string()
+        );
+        assert_eq!(
+            normalize_thumb_url("http://evil.example/thumb.jpg"),
+            "http://evil.example/thumb.jpg".to_string()
         );
     }
 

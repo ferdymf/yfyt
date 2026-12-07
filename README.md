@@ -31,7 +31,7 @@
 - **Direct URL, Playlist & Channel Support**: Pass or paste any YouTube video URL (`watch?v=`, `youtu.be/`, `shorts/`, `live/`, including `&t=` timestamps), playlist URL (`playlist?list=`, or `watch?v=...&list=...` focusing the exact video in playlist order with live pagination), or channel URL (`/@handle`, `/channel/...`) directly via CLI or inside the Search box.
 - **Continue Watching (Watch History & Resume)**: Automatically tracks playback progress via a lightweight ephemeral `mpv` Lua hook (stored privately at `0600` in `watch_history.json`) and resumes half-watched videos right where you left off. Press `Ctrl+H` (or run `yfyt --history`) to browse your Watch History with inline `↺` / `✓` progress badges, toggle resume vs. `0:00` (`0` / `R`) in the resolution picker, or disable auto-resume with `--no-resume` / `resume = false`.
 - **Quick Help Overlay**: Press `F1` anywhere (or `?` when the search/filter box is empty) to open a responsive cheatsheet modal (2-column layout on wide screens, scrollable single column on compact terminals) with your active session settings.
-- **Zero-Flicker Thumbnail Previews**: Parallel HTTP/2 prefetch worker pool + atomic disk cache (auto-evicts oldest thumbnails above 200 MB) rendered via Kitty Graphics Protocol (POSIX shared memory + Unicode placeholders), Sixel, iTerm2, or Unicode Halfblocks.
+- **Zero-Flicker Thumbnail Previews**: Parallel HTTP/2 prefetch worker pool + atomic disk cache (auto-evicts oldest thumbnails above 200 MB) rendered via Kitty Graphics Protocol (Unicode virtual placeholders), Sixel, iTerm2, or Unicode Halfblocks.
 - **Instant Live Fuzzy Filtering & Sorting**: Type directly on the results screen to fuzzy-filter with `nucleo-matcher` (Helix's fuzzy engine) with matched-character highlighting, and cycle sort order (**Newest** → **Relevance** → **Views**) via `Ctrl+O` while preserving your selected video.
 - **Fish-Style Search History**: Inline ghost-text autosuggestions (`→` / `Tab`), scrollable recent history (`↓` / `↑`), single-entry deletion (`Ctrl+X` / `Del`), and clear-all confirmation modal (`Ctrl+K`), stored privately (`0600`) with atomic writes.
 - **In-TUI Resolution Picker, Background Downloads & Progress Pill**:
@@ -52,7 +52,7 @@ Thumbnail previews are powered by [`ratatui-image`](https://github.com/benjajaja
 
 | Terminal | Graphics Protocol |
 |---|---|
-| **Kitty**, **Ghostty** | Kitty Graphics Protocol (POSIX SHM + Unicode placeholders) |
+| **Kitty**, **Ghostty** | Kitty Graphics Protocol (Unicode virtual placeholders) |
 | **WezTerm**, **iTerm2** | iTerm2 inline images |
 | **Foot**, **XTerm**, **mlterm**, **Contour** | Sixel |
 | **Alacritty**, **GNOME Terminal**, **SSH / tmux** | Unicode Halfblocks fallback |
@@ -113,7 +113,7 @@ curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh
 Optional installer flags:
 ```bash
 # Install a specific version:
-curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.4.1
+curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.4.2
 
 # Install system-wide (e.g. /usr/local/bin):
 curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sudo sh -s -- --dir /usr/local/bin
@@ -147,8 +147,8 @@ Download the latest release archive (`linux`/`macos`, `x86_64`/`arm64`) from [**
 
 ```bash
 # Example (Linux x86_64 — adjust os & arch for your platform):
-tar -xzf yfyt-v0.4.1-linux-x86_64.tar.gz
-install -Dm755 yfyt-v0.4.1-linux-x86_64/yfyt ~/.local/bin/yfyt
+tar -xzf yfyt-v0.4.2-linux-x86_64.tar.gz
+install -Dm755 yfyt-v0.4.2-linux-x86_64/yfyt ~/.local/bin/yfyt
 ```
 
 ### Install directly with Cargo
@@ -295,8 +295,13 @@ resume = true
 # Force yt-dlp search instead of InnerTube
 force_ytdlp_search = false
 
+# UI glyph set: "auto" (Nerd Font unless NO_NERD_FONT=1) | "nerd" | "plain"
+icons = "auto"
+
 # Custom directories (supports leading "~/")
 download_dir = "~/Videos/yfyt"
+# cache_dir = "~/.cache/yfyt"
+# state_dir = "~/.local/state/yfyt"
 
 # Extra flags passed to mpv (array or shell-quoted string)
 mpv_args = ["--hwdec=vaapi", "--ao=pipewire"]
@@ -342,7 +347,7 @@ mpv_args = ["--hwdec=vaapi", "--ao=pipewire"]
 ## Troubleshooting
 
 - **Missing resolutions or `yt-dlp` format warnings**: Install `deno` (recommended) or `node` — `yfyt` detects them automatically and passes `--js-runtimes` to `yt-dlp` and `mpv`.
-- **Icons show as boxes (`□`)**: Configure your terminal to use a [Nerd Font](https://www.nerdfonts.com/) (e.g. JetBrainsMono Nerd Font, FiraCode Nerd Font).
+- **Icons show as boxes (`□`)**: Configure your terminal to use a [Nerd Font](https://www.nerdfonts.com/) (e.g. JetBrainsMono Nerd Font, FiraCode Nerd Font), or switch to standard Unicode glyphs with `yfyt --plain-icons` / `icons = "plain"` in `config.toml`.
 - **Hardware decoding issues in `mpv`**: By default `yfyt` passes `--hwdec=auto-safe` and respects `~/.config/mpv/mpv.conf`. Override via `YFYT_MPV_ARGS="--hwdec=no"` or your preferred backend.
 - **Age-restricted / sign-in required videos**: `yfyt` automatically detects age-restricted videos and prompts to use your local browser's cookies via `yt-dlp` / `mpv`. On Linux, **Firefox** works out of the box without keyring decryption; Chromium/Brave require an unlocked OS keyring (or pass `--cookies /path/to/cookies.txt`). On macOS, Safari requires Full Disk Access for your terminal.
 - **InnerTube search fails or returns unexpected results**: Run with `yfyt --ytdlp "<query>"` (note that `yfyt` already falls back to `yt-dlp` automatically on network/schema errors).

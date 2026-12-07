@@ -1,13 +1,12 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
     Video, format_age_from_ts, format_duration_secs, is_valid_video_id, now_unix_secs,
-    parse_duration_str_to_secs, sanitize_text,
+    parse_duration_str_to_secs, sanitize_text, write_private_atomic,
 };
 
 pub const WATCH_HISTORY_MAX: usize = 200;
@@ -165,10 +164,20 @@ impl WatchHistory {
                     let mut seen = HashSet::new();
                     let mut out = Vec::new();
                     for mut entry in raw {
-                        entry.id = entry.id.trim().to_string();
+                        entry.id = sanitize_text(&entry.id);
                         entry.title = sanitize_text(&entry.title);
                         entry.channel = sanitize_text(&entry.channel);
-                        if entry.id.is_empty() || entry.title.is_empty() || entry.url.is_empty() {
+                        entry.duration = sanitize_text(&entry.duration);
+                        entry.views_display = sanitize_text(&entry.views_display);
+                        entry.age_display = sanitize_text(&entry.age_display);
+                        entry.url = sanitize_text(&entry.url);
+                        entry.thumb_url = entry.thumb_url.map(|u| sanitize_text(&u)).filter(|u| {
+                            u.starts_with("https://") && !u.chars().any(char::is_whitespace)
+                        });
+                        let valid_http_url = (entry.url.starts_with("https://")
+                            || entry.url.starts_with("http://"))
+                            && !entry.url.chars().any(char::is_whitespace);
+                        if entry.id.is_empty() || entry.title.is_empty() || !valid_http_url {
                             continue;
                         }
                         if !entry.position_secs.is_finite() || entry.position_secs < 0.0 {
@@ -356,19 +365,9 @@ impl WatchHistory {
     }
 
     fn save_atomic(&self) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp_path = temp_path_for(&self.path);
         let json = serde_json::to_string_pretty(&self.entries)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let mut file = create_private_file(&tmp_path)?;
-        file.write_all(json.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, &self.path).inspect_err(|_e| {
-            let _ = fs::remove_file(&tmp_path);
-        })
+        write_private_atomic(&self.path, json.as_bytes())
     }
 }
 
@@ -380,29 +379,6 @@ impl F64SaturatingSub for f64 {
     fn saturating_sub_f64(self, rhs: Self) -> Self {
         (self - rhs).max(0.0)
     }
-}
-
-#[cfg(unix)]
-fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
-    fs::File::create(path)
-}
-
-fn temp_path_for(path: &Path) -> PathBuf {
-    let pid = std::process::id();
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(format!(".{pid}.tmp"));
-    PathBuf::from(tmp)
 }
 
 #[cfg(test)]
@@ -530,6 +506,58 @@ mod tests {
         fs::write(&tmp, "{not valid json").unwrap();
         let corrupt = WatchHistory::load(tmp.clone());
         assert!(corrupt.is_empty());
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_watch_history_rejects_crafted_url_flag_injection() {
+        let tmp = std::env::temp_dir().join(format!(
+            "yfyt_watch_sec_{}_{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let crafted = r#"[
+          {
+            "id": "eeeeeeeeeee",
+            "title": "Injected Flag Entry",
+            "url": "--exec=touch_pwned"
+          },
+          {
+            "id": "fffffffffff",
+            "title": "Whitespace URL Entry",
+            "url": "https://www.youtube.com/watch?v=fffffffffff --bad"
+          },
+          {
+            "id": "dQw4w9WgXcQ",
+            "title": "Safe\u001b[31mTitle",
+            "channel": "Rick",
+            "duration": "3:32",
+            "is_live": false,
+            "view_count": 100,
+            "views_display": "100",
+            "age_display": "1d ago",
+            "upload_ts": 1700000000,
+            "thumb_url": "file:///etc/passwd",
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "last_watched": 1700000100,
+            "position_secs": 42.0,
+            "duration_secs": 212.0,
+            "completed": false
+          }
+        ]"#;
+        fs::write(&tmp, crafted).unwrap();
+
+        let wh = WatchHistory::load(tmp.clone());
+        assert_eq!(wh.entries().len(), 1);
+        let entry = &wh.entries()[0];
+        assert_eq!(entry.id, "dQw4w9WgXcQ");
+        assert_eq!(entry.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(entry.thumb_url, None);
+        assert!(!entry.title.contains('\x1b'));
 
         let _ = fs::remove_file(&tmp);
     }

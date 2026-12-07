@@ -41,6 +41,10 @@ jobs:
       - name: Validate installer & packaging scripts
         run: |
           sh -n install.sh
+          bash -n packaging/aur/PKGBUILD
+          pkgver_pkgbuild=$(awk -F= '/^pkgver=/ {print $2}' packaging/aur/PKGBUILD)
+          pkgver_srcinfo=$(awk -F' = ' '/^[[:space:]]*pkgver = / {print $2}' packaging/aur/.SRCINFO)
+          test -n "$pkgver_pkgbuild" && test "$pkgver_pkgbuild" = "$pkgver_srcinfo"
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck -s sh install.sh
           fi

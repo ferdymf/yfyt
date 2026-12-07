@@ -45,7 +45,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, AppMessage, Modal, PlaybackOutcome, PlaybackRequest};
 use crate::config::{AppConfig, CliOutcome, print_help, write_default_config};
-use crate::models::format_duration_secs;
+use crate::models::{format_duration_secs, sanitize_text};
 use crate::ui::RenderAreas;
 use crate::youtube::build_http_client;
 
@@ -627,10 +627,11 @@ fn enter_tui() -> io::Result<Terminal<SafeCrosstermBackend<io::Stdout>>> {
 
 fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) -> PlaybackOutcome {
     let url = &req.video.url;
-    let sep = "─".repeat((url.len() + 3).min(76));
+    let safe_url = sanitize_text(url);
+    let sep = "─".repeat((safe_url.chars().count() + 3).min(76));
     println!();
     println!("  \x1b[90m{sep}\x1b[0m");
-    println!("  \x1b[90m›\x1b[0m  \x1b[2;37m{url}\x1b[0m");
+    println!("  \x1b[90m›\x1b[0m  \x1b[2;37m{safe_url}\x1b[0m");
     println!("  \x1b[90m{sep}\x1b[0m");
     println!();
 
@@ -680,9 +681,10 @@ fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) -> PlaybackOutcom
             .args(&config.mpv_js_args)
             .args(&cookie_args)
             .args(&config.mpv_extra_args)
+            .arg("--")
             .arg(url);
     } else {
-        let label = req.format_label.as_deref().unwrap_or("Best (auto)");
+        let label = sanitize_text(req.format_label.as_deref().unwrap_or("Best (auto)"));
         let fmt = req
             .format
             .as_deref()
@@ -696,6 +698,7 @@ fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) -> PlaybackOutcom
             .args(&config.mpv_js_args)
             .args(&cookie_args)
             .args(&config.mpv_extra_args)
+            .arg("--")
             .arg(url);
     }
 

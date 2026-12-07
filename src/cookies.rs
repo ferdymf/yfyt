@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use crate::models::{sanitize_text, write_private_atomic};
 
 /// Authenticated cookie source forwarded to `yt-dlp` and `mpv`.
 /// `yfyt` never reads, parses, copies, or stores actual cookie data itself.
@@ -24,12 +25,18 @@ impl CookieSource {
     }
 
     pub fn display_label(&self) -> String {
-        match self {
+        let raw = match self {
             Self::Browser { label, .. } => label.clone(),
             Self::File(path) => path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map_or_else(|| "cookies file".to_string(), ToOwned::to_owned),
+        };
+        let cleaned = sanitize_text(&raw);
+        if cleaned.is_empty() {
+            "cookies".to_string()
+        } else {
+            cleaned
         }
     }
 
@@ -545,63 +552,36 @@ pub fn pretty_browser_label(spec: &str) -> String {
 /// Load the user's saved preferred cookie browser spec (only the browser name/spec, never cookies).
 pub fn load_saved_cookie_source(path: &Path) -> Option<CookieSource> {
     let content = fs::read_to_string(path).ok()?;
-    let line = content.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = content.lines().map(sanitize_text).find(|l| !l.is_empty())?;
     if let Some(file_path) = line.strip_prefix("file:") {
         let trimmed = file_path.trim();
         if trimmed.is_empty() {
             None
+        } else if let Some(rest) = trimmed.strip_prefix("~/") {
+            let home = env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            Some(CookieSource::File(home.join(rest)))
         } else {
             Some(CookieSource::File(PathBuf::from(trimmed)))
         }
     } else {
-        Some(CookieSource::from_browser_spec(line))
+        Some(CookieSource::from_browser_spec(&line))
     }
 }
 
 /// Persist the user's preferred cookie browser spec atomically with `0600` permissions on Unix.
 pub fn save_cookie_source(path: &Path, source: &CookieSource) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let serialized = match source {
-        CookieSource::Browser { spec, .. } => spec.clone(),
-        CookieSource::File(p) => format!("file:{}", p.display()),
+        CookieSource::Browser { spec, .. } => format!("{}\n", sanitize_text(spec)),
+        CookieSource::File(p) => format!("file:{}\n", sanitize_text(&p.to_string_lossy())),
     };
-
-    let pid = std::process::id();
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(format!(".{pid}.tmp"));
-    let tmp_path = PathBuf::from(tmp);
-
-    let mut file = create_private_file(&tmp_path)?;
-    writeln!(file, "{serialized}")?;
-    file.sync_all()?;
-    drop(file);
-
-    fs::rename(&tmp_path, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp_path);
-    })
+    write_private_atomic(path, serialized.as_bytes())
 }
 
 /// Delete the saved cookie browser preference file if it exists.
 pub fn clear_saved_cookie_source(path: &Path) -> bool {
     fs::remove_file(path).is_ok()
-}
-
-#[cfg(unix)]
-fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
-    fs::File::create(path)
 }
 
 /// Detect whether `yt-dlp` stderr indicates YouTube requires an authenticated / age-verified account.
@@ -836,5 +816,29 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_cookie_pref_tilde_expansion_and_sanitization() {
+        let tmp = std::env::temp_dir().join(format!(
+            "yfyt_cookie_tilde_{}_{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        fs::write(&tmp, "file:~/my-cookies.txt\x1b[31m\n").unwrap();
+        let loaded = load_saved_cookie_source(&tmp).expect("should load file cookie pref");
+        match &loaded {
+            CookieSource::File(p) => {
+                let s = p.to_string_lossy();
+                assert!(!s.starts_with("~/") || std::env::var_os("HOME").is_none());
+                assert!(!s.contains('\x1b'));
+            }
+            other => panic!("expected CookieSource::File, got {other:?}"),
+        }
+        assert!(!loaded.display_label().contains('\x1b'));
+        let _ = fs::remove_file(&tmp);
     }
 }

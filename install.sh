@@ -176,16 +176,25 @@ verify_checksum() {
     archive_name="$2"
     sums_file="$3"
 
-    expected="$(awk -v name="$archive_name" '{ f=$2; sub(/^\*/, "", f); if (f == name) { print $1; exit } }' "$sums_file")"
+    expected="$(awk -v name="$archive_name" '{ f=$2; sub(/^\*/, "", f); if (f == name) { print $1; exit } }' "$sums_file" | tr '[:upper:]' '[:lower:]')"
     if [ -z "$expected" ]; then
         err "Checksum entry for ${archive_name} not found in SHA256SUMS.txt."
     fi
 
-    actual="$(compute_sha256 "$archive_file")" || err "No SHA-256 tool found (sha256sum, shasum, or openssl required)."
-    if [ "$actual" != "$expected" ]; then
+    actual="$(compute_sha256 "$archive_file" | tr '[:upper:]' '[:lower:]')" || err "No SHA-256 tool found (sha256sum, shasum, or openssl required)."
+    if [ -z "$actual" ] || [ "$actual" != "$expected" ]; then
         err "SHA-256 checksum mismatch for ${archive_name}! Expected ${expected}, got ${actual}."
     fi
     ok "Verified SHA-256 checksum"
+}
+
+validate_tag() {
+    tag_val="$1"
+    case "$tag_val" in
+        "" | .* | -* | */* | *..* | *[!A-Za-z0-9._+-]*)
+            err "Invalid release tag '${tag_val}' (expected format like v0.4.1)."
+            ;;
+    esac
 }
 
 check_path_hint() {
@@ -337,6 +346,7 @@ main() {
             *)  TAG="v${VERSION}" ;;
         esac
     fi
+    validate_tag "$TAG"
 
     PKG="${BIN_NAME}-${TAG}-${ASSET}"
     ARCHIVE="${PKG}.tar.gz"
@@ -369,8 +379,9 @@ main() {
         err "Cannot write to ${INSTALL_DIR} (permission denied). Re-run with sudo or use --dir ~/.local/bin."
     fi
 
-    # Atomic replace avoids ETXTBSY when upgrading a running yfyt binary on Linux
-    STAGED="${INSTALL_DIR}/.${BIN_NAME}.tmp.$$"
+    # Atomic replace via mktemp (O_CREAT|O_EXCL, immune to symlink clobber and ETXTBSY)
+    STAGED="$(mktemp "${INSTALL_DIR}/.${BIN_NAME}.tmp.XXXXXX")" \
+        || err "Cannot create temporary file in ${INSTALL_DIR} (permission denied)."
     cp "$SRC_BIN" "$STAGED"
     chmod 0755 "$STAGED"
     mv -f "$STAGED" "${INSTALL_DIR}/${BIN_NAME}"

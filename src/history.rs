@@ -1,10 +1,9 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::config::HISTORY_MAX;
-use crate::models::sanitize_text;
+use crate::models::{sanitize_text, write_private_atomic};
 
 #[derive(Debug, Clone)]
 pub struct SearchHistory {
@@ -112,43 +111,13 @@ impl SearchHistory {
     }
 
     fn save_atomic(&self) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp_path = temp_path_for(&self.path);
-        let mut file = create_private_file(&tmp_path)?;
+        let mut buf = String::new();
         for entry in &self.entries {
-            writeln!(file, "{entry}")?;
+            buf.push_str(entry);
+            buf.push('\n');
         }
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, &self.path).inspect_err(|_e| {
-            let _ = fs::remove_file(&tmp_path);
-        })
+        write_private_atomic(&self.path, buf.as_bytes())
     }
-}
-
-#[cfg(unix)]
-fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
-    fs::File::create(path)
-}
-
-fn temp_path_for(path: &Path) -> PathBuf {
-    let pid = std::process::id();
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(format!(".{pid}.tmp"));
-    PathBuf::from(tmp)
 }
 
 #[cfg(test)]

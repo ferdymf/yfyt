@@ -816,6 +816,7 @@ impl App {
     fn reset_browse_session_cache(&mut self) {
         self.filter_input.clear();
         self.url_start_override = None;
+        self.last_browse_click = None;
         self.decoded_images.clear();
         self.thumb_protocols.clear();
         self.thumbs_in_flight.clear();
@@ -1206,7 +1207,14 @@ impl App {
                         self.active_query = q;
                         self.sort_mode = self.config.default_sort;
                     }
-                    self.videos = videos;
+                    let mut seen_ids = HashSet::with_capacity(videos.len());
+                    self.videos.clear();
+                    for mut v in videos {
+                        if seen_ids.insert(v.id.clone()) {
+                            v.relevance_rank = self.videos.len();
+                            self.videos.push(v);
+                        }
+                    }
                     self.continuation = continuation;
                     self.is_loading_more = more_auto_pages;
                     self.selected = 0;
@@ -1216,10 +1224,11 @@ impl App {
                     self.thumbs_dirty = true;
                 } else {
                     let keep_id = self.selected_video().map(|v| v.id.clone());
-                    let existing_ids: HashSet<String> =
+                    let mut existing_ids: HashSet<String> =
                         self.videos.iter().map(|v| v.id.clone()).collect();
-                    for v in videos {
-                        if !existing_ids.contains(&v.id) {
+                    for mut v in videos {
+                        if existing_ids.insert(v.id.clone()) {
+                            v.relevance_rank = self.videos.len();
                             self.videos.push(v);
                         }
                     }
@@ -1760,6 +1769,7 @@ impl App {
             );
             let mut scored: Vec<(u32, usize, FilteredEntry)> = Vec::new();
             let mut buf = Vec::new();
+            let mut combined = String::new();
 
             for (pos, idx) in indices.into_iter().enumerate() {
                 let v = &self.videos[idx];
@@ -1781,7 +1791,11 @@ impl App {
                         },
                     ));
                 } else {
-                    let combined = format!("{} {}", v.title, v.channel);
+                    combined.clear();
+                    combined.reserve(v.title.len() + 1 + v.channel.len());
+                    combined.push_str(&v.title);
+                    combined.push(' ');
+                    combined.push_str(&v.channel);
                     buf.clear();
                     let hay = Utf32Str::new(&combined, &mut buf);
                     if let Some(score) = pattern.score(hay, &mut self.matcher) {
@@ -1800,6 +1814,8 @@ impl App {
             scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             self.filtered = scored.into_iter().map(|(_, _, entry)| entry).collect();
         }
+
+        self.last_browse_click = None;
 
         // 3. Restore selection cleanly (reset to top match when user edits fuzzy filter)
         if let Some(target_id) = preserve_video_id {
@@ -1891,19 +1907,28 @@ impl App {
                 let picker = self.picker.clone();
                 let target_size = self.preview_thumb_size;
                 let tx = self.tx.clone();
-                tokio::task::spawn_blocking(move || {
-                    let mut proto = picker.new_resize_protocol(img.clone());
-                    if target_size.width >= 4
-                        && target_size.height >= 2
-                        && let Some(sz) = proto.needs_resize(&Resize::Fit(None), target_size)
-                    {
-                        proto.resize_encode(&Resize::Fit(None), sz);
+                tokio::spawn(async move {
+                    let vid_encode = vid.clone();
+                    let encoded = tokio::task::spawn_blocking(move || {
+                        let mut proto = picker.new_resize_protocol(img.clone());
+                        if target_size.width >= 4
+                            && target_size.height >= 2
+                            && let Some(sz) = proto.needs_resize(&Resize::Fit(None), target_size)
+                        {
+                            proto.resize_encode(&Resize::Fit(None), sz);
+                        }
+                        (img, proto)
+                    })
+                    .await;
+                    if let Ok((image, protocol)) = encoded {
+                        let _ = tx.send(AppMessage::ThumbnailReady {
+                            video_id: vid_encode,
+                            image: Box::new(image),
+                            protocol: Box::new(protocol),
+                        });
+                    } else {
+                        let _ = tx.send(AppMessage::ThumbnailFailed { video_id: vid });
                     }
-                    let _ = tx.send(AppMessage::ThumbnailReady {
-                        video_id: vid,
-                        image: Box::new(img),
-                        protocol: Box::new(proto),
-                    });
                 });
                 continue;
             }
@@ -1972,6 +1997,9 @@ impl App {
         let had_filter = !self.filter_input.is_empty();
         let was_searching = self.is_searching;
 
+        self.last_browse_click = None;
+        self.last_history_click = None;
+
         if self.modal.is_some() {
             self.handle_modal_key(key);
         } else {
@@ -2014,6 +2042,8 @@ impl App {
         if cleaned.is_empty() {
             return false;
         }
+        self.last_browse_click = None;
+        self.last_history_click = None;
         match self.screen {
             Screen::Search => {
                 let byte_idx = char_to_byte_idx(&self.search_input, self.search_cursor);
@@ -3295,6 +3325,8 @@ impl App {
         self.hist_scroll_offset = 0;
         self.saved_draft.clear();
         self.search_error = None;
+        self.last_history_click = None;
+        self.last_browse_click = None;
         self.screen = Screen::Search;
     }
 
@@ -4634,6 +4666,78 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         assert!(app.should_quit);
         assert!(app.modal.is_none());
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&wh_path);
+        let _ = std::fs::remove_file(&pref_path);
+    }
+
+    #[test]
+    fn test_double_click_state_resets_across_filter_and_keypress() {
+        let (mut app, tmp) = make_app_with_history(&[]);
+        let wh_path = tmp.with_extension("watch_history.json");
+        let pref_path = tmp.with_extension("cookie_browser");
+        app.config.mode = LaunchMode::Audio; // Direct play on double-click without format fetch
+        app.screen = Screen::Browse;
+        app.videos = vec![
+            Video {
+                id: "11111111111".into(),
+                title: "Alpha Video".into(),
+                channel: "Creator".into(),
+                duration: "5:00".into(),
+                is_live: false,
+                view_count: Some(100),
+                views_display: "100".into(),
+                age_display: "1d ago".into(),
+                upload_ts: Some(1_701_000_000),
+                thumb_url: None,
+                url: "https://www.youtube.com/watch?v=11111111111".into(),
+                relevance_rank: 0,
+            },
+            Video {
+                id: "22222222222".into(),
+                title: "Lofi Beats".into(),
+                channel: "Music".into(),
+                duration: "10:00".into(),
+                is_live: false,
+                view_count: Some(200),
+                views_display: "200".into(),
+                age_display: "2d ago".into(),
+                upload_ts: Some(1_700_000_000),
+                thumb_url: None,
+                url: "https://www.youtube.com/watch?v=22222222222".into(),
+                relevance_rank: 1,
+            },
+        ];
+        app.rebuild_filtered(None);
+
+        let areas = RenderAreas {
+            list_area: Rect::new(0, 2, 60, 10),
+            history_area: Rect::default(),
+            download_pill_area: Rect::default(),
+        };
+        let click_row0 = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // First click selects row 0 without triggering playback
+        assert!(app.handle_mouse(click_row0, &areas));
+        assert!(app.pending_playback.is_none());
+
+        // Typing a fuzzy-filter character changes row 0 and must reset double-click state
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert!(app.handle_mouse(click_row0, &areas));
+        assert!(
+            app.pending_playback.is_none(),
+            "clicking row 0 right after filtering must not falsely double-click a different video"
+        );
+
+        // Consecutive click on the SAME unfiltered row without intervening keys triggers double-click
+        assert!(app.handle_mouse(click_row0, &areas));
+        assert!(app.pending_playback.is_some());
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&wh_path);
