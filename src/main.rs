@@ -855,6 +855,7 @@ async fn main() {
 
         // Prefetch after layout/draw so `preview_thumb_size` reflects exact rendered cells
         app.flush_thumbnail_prefetch();
+        app.sync_format_prewarm_schedule();
 
         if app.should_quit {
             break;
@@ -862,6 +863,7 @@ async fn main() {
 
         // Handle mpv playback handoff cleanly outside alternate screen
         if let Some(req) = app.pending_playback.take() {
+            app.abort_format_prewarm();
             input_reader.stop();
             drop(terminal.take());
             restore_terminal();
@@ -959,6 +961,16 @@ async fn main() {
                 if app.on_tick() {
                     needs_redraw = true;
                 }
+            }
+            _ = async {
+                match app.next_prewarm_deadline() {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                app.trigger_format_prewarm_if_due();
             }
             _ = async {
                 match sigterm.as_mut() {

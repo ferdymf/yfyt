@@ -12,6 +12,7 @@ use crate::models::is_safe_cache_id;
 /// Maximum thumbnail response size (10 MiB) to prevent unbounded RAM usage on malformed responses.
 const MAX_THUMB_BYTES: usize = 10 * 1024 * 1024;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+static CACHE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Background cache maintenance:
 /// 1. Delete stale `*.part` files older than 5 minutes.
@@ -101,17 +102,36 @@ pub fn thumb_cache_path(cache_dir: &Path, video_id: &str, thumb_url: &str) -> Op
 }
 
 /// Find any already-cached thumbnail for `video_id` regardless of extension (reuses existing cache!).
+#[cfg(test)]
 pub fn find_existing_cached_thumb(cache_dir: &Path, video_id: &str) -> Option<PathBuf> {
+    find_existing_cached_thumb_with_hint(cache_dir, video_id, "jpg")
+}
+
+fn find_existing_cached_thumb_with_hint(
+    cache_dir: &Path,
+    video_id: &str,
+    preferred_ext: &str,
+) -> Option<PathBuf> {
     if !is_safe_cache_id(video_id) {
         return None;
     }
-    for ext in ["jpg", "webp", "png", "jpeg"] {
+    let check_ext = |ext: &str| -> Option<PathBuf> {
         let p = cache_dir.join(format!("{video_id}.{ext}"));
-        if let Ok(meta) = fs::metadata(&p)
-            && meta.is_file()
-            && meta.len() > 0
+        let meta = fs::symlink_metadata(&p).ok()?;
+        if meta.file_type().is_file() && meta.len() > 0 {
+            Some(p)
+        } else {
+            None
+        }
+    };
+    if let Some(hit) = check_ext(preferred_ext) {
+        return Some(hit);
+    }
+    for ext in ["jpg", "webp", "png", "jpeg"] {
+        if ext != preferred_ext
+            && let Some(hit) = check_ext(ext)
         {
-            return Some(p);
+            return Some(hit);
         }
     }
     None
@@ -129,11 +149,13 @@ pub async fn load_or_fetch_thumbnail(
         return None;
     }
 
-    // 1. Check existing disk cache + read + decode together on the blocking pool
+    // 1. Check existing disk cache (trying URL's expected extension first -> 1 stat syscall)
+    let preferred_ext = thumb_ext_from_url(&thumb_url);
     let cache_dir_lookup = cache_dir.clone();
     let vid_lookup = video_id.clone();
     if let Ok(Some(img)) = tokio::task::spawn_blocking(move || {
-        let existing = find_existing_cached_thumb(&cache_dir_lookup, &vid_lookup)?;
+        let existing =
+            find_existing_cached_thumb_with_hint(&cache_dir_lookup, &vid_lookup, preferred_ext)?;
         let bytes = fs::read(&existing).ok()?;
         if bytes.is_empty() {
             return None;
@@ -193,7 +215,13 @@ pub async fn load_or_fetch_thumbnail(
             {
                 if file.write_all(&raw).is_ok() {
                     drop(file);
-                    if fs::rename(&tmp_path, &path).is_err() {
+                    if fs::rename(&tmp_path, &path).is_ok() {
+                        let writes = CACHE_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+                        if writes.is_multiple_of(64) {
+                            let bg_dir = cache_dir.clone();
+                            tokio::task::spawn_blocking(move || cleanup_cache(&bg_dir));
+                        }
+                    } else {
                         let _ = fs::remove_file(&tmp_path);
                     }
                 } else {
@@ -248,6 +276,25 @@ mod tests {
         cleanup_cache(&tmp);
         assert!(fresh_part.exists(), "fresh .part should not be deleted");
         assert!(hist.exists(), "search_history should never be deleted");
+
+        // Preferred extension lookup finds webp/png cleanly and ignores symlinks
+        let webp_file = tmp.join("5C_HPTJg5ek.webp");
+        fs::write(&webp_file, b"webpdata").unwrap();
+        assert_eq!(
+            find_existing_cached_thumb_with_hint(&tmp, "5C_HPTJg5ek", "webp"),
+            Some(webp_file.clone())
+        );
+        assert_eq!(
+            find_existing_cached_thumb(&tmp, "5C_HPTJg5ek"),
+            Some(webp_file)
+        );
+
+        #[cfg(unix)]
+        {
+            let link = tmp.join("dQw4w9WgXcQ.jpg");
+            std::os::unix::fs::symlink("/etc/hosts", &link).unwrap();
+            assert_eq!(find_existing_cached_thumb(&tmp, "dQw4w9WgXcQ"), None);
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

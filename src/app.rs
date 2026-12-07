@@ -30,13 +30,24 @@ use crate::models::{
 use crate::ui::RenderAreas;
 use crate::watch_history::{MIN_RESUME_SECS, WatchHistory};
 use crate::youtube::{
-    DownloadEvent, DownloadKind, FormatFetchResult, YouTubeTarget, fetch_formats,
-    fetch_playlist_innertube_page, fetch_playlist_or_channel_ytdlp, fetch_single_video,
-    parse_youtube_input, probe_auth_required, run_download, search_innertube_page, search_ytdlp,
+    DownloadEvent, DownloadKind, FormatFetchResult, YouTubeTarget, fetch_browse_innertube_page,
+    fetch_channel_innertube_page, fetch_formats, fetch_playlist_innertube_page,
+    fetch_playlist_or_channel_ytdlp, fetch_single_video, parse_youtube_input, probe_auth_required,
+    run_download, search_innertube_page, search_ytdlp,
 };
 
 pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const DOUBLE_CLICK_MS: u64 = 400;
+const FORMAT_PREWARM_DEBOUNCE_MS: u64 = 350;
+const MAX_FORMAT_CACHE_ENTRIES: usize = 128;
+
+#[derive(Debug)]
+pub struct InFlightFormatPrewarm {
+    pub req_id: u64,
+    pub video_id: String,
+    pub cookie_source: Option<CookieSource>,
+    pub task: JoinHandle<()>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -55,8 +66,14 @@ pub enum BrowseSource {
 
 #[derive(Debug, Clone)]
 pub enum Continuation {
-    Search { query: String, token: String },
-    Browse { token: String },
+    Search {
+        query: String,
+        token: String,
+    },
+    Browse {
+        token: String,
+        default_channel: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,7 +248,7 @@ pub enum AppMessage {
     },
     ThumbnailReady {
         video_id: String,
-        image: Box<DynamicImage>,
+        image: Option<Arc<DynamicImage>>,
         protocol: Box<StatefulProtocol>,
     },
     ThumbnailFailed {
@@ -305,13 +322,16 @@ pub struct App {
     last_history_click: Option<(usize, Instant)>,
 
     // Caches
-    pub decoded_images: HashMap<String, DynamicImage>,
+    pub decoded_images: HashMap<String, Arc<DynamicImage>>,
     pub thumb_protocols: HashMap<String, StatefulProtocol>,
     pub thumbs_in_flight: HashSet<String>,
     pub thumbs_failed: HashSet<String>,
     pub thumbs_dirty: bool,
     thumb_sem: Arc<Semaphore>,
     pub format_cache: HashMap<String, Vec<FormatOption>>,
+    pub format_prewarm_deadline: Option<(String, Instant)>,
+    pub format_prewarm_in_flight: Option<InFlightFormatPrewarm>,
+    pub format_prewarm_attempted: HashSet<String>,
 
     // On-demand browser cookie state (for age-restricted / sign-in-required videos)
     pub saved_cookie_source: Option<CookieSource>,
@@ -404,6 +424,9 @@ impl App {
             thumbs_dirty: false,
             thumb_sem: Arc::new(Semaphore::new(6)),
             format_cache: HashMap::new(),
+            format_prewarm_deadline: None,
+            format_prewarm_in_flight: None,
+            format_prewarm_attempted: HashSet::new(),
             saved_cookie_source,
             session_cookie_source: None,
             auth_required_videos: HashSet::new(),
@@ -563,6 +586,7 @@ impl App {
         if let Some(handle) = self.probe_task.take() {
             handle.abort();
         }
+        self.abort_format_prewarm();
         // Invalidate any in-flight search/pagination messages already queued in `app_rx`
         self.search_id = self.search_id.wrapping_add(1);
         self.is_searching = false;
@@ -814,6 +838,8 @@ impl App {
     }
 
     fn reset_browse_session_cache(&mut self) {
+        self.abort_format_prewarm();
+        self.format_prewarm_attempted.clear();
         self.filter_input.clear();
         self.url_start_override = None;
         self.last_browse_click = None;
@@ -839,6 +865,7 @@ impl App {
         if let Some(handle) = self.probe_task.take() {
             handle.abort();
         }
+        self.abort_format_prewarm();
 
         self.history.add(&trimmed);
         self.search_id = self.search_id.wrapping_add(1);
@@ -907,9 +934,10 @@ impl App {
                             && !page.videos.is_empty()
                         {
                             let title = page.title.unwrap_or_else(|| list_id.clone());
-                            let cont = page
-                                .continuation
-                                .map(|token| Continuation::Browse { token });
+                            let cont = page.continuation.map(|token| Continuation::Browse {
+                                token,
+                                default_channel: None,
+                            });
                             let _ = tx.send(AppMessage::PlaylistLoaded {
                                 search_id: sid,
                                 source: BrowseSource::Playlist(title),
@@ -958,7 +986,35 @@ impl App {
                 }
                 YouTubeTarget::Channel { url, label } => {
                     self.loading_label = format!("Loading channel {label}...");
+                    let tab_suffix = if url.ends_with("/shorts") {
+                        " · Shorts"
+                    } else if url.ends_with("/streams") {
+                        " · Live"
+                    } else {
+                        ""
+                    };
                     self.search_task = Some(tokio::spawn(async move {
+                        if !force_ytdlp
+                            && let Ok(page) =
+                                fetch_channel_innertube_page(&client, &url, &label, 0).await
+                            && !page.videos.is_empty()
+                        {
+                            let ch_name = page.title.unwrap_or_else(|| label.clone());
+                            let cont = page.continuation.map(|token| Continuation::Browse {
+                                token,
+                                default_channel: Some(ch_name.clone()),
+                            });
+                            let _ = tx.send(AppMessage::PlaylistLoaded {
+                                search_id: sid,
+                                source: BrowseSource::Channel(format!("{ch_name}{tab_suffix}")),
+                                videos: page.videos,
+                                continuation: cont,
+                                focus_video_id: None,
+                                start_secs: None,
+                            });
+                            return;
+                        }
+
                         match fetch_playlist_or_channel_ytdlp(
                             &url,
                             &js_args,
@@ -1147,14 +1203,24 @@ impl App {
                         }
                     }
                 }
-                Continuation::Browse { token } => {
-                    match fetch_playlist_innertube_page(&client, None, Some(&token), rank_offset)
-                        .await
+                Continuation::Browse {
+                    token,
+                    default_channel,
+                } => {
+                    match fetch_browse_innertube_page(
+                        &client,
+                        None,
+                        Some(&token),
+                        rank_offset,
+                        default_channel.as_deref(),
+                    )
+                    .await
                     {
                         Ok(page) if !page.videos.is_empty() => {
-                            let next = page
-                                .continuation
-                                .map(|tok| Continuation::Browse { token: tok });
+                            let next = page.continuation.map(|tok| Continuation::Browse {
+                                token: tok,
+                                default_channel,
+                            });
                             let _ = tx.send(AppMessage::SearchPageLoaded {
                                 search_id: sid,
                                 query: None,
@@ -1344,7 +1410,9 @@ impl App {
                 self.thumbs_failed.remove(&video_id);
                 // Ignore stale thumbnail from a previous search
                 if self.videos.iter().any(|v| v.id == video_id) {
-                    self.decoded_images.insert(video_id.clone(), *image);
+                    if let Some(img) = image {
+                        self.decoded_images.insert(video_id.clone(), img);
+                    }
                     self.thumb_protocols.insert(video_id, *protocol);
                     self.evict_distant_thumbs();
                 }
@@ -1359,6 +1427,13 @@ impl App {
                 result,
                 tried_cookies,
             } => {
+                if self
+                    .format_prewarm_in_flight
+                    .as_ref()
+                    .is_some_and(|f| f.req_id == req_id)
+                {
+                    self.format_prewarm_in_flight = None;
+                }
                 let is_matching_modal = matches!(
                     &self.modal,
                     Some(Modal::Resolution {
@@ -1375,6 +1450,11 @@ impl App {
                         }
                         // Only cache successful multi-option lookups so transient errors don't stick
                         if options.len() > 1 {
+                            if self.format_cache.len() >= MAX_FORMAT_CACHE_ENTRIES
+                                && !self.format_cache.contains_key(&video_id)
+                            {
+                                self.format_cache.clear();
+                            }
                             self.format_cache.insert(video_id.clone(), options.clone());
                         }
                         let prepend_audio = self.config.mode == LaunchMode::Audio;
@@ -1901,7 +1981,7 @@ impl App {
                 continue;
             }
 
-            // Fast path: already decoded in RAM (e.g. after returning from mpv)
+            // Fast path: already decoded in RAM (e.g. after returning from mpv) — O(1) Arc clone
             if let Some(img) = self.decoded_images.get(&vid).cloned() {
                 self.thumbs_in_flight.insert(vid.clone());
                 let picker = self.picker.clone();
@@ -1910,20 +1990,20 @@ impl App {
                 tokio::spawn(async move {
                     let vid_encode = vid.clone();
                     let encoded = tokio::task::spawn_blocking(move || {
-                        let mut proto = picker.new_resize_protocol(img.clone());
+                        let mut proto = picker.new_resize_protocol((*img).clone());
                         if target_size.width >= 4
                             && target_size.height >= 2
                             && let Some(sz) = proto.needs_resize(&Resize::Fit(None), target_size)
                         {
                             proto.resize_encode(&Resize::Fit(None), sz);
                         }
-                        (img, proto)
+                        proto
                     })
                     .await;
-                    if let Ok((image, protocol)) = encoded {
+                    if let Ok(protocol) = encoded {
                         let _ = tx.send(AppMessage::ThumbnailReady {
                             video_id: vid_encode,
-                            image: Box::new(image),
+                            image: None,
                             protocol: Box::new(protocol),
                         });
                     } else {
@@ -1962,13 +2042,13 @@ impl App {
                             {
                                 proto.resize_encode(&Resize::Fit(None), sz);
                             }
-                            (img, proto)
+                            (Arc::new(img), proto)
                         })
                         .await;
                         if let Ok((image, protocol)) = encoded {
                             let _ = tx.send(AppMessage::ThumbnailReady {
                                 video_id: vid_encode,
-                                image: Box::new(image),
+                                image: Some(image),
                                 protocol: Box::new(protocol),
                             });
                         } else {
@@ -3255,6 +3335,7 @@ impl App {
         if let Some((action, src, save_pref)) = approve_cookie {
             let lbl = src.display_label();
             self.session_cookie_source = Some(src.clone());
+            self.format_prewarm_attempted.clear();
             if save_pref {
                 if save_cookie_source(&self.config.cookie_pref_file, &src).is_ok() {
                     self.saved_cookie_source = Some(src.clone());
@@ -3319,6 +3400,7 @@ impl App {
         if let Some(h) = self.probe_task.take() {
             h.abort();
         }
+        self.abort_format_prewarm();
         self.search_input.clear();
         self.search_cursor = 0;
         self.hist_idx = None;
@@ -3355,10 +3437,127 @@ impl App {
         }
     }
 
+    pub fn abort_format_prewarm(&mut self) {
+        self.format_prewarm_deadline = None;
+        if let Some(inflight) = self.format_prewarm_in_flight.take() {
+            inflight.task.abort();
+            self.format_prewarm_attempted.remove(&inflight.video_id);
+        }
+    }
+
+    pub fn next_prewarm_deadline(&self) -> Option<Instant> {
+        self.format_prewarm_deadline.as_ref().map(|(_, t)| *t)
+    }
+
+    /// Synchronize speculative `yt-dlp -F` pre-warming whenever the active Browse selection changes.
+    /// Cancels any stale pre-warm immediately during rapid scrolling and arms a 350ms idle timer
+    /// so `Enter`, `Ctrl+D`, and `Ctrl+R` open with 0ms wait once the cursor rests on a video.
+    pub fn sync_format_prewarm_schedule(&mut self) {
+        let uses_picker_on_enter = self.config.mode != LaunchMode::Audio
+            && self.config.default_quality.to_format_option().is_none();
+        if !uses_picker_on_enter
+            || self.screen != Screen::Browse
+            || self.modal.is_some()
+            || self.should_quit
+            || self.pending_playback.is_some()
+        {
+            self.abort_format_prewarm();
+            return;
+        }
+
+        let Some(vid) = self.selected_video().map(|v| v.id.clone()) else {
+            self.abort_format_prewarm();
+            return;
+        };
+
+        if self
+            .format_prewarm_in_flight
+            .as_ref()
+            .is_some_and(|f| f.video_id != vid)
+        {
+            self.abort_format_prewarm();
+        }
+
+        if self.format_cache.contains_key(&vid)
+            || self.format_prewarm_attempted.contains(&vid)
+            || self.format_prewarm_in_flight.is_some()
+        {
+            self.format_prewarm_deadline = None;
+            return;
+        }
+
+        if self
+            .format_prewarm_deadline
+            .as_ref()
+            .is_none_or(|(d_vid, _)| d_vid != &vid)
+        {
+            self.format_prewarm_deadline = Some((
+                vid,
+                Instant::now() + Duration::from_millis(FORMAT_PREWARM_DEBOUNCE_MS),
+            ));
+        }
+    }
+
+    pub fn trigger_format_prewarm_if_due(&mut self) {
+        let Some((target_vid, deadline)) = self.format_prewarm_deadline.clone() else {
+            return;
+        };
+        if Instant::now() < deadline {
+            return;
+        }
+        self.format_prewarm_deadline = None;
+
+        if self.screen != Screen::Browse
+            || self.modal.is_some()
+            || self.should_quit
+            || self.pending_playback.is_some()
+        {
+            return;
+        }
+        let Some(video) = self.selected_video().cloned() else {
+            return;
+        };
+        if video.id != target_vid
+            || self.format_cache.contains_key(&video.id)
+            || self.format_prewarm_attempted.contains(&video.id)
+            || self.format_prewarm_in_flight.is_some()
+        {
+            return;
+        }
+
+        self.format_prewarm_attempted.insert(video.id.clone());
+        self.format_req_id = self.format_req_id.wrapping_add(1);
+        let req_id = self.format_req_id;
+        let cookie_source = self.cookie_for_video(&video.id);
+        let tried = cookie_source.clone();
+        let vid = video.id.clone();
+        let url = video.url;
+        let js_args = self.config.ytdlp_js_args.clone();
+        let tx = self.tx.clone();
+
+        let task = tokio::spawn(async move {
+            let result = fetch_formats(&url, &js_args, tried.as_ref()).await;
+            let _ = tx.send(AppMessage::FormatsLoaded {
+                req_id,
+                video_id: vid,
+                result,
+                tried_cookies: tried,
+            });
+        });
+
+        self.format_prewarm_in_flight = Some(InFlightFormatPrewarm {
+            req_id,
+            video_id: video.id,
+            cookie_source,
+            task,
+        });
+    }
+
     fn open_resolution_modal(&mut self, video: Video, purpose: ResolutionPurpose) {
         if let Some(h) = self.probe_task.take() {
             h.abort();
         }
+        self.format_prewarm_deadline = None;
         let used_cookies = self.cookie_for_video(&video.id);
         let (resume_secs, from_url_timestamp) = if purpose == ResolutionPurpose::Play {
             self.resolve_start_secs(&video, false)
@@ -3366,6 +3565,7 @@ impl App {
             (None, false)
         };
         if let Some(cached) = self.format_cache.get(&video.id).cloned() {
+            self.abort_format_prewarm();
             self.format_req_id = self.format_req_id.wrapping_add(1);
             let options =
                 if purpose == ResolutionPurpose::Play && self.config.mode == LaunchMode::Audio {
@@ -3393,6 +3593,41 @@ impl App {
             return;
         }
 
+        // Zero-waste adoption: if background pre-warm is already fetching this exact video & cookies,
+        // attach its in-flight task directly to the modal instead of restarting `yt-dlp -F`.
+        if self
+            .format_prewarm_in_flight
+            .as_ref()
+            .is_some_and(|f| f.video_id == video.id && f.cookie_source == used_cookies)
+            && let Some(inflight) = self.format_prewarm_in_flight.take()
+        {
+            let loading_msg = match &used_cookies {
+                Some(src) => format!("Fetching formats ({} cookies)...", src.display_label()),
+                None => "Fetching available formats...".to_string(),
+            };
+            let initial_options =
+                if purpose == ResolutionPurpose::Play && self.config.mode == LaunchMode::Audio {
+                    vec![FormatOption::audio_only(), FormatOption::best_auto()]
+                } else {
+                    vec![FormatOption::best_auto()]
+                };
+            self.modal = Some(Modal::Resolution {
+                req_id: inflight.req_id,
+                video,
+                purpose,
+                loading: true,
+                loading_msg,
+                used_cookies,
+                resume_secs,
+                resume_enabled: resume_secs.is_some(),
+                from_url_timestamp,
+                options: initial_options,
+                selected: 0,
+                task: Some(inflight.task),
+            });
+            return;
+        }
+
         self.open_resolution_modal_with_cookies(video, purpose, used_cookies, None);
     }
 
@@ -3403,6 +3638,7 @@ impl App {
         cookie_source: Option<CookieSource>,
         custom_loading_msg: Option<String>,
     ) {
+        self.abort_format_prewarm();
         self.format_req_id = self.format_req_id.wrapping_add(1);
         let req_id = self.format_req_id;
         let (resume_secs, from_url_timestamp) = if purpose == ResolutionPurpose::Play {
@@ -3563,6 +3799,7 @@ impl App {
         if let Some(h) = self.probe_task.take() {
             h.abort();
         }
+        self.abort_format_prewarm();
         if let Some(Modal::Resolution { task, .. }) = &mut self.modal
             && let Some(h) = task.take()
         {
@@ -4739,6 +4976,153 @@ mod tests {
         assert!(app.handle_mouse(click_row0, &areas));
         assert!(app.pending_playback.is_some());
 
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&wh_path);
+        let _ = std::fs::remove_file(&pref_path);
+    }
+
+    #[tokio::test]
+    async fn test_format_prewarm_debounce_cancel_cache_and_inflight_adoption() {
+        let (mut app, tmp) = make_app_with_history(&[]);
+        let wh_path = tmp.with_extension("watch_history.json");
+        let pref_path = tmp.with_extension("cookie_browser");
+
+        app.screen = Screen::Browse;
+        app.videos = vec![
+            Video {
+                id: "11111111111".into(),
+                title: "First Video".into(),
+                channel: "Creator".into(),
+                duration: "5:00".into(),
+                is_live: false,
+                view_count: Some(100),
+                views_display: "100".into(),
+                age_display: "1d ago".into(),
+                upload_ts: Some(1_701_000_000),
+                thumb_url: None,
+                url: "https://www.youtube.com/watch?v=11111111111".into(),
+                relevance_rank: 0,
+            },
+            Video {
+                id: "22222222222".into(),
+                title: "Second Video".into(),
+                channel: "Creator".into(),
+                duration: "8:00".into(),
+                is_live: false,
+                view_count: Some(200),
+                views_display: "200".into(),
+                age_display: "2d ago".into(),
+                upload_ts: Some(1_700_000_000),
+                thumb_url: None,
+                url: "https://www.youtube.com/watch?v=22222222222".into(),
+                relevance_rank: 1,
+            },
+        ];
+        app.rebuild_filtered(None);
+
+        // 1. Audio mode does NOT schedule speculative format pre-warming
+        app.config.mode = LaunchMode::Audio;
+        app.sync_format_prewarm_schedule();
+        assert!(app.next_prewarm_deadline().is_none());
+
+        // 2. Default mode (`quality = "ask"`) schedules 350ms debounce for selected video
+        app.config.mode = LaunchMode::Default;
+        app.sync_format_prewarm_schedule();
+        assert_eq!(
+            app.format_prewarm_deadline
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("11111111111")
+        );
+
+        // 3. Simulate an in-flight pre-warm on video 1; moving to video 2 aborts it & clears attempted
+        let dummy_handle = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        app.format_prewarm_attempted.insert("11111111111".into());
+        app.format_prewarm_in_flight = Some(InFlightFormatPrewarm {
+            req_id: 77,
+            video_id: "11111111111".into(),
+            cookie_source: None,
+            task: dummy_handle,
+        });
+        app.move_selection(1);
+        app.sync_format_prewarm_schedule();
+        assert!(app.format_prewarm_in_flight.is_none());
+        assert!(
+            !app.format_prewarm_attempted.contains("11111111111"),
+            "aborted pre-warm must allow re-attempting when returning to video 1"
+        );
+        assert_eq!(
+            app.format_prewarm_deadline
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
+            Some("22222222222")
+        );
+
+        // 4. Zero-waste adoption: pressing Enter while video 2 pre-warm is in flight adopts `req_id` & task
+        let adopt_handle = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        app.format_prewarm_attempted.insert("22222222222".into());
+        app.format_prewarm_in_flight = Some(InFlightFormatPrewarm {
+            req_id: 88,
+            video_id: "22222222222".into(),
+            cookie_source: None,
+            task: adopt_handle,
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.format_prewarm_in_flight.is_none());
+        match &app.modal {
+            Some(Modal::Resolution {
+                req_id,
+                loading,
+                video,
+                ..
+            }) => {
+                assert_eq!(*req_id, 88);
+                assert!(*loading);
+                assert_eq!(video.id, "22222222222");
+            }
+            other => panic!("expected adopted Resolution modal, got {other:?}"),
+        }
+
+        // 5. Delivering FormatsLoaded populates both the adopted modal AND format_cache
+        app.handle_message(AppMessage::FormatsLoaded {
+            req_id: 88,
+            video_id: "22222222222".into(),
+            result: FormatFetchResult::Ok(vec![
+                FormatOption::best_auto(),
+                FormatOption::for_height(1080),
+                FormatOption::for_height(720),
+            ]),
+            tried_cookies: None,
+        });
+        match &app.modal {
+            Some(Modal::Resolution {
+                loading, options, ..
+            }) => {
+                assert!(!*loading);
+                assert_eq!(options.len(), 3);
+            }
+            other => panic!("expected loaded Resolution modal, got {other:?}"),
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+
+        // 6. Subsequent Ctrl+D / Enter on cached video opens instantly with loading == false
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        match &app.modal {
+            Some(Modal::Resolution {
+                loading, options, ..
+            }) => {
+                assert!(!*loading, "pre-warmed cache hit must open with 0ms wait");
+                assert_eq!(options.len(), 3);
+            }
+            other => panic!("expected instant Resolution modal, got {other:?}"),
+        }
+
+        app.cancel_active_tasks().await;
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&wh_path);
         let _ = std::fs::remove_file(&pref_path);

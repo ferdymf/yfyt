@@ -28,14 +28,14 @@
 ## Features
 
 - **Fast Native HTTP/2 Search**: Queries YouTube's InnerTube API directly (first page appears in ~0.5–0.8s while pages 2–3 stream asynchronously in the background), with automatic transparent fallback to `yt-dlp` if InnerTube is unavailable.
-- **Direct URL, Playlist & Channel Support**: Pass or paste any YouTube video URL (`watch?v=`, `youtu.be/`, `shorts/`, `live/`, including `&t=` timestamps), playlist URL (`playlist?list=`, or `watch?v=...&list=...` focusing the exact video in playlist order with live pagination), or channel URL (`/@handle`, `/channel/...`) directly via CLI or inside the Search box.
+- **Direct URL, Playlist & Channel Support**: Pass or paste any YouTube video URL (`watch?v=`, `youtu.be/`, `shorts/`, `live/`, including `&t=` timestamps), playlist URL (`playlist?list=`, or `watch?v=...&list=...` focusing the exact video in playlist order), or channel URL (`/@handle`, `/channel/...`, including `/videos`, `/shorts`, and `/streams` tabs) directly via CLI or inside the Search box — powered by fast native InnerTube `/browse` with live pagination and automatic `yt-dlp` fallback.
 - **Continue Watching (Watch History & Resume)**: Automatically tracks playback progress via a lightweight ephemeral `mpv` Lua hook (stored privately at `0600` in `watch_history.json`) and resumes half-watched videos right where you left off. Press `Ctrl+H` (or run `yfyt --history`) to browse your Watch History with inline `↺` / `✓` progress badges, toggle resume vs. `0:00` (`0` / `R`) in the resolution picker, or disable auto-resume with `--no-resume` / `resume = false`.
 - **Quick Help Overlay**: Press `F1` anywhere (or `?` when the search/filter box is empty) to open a responsive cheatsheet modal (2-column layout on wide screens, scrollable single column on compact terminals) with your active session settings.
 - **Zero-Flicker Thumbnail Previews**: Parallel HTTP/2 prefetch worker pool + atomic disk cache (auto-evicts oldest thumbnails above 200 MB) rendered via Kitty Graphics Protocol (Unicode virtual placeholders), Sixel, iTerm2, or Unicode Halfblocks.
 - **Instant Live Fuzzy Filtering & Sorting**: Type directly on the results screen to fuzzy-filter with `nucleo-matcher` (Helix's fuzzy engine) with matched-character highlighting, and cycle sort order (**Newest** → **Relevance** → **Views**) via `Ctrl+O` while preserving your selected video.
 - **Fish-Style Search History**: Inline ghost-text autosuggestions (`→` / `Tab`), scrollable recent history (`↓` / `↑`), single-entry deletion (`Ctrl+X` / `Del`), and clear-all confirmation modal (`Ctrl+K`), stored privately (`0600`) with atomic writes.
 - **In-TUI Resolution Picker, Background Downloads & Progress Pill**:
-  - Fetches available resolutions (`4K`, `2K`, `1080p`, `720p`, etc., with proper short-edge handling for vertical YouTube Shorts) via `yt-dlp -F` with per-session caching and skips AV1 by default for smooth hardware decode compatibility.
+  - Fetches available resolutions (`4K`, `2K`, `1080p`, `720p`, etc., with proper short-edge handling for vertical YouTube Shorts) via `yt-dlp -F` with debounced background pre-warming (`350ms` idle hover for instant picker opening), per-session caching, and AV1 exclusion by default for smooth hardware decode compatibility.
   - Press `Enter` while formats are loading to jump straight into `Best (auto)`.
   - Streams live MKV video (`Ctrl+D`) or MP3 audio (`Ctrl+A`) downloads with a smooth braille progress bar (`⣿` / `⣀`), supporting multiple concurrent downloads in isolated per-job staging directories (safe non-clobbering filenames on re-downloads).
   - Press `Esc` or `B` inside the Downloads modal to send active downloads to the **background**—keep browsing or even watching videos in `mpv` while tracking live progress in the clickable top-bar **Progress Pill** (`⠋ ↓ 62% · 12.4MiB/s [Ctrl+T]`).
@@ -113,7 +113,7 @@ curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh
 Optional installer flags:
 ```bash
 # Install a specific version:
-curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.4.2
+curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.5.0
 
 # Install system-wide (e.g. /usr/local/bin):
 curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sudo sh -s -- --dir /usr/local/bin
@@ -147,8 +147,8 @@ Download the latest release archive (`linux`/`macos`, `x86_64`/`arm64`) from [**
 
 ```bash
 # Example (Linux x86_64 — adjust os & arch for your platform):
-tar -xzf yfyt-v0.4.2-linux-x86_64.tar.gz
-install -Dm755 yfyt-v0.4.2-linux-x86_64/yfyt ~/.local/bin/yfyt
+tar -xzf yfyt-v0.5.0-linux-x86_64.tar.gz
+install -Dm755 yfyt-v0.5.0-linux-x86_64/yfyt ~/.local/bin/yfyt
 ```
 
 ### Install directly with Cargo

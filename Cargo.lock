@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "yfyt"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "crossterm",
  "image",

@@ -22,6 +22,8 @@ use crate::models::{
 
 const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
 const INNERTUBE_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const INNERTUBE_RESOLVE_URL: &str =
+    "https://www.youtube.com/youtubei/v1/navigation/resolve_url?prettyPrint=false";
 const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -894,6 +896,18 @@ pub async fn fetch_playlist_innertube_page(
     continuation: Option<&str>,
     rank_offset: usize,
 ) -> Result<PlaylistPage, String> {
+    fetch_browse_innertube_page(client, list_id, continuation, rank_offset, None).await
+}
+
+/// Fast native InnerTube `/browse` continuation fetcher for playlists and channels.
+/// Preserves `default_channel` across paginated channel responses where YouTube omits redundant author rows.
+pub async fn fetch_browse_innertube_page(
+    client: &reqwest::Client,
+    list_id: Option<&str>,
+    continuation: Option<&str>,
+    rank_offset: usize,
+    default_channel: Option<&str>,
+) -> Result<PlaylistPage, String> {
     let body = match (continuation, list_id) {
         (Some(token), _) => json!({
             "context": {
@@ -935,23 +949,154 @@ pub async fn fetch_playlist_innertube_page(
     let root: Value = resp
         .json()
         .await
-        .map_err(|e| format!("Failed to parse YouTube playlist response: {e}"))?;
+        .map_err(|e| format!("Failed to parse YouTube browse response: {e}"))?;
 
-    parse_innertube_playlist_response(&root, continuation.is_some(), rank_offset)
+    parse_innertube_browse_response(
+        &root,
+        continuation.is_some(),
+        rank_offset,
+        false,
+        default_channel,
+    )
 }
 
+/// Fast native InnerTube channel fetcher (`/@handle`, `/channel/UC...`, `/c/...`, `/user/...`
+/// across `videos`, `shorts`, and `streams` tabs) with live continuation token support.
+pub async fn fetch_channel_innertube_page(
+    client: &reqwest::Client,
+    channel_url: &str,
+    fallback_label: &str,
+    rank_offset: usize,
+) -> Result<PlaylistPage, String> {
+    let web_ctx = json!({
+        "client": {
+            "clientName": "WEB",
+            "clientVersion": "2.20251201.00.00",
+            "hl": "en",
+            "gl": "US"
+        }
+    });
+
+    let resolved = async {
+        let resp = client
+            .post(INNERTUBE_RESOLVE_URL)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .json(&json!({
+                "context": web_ctx,
+                "url": channel_url
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("Network error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("YouTube resolve HTTP {}", resp.status().as_u16()));
+        }
+        let res_json: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse resolve_url response: {e}"))?;
+        let browse_id = res_json
+            .pointer("/endpoint/browseEndpoint/browseId")
+            .and_then(Value::as_str)
+            .filter(|id| is_valid_playlist_id(id))
+            .ok_or_else(|| "Channel browseId not found".to_string())?
+            .to_string();
+        let params = res_json
+            .pointer("/endpoint/browseEndpoint/params")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(ToString::to_string);
+        Ok::<(String, Option<String>), String>((browse_id, params))
+    }
+    .await;
+
+    let (browse_id, params) = match resolved {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some(cid) = extract_direct_channel_id(channel_url) {
+                (cid.to_string(), None)
+            } else {
+                return Err(err);
+            }
+        }
+    };
+
+    let mut body = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20251201.00.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "browseId": browse_id
+    });
+    if let Some(p) = params {
+        body["params"] = Value::String(p);
+    }
+
+    let resp = client
+        .post(INNERTUBE_BROWSE_URL)
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("YouTube HTTP {}", resp.status().as_u16()));
+    }
+
+    let root: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse YouTube channel response: {e}"))?;
+
+    parse_innertube_browse_response(&root, false, rank_offset, true, Some(fallback_label))
+}
+
+fn extract_direct_channel_id(channel_url: &str) -> Option<&str> {
+    let (_, after) = channel_url.split_once("/channel/")?;
+    let cid = after.split(['/', '?', '#']).next()?;
+    is_valid_playlist_id(cid).then_some(cid)
+}
+
+#[cfg(test)]
 fn parse_innertube_playlist_response(
     root: &Value,
     is_continuation: bool,
     rank_offset: usize,
 ) -> Result<PlaylistPage, String> {
+    parse_innertube_browse_response(root, is_continuation, rank_offset, false, None)
+}
+
+fn parse_innertube_browse_response(
+    root: &Value,
+    is_continuation: bool,
+    rank_offset: usize,
+    is_channel: bool,
+    fallback_channel: Option<&str>,
+) -> Result<PlaylistPage, String> {
     let title = root
-        .pointer("/metadata/playlistMetadataRenderer/title")
+        .pointer("/metadata/channelMetadataRenderer/title")
         .and_then(Value::as_str)
         .map(sanitize_text)
         .filter(|s| !s.is_empty())
         .or_else(|| {
+            root.pointer("/metadata/playlistMetadataRenderer/title")
+                .and_then(Value::as_str)
+                .map(sanitize_text)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
             root.pointer("/header/pageHeaderRenderer/pageTitle")
+                .and_then(Value::as_str)
+                .map(sanitize_text)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            root.pointer("/header/c4TabbedHeaderRenderer/title")
                 .and_then(Value::as_str)
                 .map(sanitize_text)
                 .filter(|s| !s.is_empty())
@@ -962,6 +1107,12 @@ fn parse_innertube_playlist_response(
                 .map(|s| sanitize_text(&s))
                 .filter(|s| !s.is_empty())
         });
+
+    let effective_channel: Option<&str> = if is_channel {
+        title.as_deref().or(fallback_channel)
+    } else {
+        fallback_channel
+    };
 
     let mut videos = Vec::new();
     let mut next_continuation: Option<String> = None;
@@ -977,9 +1128,10 @@ fn parse_innertube_playlist_response(
                         .pointer("/appendContinuationItemsAction/continuationItems")
                         .and_then(Value::as_array)
                     {
-                        collect_playlist_items(
+                        collect_browse_items(
                             items,
                             rank_offset,
+                            effective_channel,
                             &mut seen_ids,
                             &mut videos,
                             &mut next_continuation,
@@ -989,16 +1141,23 @@ fn parse_innertube_playlist_response(
             }
         }
         if !found_actions {
-            return Err("Unexpected InnerTube playlist continuation schema".into());
+            return Err("Unexpected InnerTube browse continuation schema".into());
         }
     } else {
         let Some(tabs) = root
             .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
             .and_then(Value::as_array)
         else {
-            return Err("Unexpected InnerTube playlist schema".into());
+            return Err("Unexpected InnerTube browse schema".into());
         };
+        let has_selected = tabs
+            .iter()
+            .any(|t| t.pointer("/tabRenderer/selected") == Some(&Value::Bool(true)));
+
         for tab in tabs {
+            if has_selected && tab.pointer("/tabRenderer/selected") != Some(&Value::Bool(true)) {
+                continue;
+            }
             if let Some(sections) = tab
                 .pointer("/tabRenderer/content/sectionListRenderer/contents")
                 .and_then(Value::as_array)
@@ -1008,15 +1167,29 @@ fn parse_innertube_playlist_response(
                         .pointer("/itemSectionRenderer/contents")
                         .and_then(Value::as_array)
                     {
-                        collect_playlist_items(
+                        collect_browse_items(
                             items,
                             rank_offset,
+                            effective_channel,
                             &mut seen_ids,
                             &mut videos,
                             &mut next_continuation,
                         );
                     }
                 }
+            }
+            if let Some(grid_items) = tab
+                .pointer("/tabRenderer/content/richGridRenderer/contents")
+                .and_then(Value::as_array)
+            {
+                collect_browse_items(
+                    grid_items,
+                    rank_offset,
+                    effective_channel,
+                    &mut seen_ids,
+                    &mut videos,
+                    &mut next_continuation,
+                );
             }
         }
     }
@@ -1028,16 +1201,36 @@ fn parse_innertube_playlist_response(
     })
 }
 
-fn collect_playlist_items(
+fn collect_browse_items(
     items: &[Value],
     rank_offset: usize,
+    default_channel: Option<&str>,
     seen_ids: &mut HashSet<String>,
     videos: &mut Vec<Video>,
     next_continuation: &mut Option<String>,
 ) {
     for item in items {
+        if let Some(inner) = item.pointer("/richItemRenderer/content") {
+            collect_browse_items(
+                std::slice::from_ref(inner),
+                rank_offset,
+                default_channel,
+                seen_ids,
+                videos,
+                next_continuation,
+            );
+            continue;
+        }
         if let Some(lv) = item.get("lockupViewModel") {
-            if let Some(video) = parse_lockup_view_model(lv, rank_offset + videos.len())
+            if let Some(video) =
+                parse_lockup_view_model(lv, rank_offset + videos.len(), default_channel)
+                && seen_ids.insert(video.id.clone())
+            {
+                videos.push(video);
+            }
+        } else if let Some(slv) = item.get("shortsLockupViewModel") {
+            if let Some(video) =
+                parse_shorts_lockup_view_model(slv, rank_offset + videos.len(), default_channel)
                 && seen_ids.insert(video.id.clone())
             {
                 videos.push(video);
@@ -1052,11 +1245,28 @@ fn collect_playlist_items(
             .pointer("/playlistVideoListRenderer/contents")
             .and_then(Value::as_array)
         {
-            collect_playlist_items(pvl, rank_offset, seen_ids, videos, next_continuation);
-        } else if let Some(vr) = item.get("videoRenderer")
-            && let Some(video) = parse_video_renderer(vr, rank_offset + videos.len())
+            collect_browse_items(
+                pvl,
+                rank_offset,
+                default_channel,
+                seen_ids,
+                videos,
+                next_continuation,
+            );
+        } else if let Some(vr) = item
+            .get("videoRenderer")
+            .or_else(|| item.get("gridVideoRenderer"))
+            && let Some(mut video) = parse_video_renderer(vr, rank_offset + videos.len())
             && seen_ids.insert(video.id.clone())
         {
+            if video.channel == "Unknown"
+                && let Some(ch) = default_channel
+            {
+                let clean = sanitize_text(ch);
+                if !clean.is_empty() {
+                    video.channel = clean;
+                }
+            }
             videos.push(video);
         }
 
@@ -1066,6 +1276,74 @@ fn collect_playlist_items(
             *next_continuation = Some(tok);
         }
     }
+}
+
+fn parse_shorts_lockup_view_model(
+    slv: &Value,
+    rank: usize,
+    default_channel: Option<&str>,
+) -> Option<Video> {
+    let id = slv
+        .pointer("/onTap/innertubeCommand/reelWatchEndpoint/videoId")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            slv.get("entityId")
+                .and_then(Value::as_str)
+                .and_then(|e| e.strip_prefix("shorts-shelf-item-"))
+        })?;
+    if !is_valid_video_id(id) {
+        return None;
+    }
+
+    let raw_title = slv
+        .pointer("/overlayMetadata/primaryText/content")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            slv.get("accessibilityText")
+                .and_then(Value::as_str)
+                .and_then(|s| s.split_once(',').map(|(t, _)| t))
+        })?;
+    let title = sanitize_text(raw_title);
+    if title.is_empty() {
+        return None;
+    }
+
+    let view_text = slv
+        .pointer("/overlayMetadata/secondaryText/content")
+        .and_then(Value::as_str)
+        .map(sanitize_text);
+    let view_count = view_text.as_deref().and_then(parse_views_text);
+    let views_display = format_views(view_count);
+
+    let channel = default_channel
+        .map(sanitize_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown".to_string());
+
+    let thumb_url = slv
+        .pointer("/thumbnailViewModel/thumbnailViewModel/image/sources")
+        .or_else(|| slv.pointer("/onTap/innertubeCommand/reelWatchEndpoint/thumbnail/thumbnails"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .map(normalize_thumb_url)
+        .or_else(|| Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")));
+
+    Some(Video {
+        id: id.to_string(),
+        title,
+        channel,
+        duration: "SHORT".to_string(),
+        is_live: false,
+        view_count,
+        views_display,
+        age_display: "N/A".to_string(),
+        upload_ts: None,
+        thumb_url,
+        url: format!("https://www.youtube.com/watch?v={id}"),
+        relevance_rank: rank,
+    })
 }
 
 fn extract_continuation_token(item: &Value) -> Option<String> {
@@ -1080,7 +1358,11 @@ fn extract_continuation_token(item: &Value) -> Option<String> {
     .map(ToString::to_string)
 }
 
-fn parse_lockup_view_model(lv: &Value, rank: usize) -> Option<Video> {
+fn parse_lockup_view_model(
+    lv: &Value,
+    rank: usize,
+    default_channel: Option<&str>,
+) -> Option<Video> {
     let id = lv.get("contentId")?.as_str()?;
     if !is_valid_video_id(id) {
         return None;
@@ -1119,14 +1401,22 @@ fn parse_lockup_view_model(lv: &Value, rank: usize) -> Option<Video> {
                     view_text = Some(cleaned);
                 } else if pub_text.is_none() && parse_published_text_to_ts(&cleaned).is_some() {
                     pub_text = Some(cleaned);
-                } else if channel.is_none() && row_idx == 0 {
+                } else if channel.is_none()
+                    && row_idx == 0
+                    && !lower.contains("premiere")
+                    && !lower.contains("scheduled")
+                    && !lower.contains("waiting")
+                    && !lower.starts_with("streamed")
+                {
                     channel = Some(cleaned);
                 }
             }
         }
     }
 
-    let channel = channel.unwrap_or_else(|| "Unknown".to_string());
+    let channel = channel
+        .or_else(|| default_channel.map(sanitize_text).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "Unknown".to_string());
 
     let mut duration_text: Option<String> = None;
     let mut is_live = false;
@@ -2649,6 +2939,201 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
         assert_eq!(page.continuation.as_deref(), Some("NEXT_TOK_123"));
     }
 
+    #[test]
+    fn test_parse_innertube_channel_rich_grid_shorts_and_continuation() {
+        let ch_json = json!({
+            "metadata": { "channelMetadataRenderer": { "title": "Fireship" } },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [
+                        {
+                            "tabRenderer": {
+                                "title": "Home",
+                                "selected": false
+                            }
+                        },
+                        {
+                            "tabRenderer": {
+                                "title": "Videos",
+                                "selected": true,
+                                "content": {
+                                    "richGridRenderer": {
+                                        "contents": [
+                                            {
+                                                "richItemRenderer": {
+                                                    "content": {
+                                                        "lockupViewModel": {
+                                                            "contentId": "jB7dhzsucMs",
+                                                            "metadata": {
+                                                                "lockupMetadataViewModel": {
+                                                                    "title": { "content": "Open-weight model benchmark" },
+                                                                    "metadata": {
+                                                                        "contentMetadataViewModel": {
+                                                                            "metadataRows": [
+                                                                                {
+                                                                                    "metadataParts": [
+                                                                                        { "text": { "content": "1.2M views" } },
+                                                                                        { "text": { "content": "2 days ago" } }
+                                                                                    ]
+                                                                                }
+                                                                            ]
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                            "contentImage": {
+                                                                "thumbnailViewModel": {
+                                                                    "image": {
+                                                                        "sources": [{ "url": "https://i.ytimg.com/vi/jB7dhzsucMs/hq720.jpg" }]
+                                                                    },
+                                                                    "overlays": [{
+                                                                        "thumbnailBottomOverlayViewModel": {
+                                                                            "badges": [{
+                                                                                "thumbnailBadgeViewModel": { "text": "5:47" }
+                                                                            }]
+                                                                        }
+                                                                    }]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            {
+                                                "richItemRenderer": {
+                                                    "content": {
+                                                        "shortsLockupViewModel": {
+                                                            "entityId": "shorts-shelf-item-fwBIZRq-vzY",
+                                                            "onTap": {
+                                                                "innertubeCommand": {
+                                                                    "reelWatchEndpoint": { "videoId": "fwBIZRq-vzY" }
+                                                                }
+                                                            },
+                                                            "overlayMetadata": {
+                                                                "primaryText": { "content": "5 Linux tips" },
+                                                                "secondaryText": { "content": "1.7M views" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            {
+                                                "continuationItemRenderer": {
+                                                    "continuationEndpoint": {
+                                                        "continuationCommand": { "token": "CH_CONT_TOK" }
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let page =
+            parse_innertube_browse_response(&ch_json, false, 0, true, Some("@Fireship")).unwrap();
+        assert_eq!(page.title.as_deref(), Some("Fireship"));
+        assert_eq!(page.videos.len(), 2);
+        assert_eq!(page.videos[0].id, "jB7dhzsucMs");
+        assert_eq!(page.videos[0].channel, "Fireship");
+        assert_eq!(page.videos[0].duration, "5:47");
+        assert_eq!(page.videos[0].views_display, "1.2M");
+        assert_eq!(page.videos[0].age_display, "2 days ago");
+        assert!(page.videos[0].upload_ts.is_some());
+
+        assert_eq!(page.videos[1].id, "fwBIZRq-vzY");
+        assert_eq!(page.videos[1].channel, "Fireship");
+        assert_eq!(page.videos[1].duration, "SHORT");
+        assert_eq!(page.videos[1].views_display, "1.7M");
+        assert_eq!(page.continuation.as_deref(), Some("CH_CONT_TOK"));
+
+        let cont_json = json!({
+            "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": [{
+                        "richItemRenderer": {
+                            "content": {
+                                "lockupViewModel": {
+                                    "contentId": "5C_HPTJg5ek",
+                                    "metadata": {
+                                        "lockupMetadataViewModel": {
+                                            "title": { "content": "Rust in 100 Seconds" },
+                                            "metadata": {
+                                                "contentMetadataViewModel": {
+                                                    "metadataRows": [{
+                                                        "metadataParts": [
+                                                            { "text": { "content": "2.8M views" } },
+                                                            { "text": { "content": "3 years ago" } }
+                                                        ]
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }]
+                }
+            }]
+        });
+        let page2 =
+            parse_innertube_browse_response(&cont_json, true, 2, false, Some("Fireship")).unwrap();
+        assert_eq!(page2.videos.len(), 1);
+        assert_eq!(page2.videos[0].channel, "Fireship");
+        assert_eq!(page2.videos[0].relevance_rank, 2);
+
+        // An empty selected tab (e.g. a channel with 0 Live streams) must NOT leak items from unselected Home tab
+        let empty_live_tab = json!({
+            "metadata": { "channelMetadataRenderer": { "title": "Creator" } },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [
+                        {
+                            "tabRenderer": {
+                                "title": "Home",
+                                "selected": false,
+                                "content": {
+                                    "richGridRenderer": {
+                                        "contents": [{
+                                            "richItemRenderer": {
+                                                "content": {
+                                                    "lockupViewModel": {
+                                                        "contentId": "5C_HPTJg5ek",
+                                                        "metadata": {
+                                                            "lockupMetadataViewModel": {
+                                                                "title": { "content": "Home Featured Video" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "tabRenderer": {
+                                "title": "Live",
+                                "selected": true,
+                                "content": { "richGridRenderer": { "contents": [] } }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let empty_page =
+            parse_innertube_browse_response(&empty_live_tab, false, 0, true, Some("@Creator"))
+                .unwrap();
+        assert!(empty_page.videos.is_empty());
+    }
+
     #[tokio::test]
     #[ignore = "requires live internet access"]
     async fn test_live_direct_video_and_playlist_fetch() {
@@ -2683,6 +3168,39 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
                 .expect("playlist page 2 should load");
             println!("Playlist page 2 = +{} videos", p2.videos.len());
             assert!(!p2.videos.is_empty());
+        }
+
+        let ch = fetch_channel_innertube_page(
+            &client,
+            "https://www.youtube.com/@Fireship/videos",
+            "@Fireship",
+            0,
+        )
+        .await
+        .expect("channel videos should load via InnerTube");
+        println!(
+            "Channel {:?}: page 1 = {} videos, continuation = {}",
+            ch.title,
+            ch.videos.len(),
+            ch.continuation.is_some()
+        );
+        assert!(!ch.videos.is_empty());
+        assert_eq!(ch.title.as_deref(), Some("Fireship"));
+        assert_eq!(ch.videos[0].channel, "Fireship");
+
+        if let Some(tok) = ch.continuation.as_deref() {
+            let ch2 = fetch_browse_innertube_page(
+                &client,
+                None,
+                Some(tok),
+                ch.videos.len(),
+                Some("Fireship"),
+            )
+            .await
+            .expect("channel page 2 should load");
+            println!("Channel page 2 = +{} videos", ch2.videos.len());
+            assert!(!ch2.videos.is_empty());
+            assert_eq!(ch2.videos[0].channel, "Fireship");
         }
     }
 }

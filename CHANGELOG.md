@@ -5,6 +5,15 @@ All notable changes to `yfyt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-07
+
+### Added
+- **Native InnerTube Channel Browsing & Infinite Pagination**: Opening YouTube channel URLs (`/@handle`, `/channel/UC...`, `/c/...`, `/user/...` across `/videos`, `/shorts`, and `/streams` tabs) now queries YouTube's InnerTube `resolve_url` + `/browse` endpoints directly over pooled HTTP/2 (~0.35–0.5s vs. ~2.5–4s `yt-dlp` cold start), preserving real upload dates for `Newest` sorting, supporting `shortsLockupViewModel`, and enabling infinite `Ctrl+L` / scroll pagination with transparent fallback to `yt-dlp`.
+- **Speculative Background Resolution Pre-Warming**: Resting the selection cursor on a video for `350ms` in Browse mode (`quality = "ask"`) automatically pre-fetches `yt-dlp -F` formats in the background (0% idle CPU via one-shot timer, immediate `kill_on_drop` cancellation on scroll) and adopts any in-flight fetch seamlessly if `Enter`, `Ctrl+D`, or `Ctrl+R` is pressed mid-flight — making the resolution picker open instantaneously.
+
+### Changed
+- **Shared `Arc<DynamicImage>` Buffers & Faster Thumbnail Disk Cache**: Eliminated duplicate RGBA buffer clones when rebuilding terminal image protocols after `mpv` playback, reduced disk-cache hit checks to a single symlink-safe `stat` syscall via URL extension hints, and added periodic background disk-cache eviction during long browsing sessions.
+
 ## [0.4.2] - 2026-12-07
 
 ### Security
