@@ -1,6 +1,6 @@
 pkgbase = yfyt-bin
 	pkgdesc = Minimalist, fast YouTube TUI & CLI written in Rust
-	pkgver = 0.4.2
+	pkgver = 0.5.0
 	pkgrel = 1
 	url = https://github.com/ferdymf/yfyt
 	arch = x86_64
@@ -16,9 +16,9 @@ pkgbase = yfyt-bin
 	provides = yfyt
 	conflicts = yfyt
 	options = !strip
-	source_x86_64 = yfyt-bin-0.4.2-x86_64.tar.gz::https://github.com/ferdymf/yfyt/releases/download/v0.4.2/yfyt-v0.4.2-linux-x86_64.tar.gz
-	sha256sums_x86_64 = 69f64497dead966f419608b7fa6f531d22b25832309839b5fa94f94ef50b9360
-	source_aarch64 = yfyt-bin-0.4.2-aarch64.tar.gz::https://github.com/ferdymf/yfyt/releases/download/v0.4.2/yfyt-v0.4.2-linux-arm64.tar.gz
-	sha256sums_aarch64 = 72912c9c25231e6070e4ac23942e9a8c760a32e4edb455219aed9e0864056d74
+	source_x86_64 = yfyt-bin-0.5.0-x86_64.tar.gz::https://github.com/ferdymf/yfyt/releases/download/v0.5.0/yfyt-v0.5.0-linux-x86_64.tar.gz
+	sha256sums_x86_64 = a424b51705ed586868b1a03034baf7f7f305aecd69bb9fcfbfde5b5a52acd5d5
+	source_aarch64 = yfyt-bin-0.5.0-aarch64.tar.gz::https://github.com/ferdymf/yfyt/releases/download/v0.5.0/yfyt-v0.5.0-linux-arm64.tar.gz
+	sha256sums_aarch64 = ff0944ea2c161294a2ae39e0a58a21a112a41ed5c9ab538f0ecf3ae53dde8f77
 
 pkgname = yfyt-bin
