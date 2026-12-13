@@ -76,7 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh
 
 ```bash
 # Pin a specific version
-curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.6.0
+curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.7.0
 
 # Install system-wide
 curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sudo sh -s -- --dir /usr/local/bin
@@ -122,8 +122,8 @@ yfyt "https://youtu.be/5C_HPTJg5ek?t=45" # Open a video (honors &t= timestamp)
 yfyt "https://www.youtube.com/playlist?list=PL..." # Browse a playlist
 yfyt "https://www.youtube.com/@Fireship" # Browse a channel
 yfyt --history                           # Open Watch History (Continue Watching)
-yfyt --audio "lofi beats"                # Enter plays audio only
-yfyt --download "tutorial"               # Enter opens download picker
+yfyt --audio "lofi beats"                # Defaults Actions to Play Audio Only
+yfyt --download "tutorial"               # Defaults Actions to Download Video
 yfyt --sort views --quality 1080 "rust"  # Custom sort & direct 1080p playback
 yfyt --init-config                       # Generate starter config.toml
 yfyt --help                              # View all CLI flags & options
@@ -140,8 +140,8 @@ yfyt --help                              # View all CLI flags & options
 |---|---|
 | Type any text | Live fuzzy filter (`Backspace` / `Ctrl+W` / `Ctrl+U` to edit) |
 | `↑` / `↓` *(or `Ctrl+P` / `Ctrl+N`)* | Move selection (`PgUp`/`PgDn`/`Home`/`End` to jump) |
-| `Enter` *(or double-click)* | Play / resume video (respects `--audio`, `--download`, `quality`) |
-| `Ctrl+R` | Always open resolution picker |
+| `Enter` *(or double / right-click)* | Open per-video **Actions** menu *(Play, Audio, Download, Copy, Channel…)* |
+| `Ctrl+R` | Direct resolution picker *(bypasses Actions menu)* |
 | `Ctrl+D` / `Ctrl+A` | Download MKV video / best MP3 audio |
 | `Ctrl+T` *(or click Progress Pill)* | Open Downloads manager |
 | `Ctrl+Y` | Copy video URL to clipboard |
@@ -228,7 +228,7 @@ Auto-detected on startup via [`ratatui-image`](https://github.com/benjajaja/rata
 - **Missing resolutions / format warnings**: Install `deno` or `node` — `yfyt` auto-detects and passes it to `yt-dlp` and `mpv`.
 - **Icons show as `□`**: Use a [Nerd Font](https://www.nerdfonts.com/) in your terminal, or run with `--plain-icons` (`icons = "plain"`).
 - **Hardware decode issues in `mpv`**: Override via `YFYT_MPV_ARGS="--hwdec=no"` or your `~/.config/mpv/mpv.conf`.
-- **Age-restricted videos**: `yfyt` prompts to reuse a local browser profile. On Linux, Firefox works without keyring unlock; Chromium/Brave require an unlocked keyring (or `--cookies /path/to/cookies.txt`).
+- **Age-restricted videos**: `yfyt` prompts to reuse a local browser profile. On Linux, Firefox works without keyring unlock; Chromium/Brave require an unlocked keyring and `python-secretstorage` (e.g. `sudo pacman -S python-secretstorage`) — or pass `--cookies /path/to/cookies.txt`.
 
 ---
 

@@ -4,6 +4,19 @@ All notable changes to `yfyt` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-13
+
+### Added
+- **Unified Per-Video Actions Menu (`Enter`)**: Pressing `Enter` (or double / right-clicking) on any video now opens a clean Actions modal with **Play Video**, **Play Audio Only**, **Download Video (MKV)**, **Download Audio (MP3)**, **Copy URL**, **Open Channel**, and **Remove from History** (in Watch History), while keeping all direct `Ctrl+...` shortcuts as optional fast paths.
+
+### Changed
+- **Streamlined Footers & Help**: Reduced the Browse bottom bar to fit cleanly on 80-column terminals (`Actions`, `History`, `Sort`, `Help`, `Search`), removed duplicate hints on the Search screen, and updated Quick Help (`F1`/`?`), `yfyt --help`, and `yfyt --init-config` templates.
+- Kept speculative resolution pre-warming active while the Actions menu is open so selecting **Play Video** or **Download Video** still opens with zero wait.
+
+### Fixed
+- **Linux Tiling-WM Cookie Decryption**: Auto-append `+gnomekeyring` to detected Chromium/Brave browser specs on unrecognized Linux desktops (Hyprland, Sway, Niri, i3, etc.) when an active `gnome-keyring-daemon` control socket is present, and surface clearer hints when `python-secretstorage` or `kwallet-query` is missing.
+- Suppressed leaked `Enter` key-repeat across modal-to-modal transitions (e.g. `Actions → Resolution`), prevented `DirectVideoLoaded` from overwriting an already-open modal, fixed narrow-modal footer clipping at 36 columns, and standardized `q`/`Q` dismissal across all modals.
+
 ## [0.6.0] - 2026-12-13
 
 ### Added
