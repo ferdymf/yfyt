@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
+pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect, areas: &mut RenderAreas) {
     if let Some(Modal::Help { scroll }) = app.modal {
         let clamped = render_help_modal(frame, app, scroll, area);
         if let Some(Modal::Help { scroll: ref mut s }) = app.modal {
@@ -12,6 +12,25 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     };
     match modal {
+        Modal::Actions {
+            video,
+            items,
+            selected,
+            resume_secs,
+            from_url_timestamp,
+        } => {
+            render_actions_modal(
+                frame,
+                app,
+                video,
+                items,
+                *selected,
+                *resume_secs,
+                *from_url_timestamp,
+                area,
+                areas,
+            );
+        }
         Modal::Resolution {
             video,
             purpose,
@@ -201,11 +220,12 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 frame.render_widget(Paragraph::new(lines), chunks[3]);
                 let narrow = chunks[4].width < 42;
                 let res_hints = if narrow {
+                    let gap = if chunks[4].width < 34 { " " } else { "  " };
                     Line::from(vec![
                         Span::styled("[Enter]", Style::default().fg(Color::DarkGray)),
-                        Span::styled(" Ok  ", Style::default().fg(Color::Gray)),
+                        Span::styled(format!(" Ok{gap}"), Style::default().fg(Color::Gray)),
                         Span::styled("[↑/↓]", Style::default().fg(Color::DarkGray)),
-                        Span::styled(" Move  ", Style::default().fg(Color::Gray)),
+                        Span::styled(format!(" Move{gap}"), Style::default().fg(Color::Gray)),
                         Span::styled("[Esc]", Style::default().fg(Color::DarkGray)),
                         Span::styled(" Back", Style::default().fg(Color::Gray)),
                     ])
@@ -468,6 +488,214 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             render_confirm_quit_downloads_modal(frame, *active_count, area);
         }
         Modal::Help { .. } => unreachable!("handled before borrow"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_actions_modal(
+    frame: &mut Frame,
+    app: &App,
+    video: &crate::models::Video,
+    items: &[VideoAction],
+    selected: usize,
+    resume_secs: Option<f64>,
+    from_url_timestamp: bool,
+    area: Rect,
+    areas: &mut RenderAreas,
+) {
+    let popup_w = area.width.saturating_sub(4).clamp(36, 56).min(area.width);
+    let list_rows = (items.len() as u16).clamp(1, 10);
+    let popup_h = (list_rows + 6)
+        .min(area.height.saturating_sub(2))
+        .min(area.height);
+    let rect = centered_rect(popup_w, popup_h, area);
+    areas.actions_modal_area = rect;
+
+    frame.render_widget(Clear, rect);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Actions ❯ ",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Gray));
+
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if inner.width < 12 || inner.height < 4 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // 0: Video title
+            Constraint::Length(1), // 1: Divider
+            Constraint::Min(1),    // 2: Actions list
+            Constraint::Length(1), // 3: Footer hints
+        ])
+        .split(Rect {
+            x: inner.x + 1,
+            y: inner.y,
+            width: inner.width.saturating_sub(2),
+            height: inner.height,
+        });
+
+    let clipped_title = truncate_width(&video.title, chunks[0].width as usize);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            clipped_title,
+            Style::default().fg(Color::DarkGray),
+        )),
+        chunks[0],
+    );
+
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(chunks[1].width as usize),
+            Style::default().fg(Color::DarkGray),
+        )),
+        chunks[1],
+    );
+
+    let max_vis = (chunks[2].height as usize).max(1);
+    let scroll_start = selected.saturating_sub(max_vis - 1);
+    let visible_count = items.len().saturating_sub(scroll_start).min(max_vis);
+    areas.actions_scroll_offset = scroll_start;
+    areas.actions_list_area = Rect {
+        x: chunks[2].x,
+        y: chunks[2].y,
+        width: chunks[2].width,
+        height: visible_count as u16,
+    };
+
+    let row_w = chunks[2].width as usize;
+    let mut lines = Vec::with_capacity(visible_count);
+    for (i, &action) in items.iter().enumerate().skip(scroll_start).take(max_vis) {
+        let is_sel = i == selected;
+        let (label, hint) =
+            action_label_and_hint(action, video, app, resume_secs, from_url_timestamp);
+        let hint_w = if !hint.is_empty() && row_w >= 2 + 12 + 2 + hint.len() {
+            hint.len()
+        } else {
+            0
+        };
+        let label_max = if hint_w > 0 {
+            row_w.saturating_sub(4 + hint_w)
+        } else {
+            row_w.saturating_sub(2)
+        };
+        let clipped = truncate_width(&label, label_max);
+        let clipped_w = display_width(&clipped);
+
+        let mut spans = if is_sel {
+            vec![
+                Span::styled(
+                    "▶ ",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    clipped,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]
+        } else {
+            vec![
+                Span::raw("  "),
+                Span::styled(clipped, Style::default().fg(Color::Gray)),
+            ]
+        };
+
+        if hint_w > 0 {
+            let pad = row_w.saturating_sub(2 + clipped_w + hint_w);
+            if pad > 0 {
+                spans.push(Span::raw(" ".repeat(pad)));
+            }
+            spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
+        }
+
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(lines), chunks[2]);
+
+    let narrow = chunks[3].width < 42;
+    let hints = if narrow {
+        let gap = if chunks[3].width < 34 { " " } else { "  " };
+        Line::from(vec![
+            Span::styled("[Enter]", Style::default().fg(Color::DarkGray)),
+            Span::styled(format!(" Ok{gap}"), Style::default().fg(Color::Gray)),
+            Span::styled("[↑/↓]", Style::default().fg(Color::DarkGray)),
+            Span::styled(format!(" Move{gap}"), Style::default().fg(Color::Gray)),
+            Span::styled("[Esc]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" Back", Style::default().fg(Color::Gray)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("[Enter]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" Select   ", Style::default().fg(Color::Gray)),
+            Span::styled("[↑/↓]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" Move   ", Style::default().fg(Color::Gray)),
+            Span::styled("[Esc]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" Close", Style::default().fg(Color::Gray)),
+        ])
+    };
+    frame.render_widget(Paragraph::new(hints), chunks[3]);
+}
+
+fn action_label_and_hint(
+    action: VideoAction,
+    video: &crate::models::Video,
+    app: &App,
+    resume_secs: Option<f64>,
+    from_url_timestamp: bool,
+) -> (String, &'static str) {
+    let has_fixed_quality = app.config.default_quality != DefaultQuality::Ask;
+    match action {
+        VideoAction::Play => {
+            let lbl = match resume_secs {
+                Some(secs) if from_url_timestamp => {
+                    format!("Play Video (from {})", format_duration_secs(secs))
+                }
+                Some(secs) => format!("Resume Video ({})", format_duration_secs(secs)),
+                None => "Play Video".to_string(),
+            };
+            let hint = if !has_fixed_quality { "[Ctrl+R]" } else { "" };
+            (lbl, hint)
+        }
+        VideoAction::PlayAudio => {
+            let lbl = match resume_secs {
+                Some(secs) if app.config.mode == LaunchMode::Audio && from_url_timestamp => {
+                    format!("Play Audio (from {})", format_duration_secs(secs))
+                }
+                Some(secs) if app.config.mode == LaunchMode::Audio => {
+                    format!("Resume Audio ({})", format_duration_secs(secs))
+                }
+                _ => "Play Audio Only".to_string(),
+            };
+            (lbl, "")
+        }
+        VideoAction::ChooseResolution => ("Choose Resolution".to_string(), "[Ctrl+R]"),
+        VideoAction::DownloadVideo => ("Download Video (MKV)".to_string(), "[Ctrl+D]"),
+        VideoAction::DownloadAudio => ("Download Audio (MP3)".to_string(), "[Ctrl+A]"),
+        VideoAction::CopyUrl => ("Copy URL".to_string(), "[Ctrl+Y]"),
+        VideoAction::OpenChannel => {
+            let lbl = if video.channel.is_empty() || video.channel == "Unknown" {
+                "Open Channel".to_string()
+            } else {
+                format!("Open Channel · {}", video.channel)
+            };
+            (lbl, "[Ctrl+G]")
+        }
+        VideoAction::RemoveFromWatchHistory => ("Remove from History".to_string(), "[Ctrl+X]"),
     }
 }
 
@@ -1253,8 +1481,8 @@ pub(super) fn render_help_modal(
     let browse_rows: &[(&str, &str)] = &[
         ("Type", "Live fuzzy-filter results"),
         ("↑/↓  PgUp/Dn", "Move / jump selection"),
-        ("Enter", "Play or resume video"),
-        ("Ctrl+R", "Always open resolution picker"),
+        ("Enter", "Open video Actions menu"),
+        ("Ctrl+R", "Direct resolution picker"),
         ("Ctrl+D", "Download video (MKV)"),
         ("Ctrl+A", "Download audio (MP3)"),
         ("Ctrl+T", "Open Downloads / Progress"),

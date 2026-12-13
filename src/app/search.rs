@@ -793,7 +793,10 @@ impl App {
         let Some(video) = self.selected_video().cloned() else {
             return;
         };
+        self.open_channel_for_video(video);
+    }
 
+    pub(super) fn open_channel_for_video(&mut self, video: Video) {
         if let Some(handle) = self.search_task.take() {
             handle.abort();
         }

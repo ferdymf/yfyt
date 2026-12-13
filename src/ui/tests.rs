@@ -633,3 +633,104 @@ fn test_queued_download_and_retry_hint_render() {
 
     let _ = std::fs::remove_file(&app.config.watch_history_file);
 }
+
+#[test]
+fn test_actions_modal_and_streamlined_footers_render() {
+    let mut app = make_test_app();
+    let v = Video {
+        id: "5C_HPTJg5ek".into(),
+        title: "Learn Rust Programming 🦀 Complete Guide".into(),
+        channel: "Fireship".into(),
+        channel_url: Some("https://www.youtube.com/@Fireship/videos".into()),
+        duration: "2:35".into(),
+        is_live: false,
+        view_count: Some(1_000_000),
+        views_display: "1.0M".into(),
+        age_display: "2y ago".into(),
+        upload_ts: Some(1_700_000_000),
+        thumb_url: None,
+        url: "https://www.youtube.com/watch?v=5C_HPTJg5ek".into(),
+        relevance_rank: 0,
+    };
+    app.history.add("rust tutorial");
+    app.watch_history
+        .record_playback(&v, Some(90.0), Some(155.0), false);
+
+    // 1. Search screen avoids duplicate [↓/↑] and [Ctrl+X] hints across Recent header & bottom bar
+    app.screen = Screen::Search;
+    let search_100 = render_to_string(&mut app, 100, 28);
+    let lines: Vec<&str> = search_100.lines().collect();
+    let recent_hdr = lines
+        .iter()
+        .find(|l| l.contains("Recent"))
+        .expect("Recent header");
+    assert!(
+        !recent_hdr.contains("[↓/↑]"),
+        "Recent header must not duplicate [↓/↑]: {recent_hdr}"
+    );
+    let footer = lines.last().copied().unwrap_or("");
+    assert!(
+        !footer.contains("[Ctrl+X]"),
+        "Search bottom bar must not duplicate [Ctrl+X]: {footer}"
+    );
+
+    // 2. Browse 80-col footer cleanly fits ALL 5 hints: Actions, History, Sort, Help, Search
+    app.screen = Screen::Browse;
+    app.browse_source = BrowseSource::Search("rust".into());
+    app.videos = vec![v.clone()];
+    app.rebuild_filtered(None);
+    let browse_80 = render_to_string(&mut app, 80, 24);
+    assert!(browse_80.contains("[Enter] Actions"));
+    assert!(browse_80.contains("[Ctrl+H] History"));
+    assert!(browse_80.contains("[Ctrl+O] Sort"));
+    assert!(browse_80.contains("[?] Help"));
+    assert!(browse_80.contains("[Esc] Search"));
+
+    // 3. Actions modal renders cleanly and populates clickable RenderAreas
+    app.modal = Some(Modal::Actions {
+        video: v,
+        items: vec![
+            VideoAction::Play,
+            VideoAction::PlayAudio,
+            VideoAction::DownloadVideo,
+            VideoAction::DownloadAudio,
+            VideoAction::CopyUrl,
+            VideoAction::OpenChannel,
+        ],
+        selected: 0,
+        resume_secs: Some(90.0),
+        from_url_timestamp: false,
+    });
+    let mut areas = RenderAreas::default();
+    let backend = TestBackend::new(100, 28);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| {
+            areas = render(f, &mut app);
+        })
+        .unwrap();
+    assert!(areas.actions_modal_area.width >= 36);
+    assert_eq!(areas.actions_list_area.height, 6);
+    assert_eq!(areas.actions_scroll_offset, 0);
+
+    let actions_str = render_to_string(&mut app, 100, 28);
+    assert!(actions_str.contains("Actions ❯"));
+    assert!(actions_str.contains("Resume Video (1:30)"));
+    assert!(actions_str.contains("Play Audio Only"));
+    assert!(actions_str.contains("Download Video (MKV)"));
+    assert!(actions_str.contains("Download Audio (MP3)"));
+    assert!(actions_str.contains("Copy URL"));
+    assert!(actions_str.contains("Open Channel · Fireship"));
+    assert!(actions_str.contains("[Ctrl+G]"));
+
+    // Narrow & tiny terminals render Actions modal without clipping or panic
+    let narrow_36 = render_to_string(&mut app, 40, 14);
+    assert!(
+        narrow_36.contains("[Esc] Back"),
+        "minimum-width Actions modal must fit narrow footer cleanly: {narrow_36}"
+    );
+    let _tiny = render_to_string(&mut app, 24, 8);
+
+    let _ = std::fs::remove_file(&app.config.history_file);
+    let _ = std::fs::remove_file(&app.config.watch_history_file);
+}

@@ -23,7 +23,9 @@ use ratatui_image::{Resize, StatefulImage};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, BrowseSource, DownloadJob, Modal, ResolutionPurpose, Screen, ToastKind};
+use crate::app::{
+    App, BrowseSource, DownloadJob, Modal, ResolutionPurpose, Screen, ToastKind, VideoAction,
+};
 use crate::config::{DefaultQuality, LaunchMode};
 use crate::models::{
     DownloadStage, format_duration_secs, format_relative_time, render_braille_bar,
@@ -36,6 +38,9 @@ pub struct RenderAreas {
     pub list_area: Rect,
     pub history_area: Rect,
     pub download_pill_area: Rect,
+    pub actions_modal_area: Rect,
+    pub actions_list_area: Rect,
+    pub actions_scroll_offset: usize,
 }
 
 pub fn render(frame: &mut Frame, app: &mut App) -> RenderAreas {
@@ -79,7 +84,7 @@ pub fn render(frame: &mut Frame, app: &mut App) -> RenderAreas {
     render_bottom_bar(frame, app, shell[4]);
 
     if app.modal.is_some() {
-        render_modal(frame, app, area);
+        render_modal(frame, app, area, &mut areas);
     }
 
     areas

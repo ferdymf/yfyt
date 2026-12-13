@@ -280,7 +280,7 @@ impl App {
             self.ignore_repeat_code = None;
         }
 
-        let had_modal = self.modal.is_some();
+        let prev_modal_disc = self.modal.as_ref().map(std::mem::discriminant);
         let prev_screen = self.screen;
         let had_filter = !self.filter_input.is_empty();
         let was_searching = self.is_searching;
@@ -297,12 +297,12 @@ impl App {
             }
         }
 
-        let closed_modal = had_modal && self.modal.is_none();
+        let modal_changed = self.modal.as_ref().map(std::mem::discriminant) != prev_modal_disc;
         let switched_screen = self.screen != prev_screen;
         let cleared_filter_via_esc =
             key.code == KeyCode::Esc && had_filter && self.filter_input.is_empty();
         let started_search = !was_searching && self.is_searching;
-        if closed_modal
+        if modal_changed
             || switched_screen
             || cleared_filter_via_esc
             || started_search
@@ -365,7 +365,78 @@ impl App {
 
     /// Returns `true` only if UI state changed (avoids redrawing on MouseMoved!).
     pub fn handle_mouse(&mut self, mouse: MouseEvent, areas: &RenderAreas) -> bool {
-        // Handle scroll inside Resolution, CookieConsent & Help modals
+        // Handle mouse events inside active modals (Actions, Resolution, CookieConsent, Download, Help)
+        if matches!(self.modal, Some(Modal::Actions { .. })) {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => {
+                    if let Some(Modal::Actions {
+                        items, selected, ..
+                    }) = &mut self.modal
+                        && *selected + 1 < items.len()
+                    {
+                        *selected += 1;
+                        return true;
+                    }
+                    return false;
+                }
+                MouseEventKind::ScrollUp => {
+                    if let Some(Modal::Actions { selected, .. }) = &mut self.modal
+                        && *selected > 0
+                    {
+                        *selected -= 1;
+                        return true;
+                    }
+                    return false;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if rect_contains(areas.actions_list_area, mouse.column, mouse.row) {
+                        let rel = (mouse.row - areas.actions_list_area.y) as usize;
+                        let idx = areas.actions_scroll_offset + rel;
+                        let chosen = if let Some(Modal::Actions { video, items, .. }) = &self.modal
+                        {
+                            items.get(idx).copied().map(|act| (video.clone(), act))
+                        } else {
+                            None
+                        };
+                        if let Some((video, action)) = chosen {
+                            self.modal = None;
+                            self.execute_video_action(video, action);
+                            return true;
+                        }
+                        return false;
+                    }
+                    if rect_contains(areas.actions_modal_area, mouse.column, mouse.row) {
+                        return false;
+                    }
+                    self.modal = None;
+                    return true;
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    if rect_contains(areas.actions_modal_area, mouse.column, mouse.row) {
+                        return false;
+                    }
+                    self.modal = None;
+                    if self.screen == Screen::Browse
+                        && rect_contains(areas.list_area, mouse.column, mouse.row)
+                    {
+                        let rel_row = (mouse.row - areas.list_area.y) as usize;
+                        let idx = self.scroll_offset + rel_row;
+                        if idx < self.filtered.len() {
+                            if self.selected != idx {
+                                self.selected = idx;
+                                self.adjust_scroll();
+                                self.thumbs_dirty = true;
+                                self.maybe_trigger_auto_load_more();
+                            }
+                            self.open_actions_modal();
+                        }
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
         match &mut self.modal {
             Some(Modal::Resolution {
                 options, selected, ..
@@ -498,8 +569,26 @@ impl App {
                         }
                         if is_double {
                             self.last_browse_click = None;
-                            self.trigger_primary_action();
+                            self.open_actions_modal();
                         }
+                        return true;
+                    }
+                }
+                false
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if rect_contains(list_area, mouse.column, mouse.row) {
+                    let rel_row = (mouse.row - list_area.y) as usize;
+                    let idx = self.scroll_offset + rel_row;
+                    if idx < self.filtered.len() {
+                        self.last_browse_click = None;
+                        if self.selected != idx {
+                            self.selected = idx;
+                            self.adjust_scroll();
+                            self.thumbs_dirty = true;
+                            self.maybe_trigger_auto_load_more();
+                        }
+                        self.open_actions_modal();
                         return true;
                     }
                 }
@@ -509,56 +598,144 @@ impl App {
         }
     }
 
-    pub(super) fn trigger_primary_action(&mut self) {
-        if let Some(h) = self.probe_task.take() {
-            h.abort();
+    pub(super) fn copy_video_url(&self, url: String) {
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let res = copy_to_clipboard(&url);
+            let _ = tx.send(AppMessage::ClipboardDone(res));
+        });
+    }
+
+    pub(super) fn open_actions_modal(&mut self) {
+        let Some(video) = self.selected_video().cloned() else {
+            return;
+        };
+        let (resume_secs, from_url_timestamp) = self.resolve_start_secs(&video, false);
+        let has_fixed_quality = self.config.default_quality != DefaultQuality::Ask;
+
+        let mut items = match self.config.mode {
+            LaunchMode::Default => {
+                let mut v = vec![VideoAction::Play, VideoAction::PlayAudio];
+                if has_fixed_quality {
+                    v.push(VideoAction::ChooseResolution);
+                }
+                v.extend([
+                    VideoAction::DownloadVideo,
+                    VideoAction::DownloadAudio,
+                    VideoAction::CopyUrl,
+                    VideoAction::OpenChannel,
+                ]);
+                v
+            }
+            LaunchMode::Audio => {
+                let mut v = vec![VideoAction::PlayAudio];
+                if has_fixed_quality {
+                    v.push(VideoAction::Play);
+                }
+                v.push(VideoAction::ChooseResolution);
+                v.extend([
+                    VideoAction::DownloadVideo,
+                    VideoAction::DownloadAudio,
+                    VideoAction::CopyUrl,
+                    VideoAction::OpenChannel,
+                ]);
+                v
+            }
+            LaunchMode::Download => {
+                let mut v = vec![
+                    VideoAction::DownloadVideo,
+                    VideoAction::DownloadAudio,
+                    VideoAction::Play,
+                    VideoAction::PlayAudio,
+                ];
+                if has_fixed_quality {
+                    v.push(VideoAction::ChooseResolution);
+                }
+                v.extend([VideoAction::CopyUrl, VideoAction::OpenChannel]);
+                v
+            }
+        };
+
+        if self.browse_source == BrowseSource::WatchHistory {
+            items.push(VideoAction::RemoveFromWatchHistory);
         }
-        if let Some(video) = self.selected_video().cloned() {
-            match self.config.mode {
-                LaunchMode::Audio => {
+
+        self.modal = Some(Modal::Actions {
+            video,
+            items,
+            selected: 0,
+            resume_secs,
+            from_url_timestamp,
+        });
+    }
+
+    pub(super) fn execute_video_action(&mut self, video: Video, action: VideoAction) {
+        match action {
+            VideoAction::Play => {
+                if let Some(h) = self.probe_task.take() {
+                    h.abort();
+                }
+                if let Some(opt) = self.config.default_quality.to_format_option() {
                     let cookie_source = self.cookie_for_video(&video.id);
                     let (start_secs, from_url_timestamp) = self.resolve_start_secs(&video, true);
                     self.pending_playback = Some(PlaybackRequest {
                         video,
-                        audio_only: true,
-                        format: None,
-                        format_label: None,
+                        audio_only: false,
+                        format: Some(opt.ytdl_format),
+                        format_label: Some(opt.label),
                         cookie_source,
                         start_secs,
                         from_url_timestamp,
                     });
+                } else {
+                    self.open_resolution_modal(video, ResolutionPurpose::Play);
                 }
-                LaunchMode::Download => {
-                    if let Some(opt) = self.config.default_quality.to_format_option() {
-                        self.start_download(
-                            video,
-                            DownloadKind::Video {
-                                format: opt.ytdl_format,
-                                label: opt.label,
-                            },
-                        );
-                    } else {
-                        self.open_resolution_modal(video, ResolutionPurpose::Download);
-                    }
+            }
+            VideoAction::PlayAudio => {
+                if let Some(h) = self.probe_task.take() {
+                    h.abort();
                 }
-                LaunchMode::Default => {
-                    if let Some(opt) = self.config.default_quality.to_format_option() {
-                        let cookie_source = self.cookie_for_video(&video.id);
-                        let (start_secs, from_url_timestamp) =
-                            self.resolve_start_secs(&video, true);
-                        self.pending_playback = Some(PlaybackRequest {
-                            video,
-                            audio_only: false,
-                            format: Some(opt.ytdl_format),
-                            format_label: Some(opt.label),
-                            cookie_source,
-                            start_secs,
-                            from_url_timestamp,
-                        });
-                    } else {
-                        self.open_resolution_modal(video, ResolutionPurpose::Play);
-                    }
+                let cookie_source = self.cookie_for_video(&video.id);
+                let (start_secs, from_url_timestamp) = self.resolve_start_secs(&video, true);
+                self.pending_playback = Some(PlaybackRequest {
+                    video,
+                    audio_only: true,
+                    format: None,
+                    format_label: None,
+                    cookie_source,
+                    start_secs,
+                    from_url_timestamp,
+                });
+            }
+            VideoAction::ChooseResolution => {
+                self.open_resolution_modal(video, ResolutionPurpose::Play);
+            }
+            VideoAction::DownloadVideo => {
+                if self.config.mode == LaunchMode::Download
+                    && let Some(opt) = self.config.default_quality.to_format_option()
+                {
+                    self.start_download(
+                        video,
+                        DownloadKind::Video {
+                            format: opt.ytdl_format,
+                            label: opt.label,
+                        },
+                    );
+                } else {
+                    self.open_resolution_modal(video, ResolutionPurpose::Download);
                 }
+            }
+            VideoAction::DownloadAudio => {
+                self.start_download(video, DownloadKind::AudioMp3);
+            }
+            VideoAction::CopyUrl => {
+                self.copy_video_url(video.url);
+            }
+            VideoAction::OpenChannel => {
+                self.open_channel_for_video(video);
+            }
+            VideoAction::RemoveFromWatchHistory => {
+                self.delete_watch_history_entry(&video.id, &video.title);
             }
         }
     }
@@ -668,13 +845,8 @@ impl App {
                 }
             }
             KeyCode::Char('y') if ctrl => {
-                if let Some(video) = self.selected_video().cloned() {
-                    let url = video.url;
-                    let tx = self.tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let res = copy_to_clipboard(&url);
-                        let _ = tx.send(AppMessage::ClipboardDone(res));
-                    });
+                if let Some(video) = self.selected_video() {
+                    self.copy_video_url(video.url.clone());
                 }
             }
             KeyCode::Char('d') if ctrl => {
@@ -688,7 +860,7 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                self.trigger_primary_action();
+                self.open_actions_modal();
             }
             KeyCode::Char('u') if ctrl => {
                 if !self.filter_input.is_empty() {
@@ -778,7 +950,7 @@ impl App {
             && self.config.default_quality.to_format_option().is_none();
         if !uses_picker_on_enter
             || self.screen != Screen::Browse
-            || self.modal.is_some()
+            || (self.modal.is_some() && !matches!(self.modal, Some(Modal::Actions { .. })))
             || self.should_quit
             || self.pending_playback.is_some()
         {
@@ -829,7 +1001,7 @@ impl App {
         self.format_prewarm_deadline = None;
 
         if self.screen != Screen::Browse
-            || self.modal.is_some()
+            || (self.modal.is_some() && !matches!(self.modal, Some(Modal::Actions { .. })))
             || self.should_quit
             || self.pending_playback.is_some()
         {

@@ -487,30 +487,15 @@ pub(super) fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
                         ("[Ctrl+H]", "History"),
                         ("[↓/↑]", "Recent"),
                         ("[→/Tab]", "Complete"),
-                        ("[Ctrl+X]", "Delete"),
                     ],
                     vec![(help_key, "Help"), ("[Esc]", esc_lbl)],
                 )
             }
         }
         Screen::Browse => {
-            let enter_lbl = match app.config.mode {
-                LaunchMode::Audio => "Audio",
-                LaunchMode::Download => "Download",
-                LaunchMode::Default => {
-                    if app
-                        .selected_video()
-                        .and_then(|v| app.watch_history.resume_position(&v.id))
-                        .is_some()
-                        && app.config.resume
-                    {
-                        "Resume"
-                    } else {
-                        "Play"
-                    }
-                }
-            };
-            let esc_lbl = if app.filter_input.is_empty() {
+            let esc_lbl = if app.is_searching {
+                "Cancel"
+            } else if app.filter_input.is_empty() {
                 "Search"
             } else {
                 "Clear"
@@ -520,36 +505,20 @@ pub(super) fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 "[F1]"
             };
-            let show_quality_hint = app.config.default_quality != DefaultQuality::Ask
-                || app.config.mode == LaunchMode::Audio;
 
-            let mut left = vec![("[Enter]", enter_lbl)];
-            if show_quality_hint {
-                left.push(("[Ctrl+R]", "Quality"));
-            }
-            if app.browse_source == BrowseSource::WatchHistory {
-                left.extend([
-                    ("[Ctrl+D]", "Download"),
-                    ("[Ctrl+A]", "MP3"),
-                    ("[Ctrl+Y]", "Copy"),
-                    ("[Ctrl+O]", "Sort"),
-                    ("[Ctrl+X]", "Remove"),
+            let left = if app.browse_source == BrowseSource::WatchHistory {
+                vec![
+                    ("[Enter]", "Actions"),
                     ("[Ctrl+K]", "Clear"),
-                    ("[Ctrl+S]", "Search"),
-                ]);
-            } else {
-                left.extend([
-                    ("[Ctrl+D]", "Download"),
-                    ("[Ctrl+A]", "MP3"),
-                    ("[Ctrl+Y]", "Copy"),
                     ("[Ctrl+O]", "Sort"),
+                ]
+            } else {
+                vec![
+                    ("[Enter]", "Actions"),
                     ("[Ctrl+H]", "History"),
-                    ("[Ctrl+S]", "Search"),
-                ]);
-                if app.continuation.is_some() {
-                    left.push(("[Ctrl+L]", "More"));
-                }
-            }
+                    ("[Ctrl+O]", "Sort"),
+                ]
+            };
             (left, vec![(help_key, "Help"), ("[Esc]", esc_lbl)])
         }
     };

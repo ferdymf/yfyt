@@ -433,11 +433,13 @@ fn test_cookie_consent_modal_flow_session_save_forget_and_no_loop() {
     ));
     assert!(app.pending_playback.is_none());
 
-    // 8. Default quality skips resolution picker on Enter and launches playback directly
+    // 8. Default quality skips resolution picker after selecting Play in Actions and launches playback directly
     app.modal = None;
     app.config.default_quality = crate::config::DefaultQuality::Height(1080);
     app.videos = vec![video.clone()];
     app.rebuild_filtered(None);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::Actions { .. })));
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(app.modal.is_none());
     let direct_pb = app
@@ -522,9 +524,11 @@ fn test_watch_history_resume_direct_url_playlist_and_help_modal() {
     assert_eq!(app.selected, 1);
     assert_eq!(app.selected_video().unwrap().id, "22222222222");
 
-    // 3. Resolution modal shows URL timestamp & toggles resume on '0'
+    // 3. Enter -> Actions -> Enter opens Resolution modal showing URL timestamp & toggles resume on '0'
     app.format_cache
         .insert("22222222222".into(), vec![FormatOption::best_auto()]);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::Actions { .. })));
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     match &app.modal {
         Some(Modal::Resolution {
@@ -566,6 +570,8 @@ fn test_watch_history_resume_direct_url_playlist_and_help_modal() {
 
     // Direct play with default_quality uses saved resume_position (240s)
     app.config.default_quality = crate::config::DefaultQuality::Best;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::Actions { .. })));
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let pb_resume = app.pending_playback.take().unwrap();
     assert_eq!(pb_resume.start_secs, Some(240.0));
@@ -973,9 +979,8 @@ fn test_background_downloads_progress_pill_multi_queue_and_quit_guard() {
 
     // 3. Clicking the top-bar Progress Pill opens Downloads modal & clears unseen flag
     let areas = RenderAreas {
-        list_area: Rect::default(),
-        history_area: Rect::default(),
         download_pill_area: Rect::new(50, 0, 18, 1),
+        ..Default::default()
     };
     let click = MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -1086,8 +1091,7 @@ fn test_double_click_state_resets_across_filter_and_keypress() {
 
     let areas = RenderAreas {
         list_area: Rect::new(0, 2, 60, 10),
-        history_area: Rect::default(),
-        download_pill_area: Rect::default(),
+        ..Default::default()
     };
     let click_row0 = MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -1096,21 +1100,24 @@ fn test_double_click_state_resets_across_filter_and_keypress() {
         modifiers: KeyModifiers::NONE,
     };
 
-    // First click selects row 0 without triggering playback
+    // First click selects row 0 without opening Actions modal
     assert!(app.handle_mouse(click_row0, &areas));
-    assert!(app.pending_playback.is_none());
+    assert!(app.modal.is_none());
 
     // Typing a fuzzy-filter character changes row 0 and must reset double-click state
     app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
     assert!(app.handle_mouse(click_row0, &areas));
     assert!(
-        app.pending_playback.is_none(),
+        app.modal.is_none(),
         "clicking row 0 right after filtering must not falsely double-click a different video"
     );
 
-    // Consecutive click on the SAME unfiltered row without intervening keys triggers double-click
+    // Consecutive click on the SAME filtered row without intervening keys triggers double-click -> Actions
     assert!(app.handle_mouse(click_row0, &areas));
-    assert!(app.pending_playback.is_some());
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::Actions { video, .. }) if video.id == "22222222222"
+    ));
 
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&wh_path);
@@ -1198,7 +1205,7 @@ async fn test_format_prewarm_debounce_cancel_cache_and_inflight_adoption() {
         Some("22222222222")
     );
 
-    // 4. Zero-waste adoption: pressing Enter while video 2 pre-warm is in flight adopts `req_id` & task
+    // 4. Zero-waste adoption: Enter opens Actions keeping pre-warm alive, second Enter adopts `req_id` & task
     let adopt_handle = tokio::spawn(async {
         tokio::time::sleep(Duration::from_secs(30)).await;
     });
@@ -1209,6 +1216,13 @@ async fn test_format_prewarm_debounce_cancel_cache_and_inflight_adoption() {
         cookie_source: None,
         task: adopt_handle,
     });
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::Actions { .. })));
+    app.sync_format_prewarm_schedule();
+    assert!(
+        app.format_prewarm_in_flight.is_some(),
+        "pre-warm must stay alive while browsing Actions menu"
+    );
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(app.format_prewarm_in_flight.is_none());
     match &app.modal {
@@ -1499,6 +1513,250 @@ async fn test_download_modal_retry_and_ctrl_g_channel_cancel() {
     assert!(!app.is_searching);
     assert_eq!(app.screen, Screen::Search);
 
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&wh_path);
+    let _ = std::fs::remove_file(&pref_path);
+}
+
+#[tokio::test]
+async fn test_enter_actions_menu_keyboard_mouse_and_modes() {
+    let (mut app, tmp) = make_app_with_history(&["rust"]);
+    let wh_path = app.config.watch_history_file.clone();
+    let pref_path = app.config.cookie_pref_file.clone();
+    let v1 = Video {
+        id: "5C_HPTJg5ek".into(),
+        title: "Rust in 100 Seconds".into(),
+        channel: "Fireship".into(),
+        channel_url: Some("https://www.youtube.com/@Fireship/videos".into()),
+        duration: "2:35".into(),
+        is_live: false,
+        view_count: Some(1_000_000),
+        views_display: "1.0M".into(),
+        age_display: "6 months ago".into(),
+        upload_ts: Some(1_710_000_000),
+        thumb_url: None,
+        url: "https://www.youtube.com/watch?v=5C_HPTJg5ek".into(),
+        relevance_rank: 0,
+    };
+    let v2 = Video {
+        id: "BpPEoZW5IiY".into(),
+        title: "Async Rust Explained".into(),
+        channel: "Jon Gjengset".into(),
+        channel_url: Some("https://www.youtube.com/@jonhoo/videos".into()),
+        duration: "45:00".into(),
+        is_live: false,
+        view_count: Some(250_000),
+        views_display: "250K".into(),
+        age_display: "1 year ago".into(),
+        upload_ts: Some(1_700_000_000),
+        thumb_url: None,
+        url: "https://www.youtube.com/watch?v=BpPEoZW5IiY".into(),
+        relevance_rank: 1,
+    };
+
+    // 1. Enter on empty Browse does not open modal
+    app.screen = Screen::Browse;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+
+    // Populate videos + saved watch progress on v1
+    app.videos = vec![v1.clone(), v2.clone()];
+    app.watch_history
+        .record_playback(&v1, Some(75.0), Some(155.0), false);
+    app.rebuild_filtered(None);
+
+    // 2. Default mode + quality=ask opens 6 distinct actions (no duplicate ChooseResolution)
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    match &app.modal {
+        Some(Modal::Actions {
+            video,
+            items,
+            selected,
+            resume_secs,
+            ..
+        }) => {
+            assert_eq!(video.id, v1.id);
+            assert_eq!(*selected, 0);
+            assert_eq!(*resume_secs, Some(75.0));
+            assert_eq!(
+                items,
+                &vec![
+                    VideoAction::Play,
+                    VideoAction::PlayAudio,
+                    VideoAction::DownloadVideo,
+                    VideoAction::DownloadAudio,
+                    VideoAction::CopyUrl,
+                    VideoAction::OpenChannel,
+                ]
+            );
+        }
+        other => panic!("expected Modal::Actions, got {other:?}"),
+    }
+
+    // 3. Key-repeat on Enter right after opening MUST NOT auto-trigger row 0
+    let mut enter_repeat = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    enter_repeat.kind = KeyEventKind::Repeat;
+    app.handle_key(enter_repeat);
+    assert!(
+        matches!(app.modal, Some(Modal::Actions { .. })),
+        "Enter key-repeat must not auto-trigger Play on freshly opened Actions modal"
+    );
+
+    // 4. Down + Enter triggers PlayAudio directly in Default mode and honors resume position
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+    let pb = app
+        .pending_playback
+        .take()
+        .expect("PlayAudio should queue playback");
+    assert!(pb.audio_only);
+    assert_eq!(pb.video.id, v1.id);
+    assert_eq!(pb.start_secs, Some(75.0));
+
+    // 5. Fixed quality includes ChooseResolution right after PlayAudio
+    app.config.default_quality = DefaultQuality::Height(1080);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    match &app.modal {
+        Some(Modal::Actions { items, .. }) => {
+            assert!(items.contains(&VideoAction::ChooseResolution));
+        }
+        other => panic!("expected Modal::Actions, got {other:?}"),
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+    app.config.default_quality = DefaultQuality::Ask;
+
+    // 6. Quick key 'd' inside Actions modal opens Download Resolution picker (and hits cache)
+    app.format_cache.insert(
+        v1.id.clone(),
+        vec![FormatOption::best_auto(), FormatOption::for_height(1080)],
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Resolution {
+            purpose: ResolutionPurpose::Download,
+            loading: false,
+            ..
+        })
+    ));
+    // Uppercase 'Q' closes Resolution modal cleanly
+    app.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT));
+    assert!(app.modal.is_none());
+
+    // 6b. Modal-to-modal transition (Actions -> Resolution via Enter) must suppress Enter key-repeat
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::Actions { .. })));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Resolution {
+            purpose: ResolutionPurpose::Play,
+            ..
+        })
+    ));
+    app.handle_key(enter_repeat);
+    assert!(
+        matches!(app.modal, Some(Modal::Resolution { .. })),
+        "Enter key-repeat after Actions -> Resolution must not skip resolution picker"
+    );
+    assert!(app.pending_playback.is_none());
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+
+    // 6c. In LaunchMode::Audio + DefaultQuality::Ask, 'p' falls back to PlayAudio
+    app.config.mode = LaunchMode::Audio;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+    let pb_audio = app
+        .pending_playback
+        .take()
+        .expect("'p' in Audio mode Actions menu should trigger PlayAudio");
+    assert!(pb_audio.audio_only);
+    assert_eq!(pb_audio.video.id, v1.id);
+    app.config.mode = LaunchMode::Default;
+
+    // 6d. DirectVideoLoaded must not overwrite an active modal (e.g. Downloads modal)
+    app.search_id = 42;
+    app.modal = Some(Modal::Download { selected: 0 });
+    app.handle_message(AppMessage::DirectVideoLoaded {
+        search_id: 42,
+        video: Box::new(v1.clone()),
+        start_secs: None,
+    });
+    assert!(
+        matches!(app.modal, Some(Modal::Download { .. })),
+        "DirectVideoLoaded must preserve an already-open modal"
+    );
+    app.modal = None;
+    app.videos = vec![v1.clone(), v2.clone()];
+    app.rebuild_filtered(None);
+
+    // 7. Right-click selects row 1 (v2) and opens Actions modal; left-click outside closes it
+    let areas = RenderAreas {
+        list_area: Rect::new(0, 4, 60, 10),
+        actions_modal_area: Rect::new(20, 6, 44, 12),
+        actions_list_area: Rect::new(22, 9, 40, 6),
+        actions_scroll_offset: 0,
+        ..Default::default()
+    };
+    let rclick = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: 10,
+        row: 5, // rel_row = 1 -> v2
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(app.handle_mouse(rclick, &areas));
+    assert_eq!(app.selected, 1);
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::Actions { video, .. }) if video.id == v2.id
+    ));
+
+    // Left-click on row 1 (PlayAudio) inside actions_list_area executes immediately
+    let lclick_audio = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 25,
+        row: 10, // rel = 1 -> PlayAudio
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(app.handle_mouse(lclick_audio, &areas));
+    assert!(app.modal.is_none());
+    let pb2 = app
+        .pending_playback
+        .take()
+        .expect("clicking PlayAudio must queue playback");
+    assert!(pb2.audio_only);
+    assert_eq!(pb2.video.id, v2.id);
+
+    // Clicking outside closes Modal::Actions cleanly
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.modal, Some(Modal::Actions { .. })));
+    let lclick_out = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 1,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(app.handle_mouse(lclick_out, &areas));
+    assert!(app.modal.is_none());
+
+    // 8. Watch History includes RemoveFromWatchHistory, and 'x' removes the entry
+    app.open_watch_history();
+    assert_eq!(app.browse_source, BrowseSource::WatchHistory);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        &app.modal,
+        Some(Modal::Actions { items, .. }) if items.contains(&VideoAction::RemoveFromWatchHistory)
+    ));
+    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+    assert!(app.watch_history.is_empty());
+
+    app.cancel_active_tasks().await;
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&wh_path);
     let _ = std::fs::remove_file(&pref_path);

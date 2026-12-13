@@ -3,8 +3,12 @@ use super::*;
 impl App {
     pub(super) fn handle_modal_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt_or_super = key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
 
         let mut close_modal = false;
+        let mut run_video_action: Option<(Video, VideoAction)> = None;
         let mut launch_download: Option<(Video, DownloadKind, Option<CookieSource>)> = None;
         let mut launch_play: Option<PlaybackRequest> = None;
         let mut confirm_clear_history = false;
@@ -30,6 +34,112 @@ impl App {
 
         if let Some(modal) = &mut self.modal {
             match modal {
+                Modal::Actions {
+                    video,
+                    items,
+                    selected,
+                    ..
+                } => match key.code {
+                    KeyCode::Esc => {
+                        close_modal = true;
+                    }
+                    KeyCode::Char('q' | 'Q') if !ctrl && !alt_or_super => {
+                        close_modal = true;
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        close_modal = true;
+                    }
+                    KeyCode::Up => {
+                        if !items.is_empty() {
+                            *selected = selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Char('k') if !ctrl && !alt_or_super => {
+                        if !items.is_empty() {
+                            *selected = selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Char('p') if ctrl => {
+                        if !items.is_empty() {
+                            *selected = selected.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down => {
+                        if *selected + 1 < items.len() {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Char('j') if !ctrl && !alt_or_super => {
+                        if *selected + 1 < items.len() {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Char('n') if ctrl => {
+                        if *selected + 1 < items.len() {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Home => {
+                        *selected = 0;
+                    }
+                    KeyCode::End => {
+                        if !items.is_empty() {
+                            *selected = items.len() - 1;
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if let Some(&act) = items.get(*selected) {
+                            run_video_action = Some((video.clone(), act));
+                        }
+                        close_modal = true;
+                    }
+                    KeyCode::Char('p' | 'P') if !ctrl && !alt_or_super => {
+                        if items.contains(&VideoAction::Play) {
+                            run_video_action = Some((video.clone(), VideoAction::Play));
+                            close_modal = true;
+                        } else if items.contains(&VideoAction::PlayAudio) {
+                            run_video_action = Some((video.clone(), VideoAction::PlayAudio));
+                            close_modal = true;
+                        }
+                    }
+                    KeyCode::Char('r' | 'R') if !alt_or_super => {
+                        run_video_action = Some((video.clone(), VideoAction::ChooseResolution));
+                        close_modal = true;
+                    }
+                    KeyCode::Char('d' | 'D')
+                        if !alt_or_super && items.contains(&VideoAction::DownloadVideo) =>
+                    {
+                        run_video_action = Some((video.clone(), VideoAction::DownloadVideo));
+                        close_modal = true;
+                    }
+                    KeyCode::Char('a' | 'A')
+                        if !alt_or_super && items.contains(&VideoAction::DownloadAudio) =>
+                    {
+                        run_video_action = Some((video.clone(), VideoAction::DownloadAudio));
+                        close_modal = true;
+                    }
+                    KeyCode::Char('y' | 'Y')
+                        if !alt_or_super && items.contains(&VideoAction::CopyUrl) =>
+                    {
+                        run_video_action = Some((video.clone(), VideoAction::CopyUrl));
+                        close_modal = true;
+                    }
+                    KeyCode::Char('g' | 'G')
+                        if !alt_or_super && items.contains(&VideoAction::OpenChannel) =>
+                    {
+                        run_video_action = Some((video.clone(), VideoAction::OpenChannel));
+                        close_modal = true;
+                    }
+                    KeyCode::Char('x' | 'X')
+                        if !alt_or_super
+                            && items.contains(&VideoAction::RemoveFromWatchHistory) =>
+                    {
+                        run_video_action =
+                            Some((video.clone(), VideoAction::RemoveFromWatchHistory));
+                        close_modal = true;
+                    }
+                    _ => {}
+                },
                 Modal::Resolution {
                     video,
                     purpose,
@@ -48,7 +158,7 @@ impl App {
                         }
                         close_modal = true;
                     }
-                    KeyCode::Char('q') if !ctrl => {
+                    KeyCode::Char('q' | 'Q') if !ctrl => {
                         if let Some(h) = task.take() {
                             h.abort();
                         }
@@ -241,7 +351,7 @@ impl App {
                     KeyCode::Esc => {
                         close_modal = true;
                     }
-                    KeyCode::Char('q') if !ctrl => {
+                    KeyCode::Char('q' | 'Q') if !ctrl => {
                         close_modal = true;
                     }
                     KeyCode::Char('c') if ctrl => {
@@ -313,7 +423,7 @@ impl App {
                     KeyCode::Esc => {
                         close_modal = true;
                     }
-                    KeyCode::Char('n' | 'N' | 'q') if !ctrl => {
+                    KeyCode::Char('n' | 'N' | 'q' | 'Q') if !ctrl => {
                         close_modal = true;
                     }
                     KeyCode::Char('c') if ctrl => {
@@ -329,7 +439,7 @@ impl App {
                     KeyCode::Esc => {
                         close_modal = true;
                     }
-                    KeyCode::Char('n' | 'N' | 'q') if !ctrl => {
+                    KeyCode::Char('n' | 'N' | 'q' | 'Q') if !ctrl => {
                         close_modal = true;
                     }
                     KeyCode::Char('c') if ctrl => {
@@ -352,7 +462,7 @@ impl App {
                     KeyCode::Esc => {
                         close_modal = true;
                     }
-                    KeyCode::Char('n' | 'N' | 'q') if !ctrl => {
+                    KeyCode::Char('n' | 'N' | 'q' | 'Q') if !ctrl => {
                         close_modal = true;
                     }
                     _ => {}
@@ -410,6 +520,9 @@ impl App {
         }
         if close_modal {
             self.modal = None;
+        }
+        if let Some((video, action)) = run_video_action {
+            self.execute_video_action(video, action);
         }
         if dl_background_toast {
             self.set_toast(

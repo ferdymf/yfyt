@@ -15,13 +15,13 @@ pub const CACHE_TARGET_BYTES: u64 = 180 * 1024 * 1024; // 180 MB target watermar
 pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# yfyt configuration file
 # Precedence: CLI flags > Environment variables (YFYT_*) > config.toml > defaults
 
-# Default launch mode on Enter: "default" | "audio" | "download"
+# Default top action in the Actions menu: "default" | "audio" | "download"
 # mode = "default"
 
 # Default sort order on Browse screen: "newest" | "relevance" | "views"
 # sort = "newest"
 
-# Default video quality on Enter (skips resolution picker when set; Ctrl+R still opens picker):
+# Default video quality for Play Video (skips resolution picker when set; Ctrl+R still opens picker):
 # "ask" (default) | "best" | "2160" | "1440" | "1080" | "720" | "480" | "360"
 # quality = "ask"
 
@@ -71,7 +71,7 @@ impl LaunchMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultQuality {
-    /// Open the interactive resolution picker on Enter (default).
+    /// Open the interactive resolution picker when playing/downloading video (default).
     Ask,
     /// Play/download Best (auto) immediately without waiting for `yt-dlp -F`.
     Best,
@@ -936,10 +936,14 @@ pub fn print_help(bin_name: &str) {
     println!("  \x1b[97mUsage:\x1b[0m  {bin_name} [options] [query | YouTube URL]");
     println!();
     println!(
-        "  \x1b[90m--video\x1b[0m                       Play video on Enter (override config mode)"
+        "  \x1b[90m--video\x1b[0m                       Default Actions menu to Play Video (override config)"
     );
-    println!("  \x1b[90m--audio\x1b[0m                       Play audio only on Enter");
-    println!("  \x1b[90m--download\x1b[0m                    Download video directly on Enter");
+    println!(
+        "  \x1b[90m--audio\x1b[0m                       Default Actions menu to Play Audio Only"
+    );
+    println!(
+        "  \x1b[90m--download\x1b[0m                    Default Actions menu to Download Video"
+    );
     println!(
         "  \x1b[90m--history\x1b[0m                     Open Watch History directly on startup"
     );
@@ -974,7 +978,7 @@ pub fn print_help(bin_name: &str) {
     println!();
     println!("  \x1b[97mControls (Browse):\x1b[0m");
     println!(
-        "  \x1b[90mEnter\x1b[0m       Play / resume video (or audio/download per mode/quality)"
+        "  \x1b[90mEnter\x1b[0m       Open per-video Actions menu (Play, Audio, Download, Copy, Channel)"
     );
     println!("  \x1b[90mCtrl+R\x1b[0m      Always open resolution picker (with resume toggle)");
     println!(

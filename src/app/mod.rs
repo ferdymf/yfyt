@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 
 use crate::cache::load_or_fetch_thumbnail;
 use crate::clipboard::copy_to_clipboard;
-use crate::config::{AppConfig, LaunchMode};
+use crate::config::{AppConfig, DefaultQuality, LaunchMode};
 use crate::cookies::{
     CookieSource, DetectedBrowser, clear_saved_cookie_source, detect_system_browsers,
     is_auth_required_error, is_cookie_read_error, load_saved_cookie_source, save_cookie_source,
@@ -91,6 +91,18 @@ pub enum ResolutionPurpose {
     Download,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoAction {
+    Play,
+    PlayAudio,
+    ChooseResolution,
+    DownloadVideo,
+    DownloadAudio,
+    CopyUrl,
+    OpenChannel,
+    RemoveFromWatchHistory,
+}
+
 #[derive(Debug, Clone)]
 pub enum PendingCookieAction {
     Resolution {
@@ -146,6 +158,13 @@ impl DownloadJob {
 
 #[derive(Debug)]
 pub enum Modal {
+    Actions {
+        video: Video,
+        items: Vec<VideoAction>,
+        selected: usize,
+        resume_secs: Option<f64>,
+        from_url_timestamp: bool,
+    },
     Resolution {
         req_id: u64,
         video: Video,
@@ -485,7 +504,7 @@ impl App {
         if self.downloads.is_empty() {
             self.set_toast(
                 ToastKind::Info,
-                "No downloads yet — press Ctrl+D or Ctrl+A on a video.",
+                "No downloads yet — press Enter or Ctrl+D on a video.",
                 2,
             );
             return;
@@ -642,14 +661,18 @@ impl App {
     }
 
     pub(super) fn delete_selected_watch_history(&mut self) {
-        if self.browse_source != BrowseSource::WatchHistory {
-            return;
-        }
         let Some(video) = self.selected_video().cloned() else {
             return;
         };
+        self.delete_watch_history_entry(&video.id, &video.title);
+    }
+
+    pub(super) fn delete_watch_history_entry(&mut self, video_id: &str, title: &str) {
+        if self.browse_source != BrowseSource::WatchHistory {
+            return;
+        }
         let prev_sel = self.selected;
-        if self.watch_history.remove(&video.id) {
+        if self.watch_history.remove(video_id) {
             self.videos = self.watch_history.to_videos();
             if self.videos.is_empty() {
                 self.filtered.clear();
@@ -666,7 +689,7 @@ impl App {
                 self.thumbs_dirty = true;
                 self.set_toast(
                     ToastKind::Ok,
-                    format!("Removed \"{}\" from watch history.", video.title),
+                    format!("Removed \"{title}\" from watch history."),
                     2,
                 );
             }

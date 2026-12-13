@@ -82,7 +82,9 @@ impl App {
                 self.screen = Screen::Browse;
                 self.rebuild_filtered(None);
                 self.thumbs_dirty = true;
-                self.trigger_primary_action();
+                if self.modal.is_none() {
+                    self.open_actions_modal();
+                }
                 true
             }
             AppMessage::PlaylistLoaded {

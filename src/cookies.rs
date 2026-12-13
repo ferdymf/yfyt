@@ -92,10 +92,18 @@ pub fn detect_system_browsers() -> Vec<DetectedBrowser> {
     let xdg_config = env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    detect_browsers(&home, xdg_config.as_deref())
+    #[cfg(not(target_os = "macos"))]
+    let keyring_suffix = detect_linux_keyring_suffix();
+    #[cfg(target_os = "macos")]
+    let keyring_suffix: Option<&'static str> = None;
+    detect_browsers_with_keyring(&home, xdg_config.as_deref(), keyring_suffix)
 }
 
-pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBrowser> {
+pub fn detect_browsers_with_keyring(
+    home: &Path,
+    xdg_config: Option<&Path>,
+    keyring_suffix: Option<&str>,
+) -> Vec<DetectedBrowser> {
     let mut found = Vec::new();
     let mut seen_specs = HashSet::new();
 
@@ -111,7 +119,7 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
 
     #[cfg(target_os = "macos")]
     {
-        let _ = xdg_config;
+        let _ = (xdg_config, keyring_suffix);
         let app_support = home.join("Library").join("Application Support");
 
         // Firefox family first (no Keychain decryption prompts)
@@ -134,6 +142,7 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
         scan_brave_dir(
             &app_support.join("BraveSoftware"),
             "uses Keychain",
+            None,
             &mut push_unique,
         );
 
@@ -236,6 +245,7 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
         scan_brave_dir(
             &cfg.join("BraveSoftware"),
             "may use keyring",
+            keyring_suffix,
             &mut push_unique,
         );
 
@@ -249,7 +259,11 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
             ("Whale", "whale", "naver-whale"),
         ] {
             if has_chromium_profile(&cfg.join(rel)) {
-                push_unique(label, spec.to_string(), "may use keyring");
+                push_unique(
+                    label,
+                    format_chromium_spec(spec, keyring_suffix, None),
+                    "may use keyring",
+                );
             }
         }
 
@@ -292,7 +306,7 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
             if let Some(profile_dir) = find_chromium_profile_subdir(&base_dir) {
                 push_unique(
                     label,
-                    format!("{browser_key}:{}", profile_dir.display()),
+                    format_chromium_spec(browser_key, keyring_suffix, Some(&profile_dir)),
                     "may use keyring",
                 );
             }
@@ -330,7 +344,7 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
             if let Some(profile_dir) = find_chromium_profile_subdir(&base_dir) {
                 push_unique(
                     label,
-                    format!("{browser_key}:{}", profile_dir.display()),
+                    format_chromium_spec(browser_key, keyring_suffix, Some(&profile_dir)),
                     "may use keyring",
                 );
             }
@@ -340,16 +354,111 @@ pub fn detect_browsers(home: &Path, xdg_config: Option<&Path>) -> Vec<DetectedBr
     found
 }
 
+fn format_chromium_spec(
+    browser_key: &str,
+    keyring_suffix: Option<&str>,
+    profile_dir: Option<&Path>,
+) -> String {
+    match (keyring_suffix, profile_dir) {
+        (Some(kr), Some(dir)) => format!("{browser_key}+{kr}:{}", dir.display()),
+        (Some(kr), None) => format!("{browser_key}+{kr}"),
+        (None, Some(dir)) => format!("{browser_key}:{}", dir.display()),
+        (None, None) => browser_key.to_string(),
+    }
+}
+
+/// On Linux tiling WMs (Hyprland, Sway, Niri, i3, etc.), `yt-dlp` does not recognize
+/// `XDG_CURRENT_DESKTOP` and falls back to `BASICTEXT`, failing to decrypt Chromium `v11`
+/// cookies stored in `gnome-keyring-daemon`. When an active GNOME Keyring control socket is
+/// present on an unrecognized desktop, return `Some("gnomekeyring")` so `yt-dlp` receives
+/// `BROWSER+gnomekeyring[:PROFILE]` (still decrypting `v10` cookies transparently too).
+#[cfg(not(target_os = "macos"))]
+fn detect_linux_keyring_suffix() -> Option<&'static str> {
+    let xdg_desktop = env::var("XDG_CURRENT_DESKTOP").ok();
+    let desktop_session = env::var("DESKTOP_SESSION").ok();
+    let has_gnome_id = env::var_os("GNOME_DESKTOP_SESSION_ID").is_some();
+    let has_kde_full = env::var_os("KDE_FULL_SESSION").is_some();
+    let gnome_keyring_ctrl = env::var_os("GNOME_KEYRING_CONTROL")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_runtime = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    detect_linux_keyring_suffix_from(
+        xdg_desktop.as_deref(),
+        desktop_session.as_deref(),
+        has_gnome_id,
+        has_kde_full,
+        gnome_keyring_ctrl.as_deref(),
+        xdg_runtime.as_deref(),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_linux_keyring_suffix_from(
+    xdg_current_desktop: Option<&str>,
+    desktop_session: Option<&str>,
+    has_gnome_desktop_session_id: bool,
+    has_kde_full_session: bool,
+    gnome_keyring_control: Option<&Path>,
+    xdg_runtime_dir: Option<&Path>,
+) -> Option<&'static str> {
+    if has_gnome_desktop_session_id || has_kde_full_session {
+        return None;
+    }
+    if let Some(raw) = xdg_current_desktop {
+        for part in raw.split(':').map(str::trim) {
+            if matches!(
+                part,
+                "Unity"
+                    | "Deepin"
+                    | "GNOME"
+                    | "X-Cinnamon"
+                    | "KDE"
+                    | "Pantheon"
+                    | "XFCE"
+                    | "UKUI"
+                    | "LXQt"
+            ) {
+                return None;
+            }
+        }
+    }
+    if let Some(ds) = desktop_session
+        && (matches!(
+            ds,
+            "deepin" | "mate" | "gnome" | "kde4" | "kde-plasma" | "kde" | "ukui"
+        ) || ds.contains("xfce")
+            || ds.contains("xubuntu"))
+    {
+        return None;
+    }
+
+    let has_gnome_keyring = gnome_keyring_control.is_some_and(Path::exists)
+        || xdg_runtime_dir.is_some_and(|dir| dir.join("keyring/control").exists());
+    if has_gnome_keyring {
+        Some("gnomekeyring")
+    } else {
+        None
+    }
+}
+
 /// Dynamically detect all Brave channels inside `BraveSoftware/` (Brave-Browser, Brave-Origin,
 /// Brave-Browser-Beta, Brave-Browser-Nightly, etc.).
 fn scan_brave_dir(
     brave_root: &Path,
     note: &'static str,
+    keyring_suffix: Option<&str>,
     push_unique: &mut impl FnMut(&str, String, &'static str),
 ) {
     // Check standard Brave-Browser first so yt-dlp's native `"brave"` spec is preferred
     if has_chromium_profile(&brave_root.join("Brave-Browser")) {
-        push_unique("Brave", "brave".to_string(), note);
+        push_unique(
+            "Brave",
+            format_chromium_spec("brave", keyring_suffix, None),
+            note,
+        );
     }
 
     let Ok(entries) = fs::read_dir(brave_root) else {
@@ -381,7 +490,11 @@ fn scan_brave_dir(
                 "Brave-Origin-Nightly" => "Brave Origin Nightly".to_string(),
                 other => other.replace('-', " "),
             };
-            push_unique(&label, format!("brave:{}", profile_dir.display()), note);
+            push_unique(
+                &label,
+                format_chromium_spec("brave", keyring_suffix, Some(&profile_dir)),
+                note,
+            );
         }
     }
 }
@@ -608,6 +721,7 @@ pub fn is_cookie_read_error(stderr: &str) -> bool {
         || lower.contains("unsupported browser")
         || lower.contains("keyring")
         || lower.contains("secretstorage")
+        || lower.contains("kwallet-query")
         || lower.contains("full disk access")
         || (lower.contains("cookies") && lower.contains("permission denied"))
         || (lower.contains("cookies") && lower.contains("database is locked"))
@@ -635,7 +749,21 @@ pub fn summarize_auth_error(stderr: &str) -> String {
 
 pub fn summarize_cookie_read_error(stderr: &str, browser_label: &str) -> String {
     let lower = stderr.to_ascii_lowercase();
-    if lower.contains("keyring") || lower.contains("secretstorage") || lower.contains("decrypt") {
+    if lower.contains("secretstorage")
+        && (lower.contains("not available") || lower.contains("not installed"))
+    {
+        format!(
+            "Missing 'secretstorage' for {browser_label} cookies — install python-secretstorage or use --cookies."
+        )
+    } else if lower.contains("kwallet-query") && lower.contains("not found") {
+        format!(
+            "Missing 'kwallet-query' for {browser_label} cookies — install kwallet or use --cookies."
+        )
+    } else if lower.contains("keyring")
+        || lower.contains("secretstorage")
+        || lower.contains("kwallet-query")
+        || lower.contains("decrypt")
+    {
         format!(
             "Could not decrypt {browser_label} cookies (keyring locked?). Try Firefox or --cookies."
         )
@@ -720,6 +848,24 @@ mod tests {
             )
             .contains("keyring locked")
         );
+        assert!(
+            summarize_cookie_read_error(
+                "ERROR: secretstorage not available as the `secretstorage` module is not installed.",
+                "Brave Origin"
+            )
+            .contains("python-secretstorage")
+        );
+        assert!(is_cookie_read_error(
+            "ERROR: kwallet-query command not found."
+        ));
+        assert!(
+            summarize_cookie_read_error("ERROR: kwallet-query command not found.", "Brave")
+                .contains("kwallet")
+        );
+        assert!(
+            summarize_cookie_read_error("ERROR: kwallet-query failed with return code 1.", "Brave")
+                .contains("keyring locked")
+        );
         assert!(!is_cookie_read_error("ERROR: Video unavailable"));
     }
 
@@ -786,7 +932,7 @@ mod tests {
         // Empty uninitialized Chromium dir must NOT be detected
         fs::create_dir_all(cfg.join("chromium")).unwrap();
 
-        let detected = detect_browsers(&tmp, Some(&cfg));
+        let detected = detect_browsers_with_keyring(&tmp, Some(&cfg), None);
         let labels: Vec<&str> = detected.iter().map(|b| b.label.as_str()).collect();
         assert_eq!(
             labels,
@@ -813,6 +959,80 @@ mod tests {
         assert_eq!(
             detected[5].spec,
             format!("chrome:{}", flatpak_chrome.join("Default").display())
+        );
+
+        // With explicit Linux keyring suffix (e.g. Hyprland/Sway + gnome-keyring-daemon),
+        // Chromium-family browsers receive `+gnomekeyring` while Firefox stays untouched.
+        let detected_kr = detect_browsers_with_keyring(&tmp, Some(&cfg), Some("gnomekeyring"));
+        assert_eq!(detected_kr[0].spec, "firefox");
+        assert_eq!(
+            detected_kr[1].spec,
+            format!("firefox:{}", zen_dir.display())
+        );
+        assert_eq!(detected_kr[2].spec, "brave+gnomekeyring");
+        assert_eq!(
+            detected_kr[3].spec,
+            format!(
+                "brave+gnomekeyring:{}",
+                brave_origin_dir.join("Default").display()
+            )
+        );
+        assert_eq!(
+            detected_kr[4].spec,
+            format!(
+                "chromium+gnomekeyring:{}",
+                thorium_dir.join("Default").display()
+            )
+        );
+        assert_eq!(
+            detected_kr[5].spec,
+            format!(
+                "chrome+gnomekeyring:{}",
+                flatpak_chrome.join("Default").display()
+            )
+        );
+        assert_eq!(
+            CookieSource::from_browser_spec(&detected_kr[3].spec).display_label(),
+            "Brave Origin"
+        );
+        assert_eq!(
+            CookieSource::from_browser_spec(&detected_kr[2].spec).display_label(),
+            "Brave"
+        );
+
+        // Keyring suffix detection: active socket on Hyprland -> gnomekeyring; GNOME/KDE -> None
+        let rt_dir = tmp.join("runtime");
+        fs::create_dir_all(rt_dir.join("keyring")).unwrap();
+        fs::write(rt_dir.join("keyring/control"), "").unwrap();
+        assert_eq!(
+            detect_linux_keyring_suffix_from(
+                Some("Hyprland"),
+                None,
+                false,
+                false,
+                None,
+                Some(&rt_dir),
+            ),
+            Some("gnomekeyring")
+        );
+        assert_eq!(
+            detect_linux_keyring_suffix_from(
+                Some("GNOME"),
+                None,
+                false,
+                false,
+                None,
+                Some(&rt_dir),
+            ),
+            None
+        );
+        assert_eq!(
+            detect_linux_keyring_suffix_from(Some("KDE"), None, false, false, None, Some(&rt_dir),),
+            None
+        );
+        assert_eq!(
+            detect_linux_keyring_suffix_from(Some("Hyprland"), None, false, false, None, None),
+            None
         );
 
         let _ = fs::remove_dir_all(&tmp);

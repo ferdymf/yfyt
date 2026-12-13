@@ -171,7 +171,7 @@ pub(super) fn render_search_body(frame: &mut Frame, app: &mut App, area: Rect) -
 
     let left_hdr = format!(" Recent  {count_badge}");
     let right_hdr = if total_all > 0 {
-        "[↓/↑] Select  [Ctrl+X] Delete  [Ctrl+K] Clear "
+        "[Ctrl+X] Delete  [Ctrl+K] Clear "
     } else {
         ""
     };
