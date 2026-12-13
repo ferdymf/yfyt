@@ -3,3 +3,30 @@
 *.swp
 *.swo
 *~
+
+# Secrets & local credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local yfyt test/runtime files
+*cookies*.txt
+config.toml
+watch_history.json
+.yfyt-dl-*
+
+# Release & AUR packaging artifacts
+/dist/
+packaging/aur/pkg/
+packaging/aur/src/
+packaging/aur/*.tar.*
+
+# Editors & OS
+.vscode/
+.idea/
+*.log
+*.bak
+Thumbs.db
