@@ -4,6 +4,27 @@ All notable changes to `yfyt` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-13
+
+### Added
+- **Go to Channel (`Ctrl+G`)**: Open the selected video's channel directly from Browse or Watch History without cluttering search history (`Esc` cancels while loading).
+- **Download Queue (Max 3 Active)**: Cap concurrent downloads to 3 with a `Queued` status for waiting items that can be cancelled cleanly before starting.
+- **Retry Failed Downloads (`R`)**: Retry failed or cancelled transfers directly from the Downloads modal (`Ctrl+T`) with the same format and cookie settings.
+- **CI Security Gate**: Added automated secret scanning (`gitleaks`) and dependency advisory checks (`cargo audit`) to CI.
+
+### Changed
+- **Zero-Idle Wakeups**: Replaced 25ms input polling with event-driven `poll(2)` + self-pipe wakeup (0ms handoff to `mpv`), switched toast expiry to a one-shot timer, and stopped spinner ticks for off-screen thumbnails.
+- **Size-Based Cache Eviction**: Evicts oldest cached thumbnails until disk usage drops below the 180 MB target watermark (200 MB cap).
+- **Cleaner Docs & `.gitignore`**: Simplified `README.md`, `CHANGELOG.md`, and release notes, and hardened `.gitignore` against local secrets and build artifacts.
+
+### Fixed
+- Handled `SIGHUP` and `SIGWINCH` cleanly so closing a terminal window cancels active downloads and cleans up staging directories.
+- Added startup cleanup for orphaned `.yfyt-dl-*` staging folders left behind by crashes or `SIGKILL`.
+- Added wall-clock timeouts (15–30s) to `yt-dlp` metadata commands so stalled fetches cannot hang indefinitely.
+
+### Security
+- Updated `serde_json` to `1.0.157` (patching `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`) and `serde` to `1.0.230`.
+
 ## [0.5.1] - 2026-12-13
 
 ### Changed
