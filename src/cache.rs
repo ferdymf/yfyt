@@ -11,8 +11,29 @@ use crate::models::is_safe_cache_id;
 
 /// Maximum thumbnail response size (10 MiB) to prevent unbounded RAM usage on malformed responses.
 const MAX_THUMB_BYTES: usize = 10 * 1024 * 1024;
+/// Cap decoded in-RAM thumbnail dimensions to 640×360 (16:9).
+/// Terminal preview panes rarely exceed ~400–600px wide, so downscaling once on decode cuts
+/// decoded RGBA memory by ~4× (vs. 1280×720) and speeds up post-mpv re-encoding with no visible loss.
+const MAX_DECODED_THUMB_WIDTH: u32 = 640;
+const MAX_DECODED_THUMB_HEIGHT: u32 = 360;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 static CACHE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn downscale_thumbnail(img: DynamicImage) -> DynamicImage {
+    if img.width() <= MAX_DECODED_THUMB_WIDTH && img.height() <= MAX_DECODED_THUMB_HEIGHT {
+        return img;
+    }
+    img.resize(
+        MAX_DECODED_THUMB_WIDTH,
+        MAX_DECODED_THUMB_HEIGHT,
+        image::imageops::FilterType::Triangle,
+    )
+}
+
+fn decode_and_downscale_thumbnail(bytes: &[u8]) -> Option<DynamicImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    Some(downscale_thumbnail(img))
+}
 
 /// Background cache maintenance:
 /// 1. Delete stale `*.part` files older than 5 minutes.
@@ -170,7 +191,7 @@ pub async fn load_or_fetch_thumbnail(
         if bytes.is_empty() {
             return None;
         }
-        image::load_from_memory(&bytes).ok()
+        decode_and_downscale_thumbnail(&bytes)
     })
     .await
     {
@@ -211,7 +232,7 @@ pub async fn load_or_fetch_thumbnail(
     let target_path = thumb_cache_path(&cache_dir, &video_id, &thumb_url);
 
     tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&raw).ok()?;
+        let img = decode_and_downscale_thumbnail(&raw)?;
         if let Some(path) = target_path {
             let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
@@ -334,5 +355,27 @@ mod tests {
         assert!(created[4].exists());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_downscale_thumbnail_caps_large_images_and_preserves_small() {
+        // 1280x720 (16:9) -> downscaled cleanly to 640x360 (~4x less RGBA RAM)
+        let hd = DynamicImage::new_rgba8(1280, 720);
+        let scaled_hd = downscale_thumbnail(hd);
+        assert_eq!(scaled_hd.width(), 640);
+        assert_eq!(scaled_hd.height(), 360);
+
+        // 1080x1920 vertical Short -> aspect ratio preserved within 640x360
+        let vertical = DynamicImage::new_rgba8(1080, 1920);
+        let scaled_vert = downscale_thumbnail(vertical);
+        assert_eq!(scaled_vert.height(), 360);
+        assert!(scaled_vert.width() < scaled_vert.height());
+        assert!(scaled_vert.width() >= 200 && scaled_vert.width() <= 204);
+
+        // 480x360 (hqdefault) -> already within bounds, untouched
+        let small = DynamicImage::new_rgba8(480, 360);
+        let kept = downscale_thumbnail(small);
+        assert_eq!(kept.width(), 480);
+        assert_eq!(kept.height(), 360);
     }
 }

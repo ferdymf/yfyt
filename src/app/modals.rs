@@ -607,6 +607,7 @@ impl App {
         if confirm_clear_watch_history {
             let removed = self.watch_history.clear();
             if self.browse_source == BrowseSource::WatchHistory {
+                self.reset_browse_session_cache();
                 self.videos.clear();
                 self.filtered.clear();
                 self.filtered_max_channel_width = 0;

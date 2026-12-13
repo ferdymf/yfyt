@@ -58,6 +58,7 @@ if not out_path or out_path == "" then
     return
 end
 
+local tmp_path = out_path .. ".tmp"
 local last_pos = 0
 local last_dur = 0
 local played = false
@@ -65,18 +66,25 @@ local finished_eof = false
 local last_flush = 0
 
 local function flush()
-    local f = io.open(out_path, "w")
+    local f = io.open(tmp_path, "w")
     if not f then
         return
     end
-    f:write(string.format(
+    local ok = f:write(string.format(
         "pos=%.3f\ndur=%.3f\neof=%d\nplayed=%d\n",
         last_pos,
         last_dur,
         finished_eof and 1 or 0,
         played and 1 or 0
     ))
-    f:close()
+    local closed = f:close()
+    if ok and closed then
+        if not os.rename(tmp_path, out_path) then
+            os.remove(tmp_path)
+        end
+    else
+        os.remove(tmp_path)
+    end
 end
 
 mp.observe_property("time-pos", "number", function(_, val)
@@ -139,12 +147,27 @@ mp.register_event("shutdown", function()
 end)
 "#;
 
-struct TempFileGuard(PathBuf);
+struct MpvTrackerGuard {
+    dir: PathBuf,
+    script_path: PathBuf,
+    pos_path: PathBuf,
+}
 
-impl Drop for TempFileGuard {
+impl Drop for MpvTrackerGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+#[cfg(unix)]
+fn create_private_temp_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_temp_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().create(path)
 }
 
 #[cfg(unix)]
@@ -165,33 +188,32 @@ fn create_private_temp_file(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
-fn prepare_mpv_tracker() -> Option<(TempFileGuard, TempFileGuard)> {
-    let dir = std::env::temp_dir();
+fn prepare_mpv_tracker() -> Option<MpvTrackerGuard> {
+    let base_dir = std::env::temp_dir();
     let pid = std::process::id();
     let seq = MPV_TRACK_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
 
-    let script_path = dir.join(format!("yfyt_mpv_track_{pid}_{seq}_{nanos}.lua"));
-    let pos_path = dir.join(format!("yfyt_mpv_pos_{pid}_{seq}_{nanos}.txt"));
+    let tracker_dir = base_dir.join(format!("yfyt_mpv_{pid}_{seq}_{nanos}"));
+    create_private_temp_dir(&tracker_dir).ok()?;
 
-    let mut script_file = create_private_temp_file(&script_path).ok()?;
-    if script_file
+    let guard = MpvTrackerGuard {
+        script_path: tracker_dir.join("track.lua"),
+        pos_path: tracker_dir.join("pos.txt"),
+        dir: tracker_dir,
+    };
+
+    let mut script_file = create_private_temp_file(&guard.script_path).ok()?;
+    script_file
         .write_all(MPV_POSITION_TRACKER_LUA.as_bytes())
-        .is_err()
-    {
-        let _ = fs::remove_file(&script_path);
-        return None;
-    }
+        .ok()?;
     drop(script_file);
 
-    if create_private_temp_file(&pos_path).is_err() {
-        let _ = fs::remove_file(&script_path);
-        return None;
-    }
+    create_private_temp_file(&guard.pos_path).ok()?;
 
-    Some((TempFileGuard(script_path), TempFileGuard(pos_path)))
+    Some(guard)
 }
 
 fn parse_mpv_tracker_output(path: &Path, exit_code: Option<i32>) -> PlaybackOutcome {
@@ -828,9 +850,9 @@ fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) -> PlaybackOutcom
     if let Some(secs) = start_secs {
         cmd.arg(format!("--start={:.0}", secs.floor()));
     }
-    if let Some((ref script_guard, ref pos_guard)) = tracker {
-        cmd.arg(format!("--script={}", script_guard.0.display()))
-            .env("YFYT_MPV_POS_FILE", &pos_guard.0);
+    if let Some(ref guard) = tracker {
+        cmd.arg(format!("--script={}", guard.script_path.display()))
+            .env("YFYT_MPV_POS_FILE", &guard.pos_path);
     }
 
     if req.audio_only {
@@ -872,7 +894,7 @@ fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) -> PlaybackOutcom
         .and_then(|s| s.code());
 
     match tracker {
-        Some((_, pos_guard)) => parse_mpv_tracker_output(&pos_guard.0, exit_code),
+        Some(guard) => parse_mpv_tracker_output(&guard.pos_path, exit_code),
         None => PlaybackOutcome {
             exit_code,
             ..PlaybackOutcome::default()
@@ -1223,13 +1245,19 @@ mod tests {
 
     #[test]
     fn test_mpv_tracker_prepare_parse_and_cleanup() {
-        let (script_guard, pos_guard) = prepare_mpv_tracker().expect("tracker files created");
-        let script_path = script_guard.0.clone();
-        let pos_path = pos_guard.0.clone();
+        let guard = prepare_mpv_tracker().expect("tracker directory and files created");
+        let tracker_dir = guard.dir.clone();
+        let script_path = guard.script_path.clone();
+        let pos_path = guard.pos_path.clone();
+        let tmp_path = pos_path.with_extension("txt.tmp");
+        assert!(tracker_dir.is_dir());
         assert!(script_path.is_file());
         assert!(pos_path.is_file());
+        let lua = fs::read_to_string(&script_path).unwrap();
+        assert!(lua.contains("os.rename(tmp_path, out_path)"));
 
         fs::write(&pos_path, "pos=123.450\ndur=600.000\neof=0\nplayed=1\n").unwrap();
+        fs::write(&tmp_path, "partial-temp-file").unwrap();
         let out = parse_mpv_tracker_output(&pos_path, Some(0));
         assert_eq!(out.exit_code, Some(0));
         assert!((out.position_secs.unwrap() - 123.45).abs() < 1e-3);
@@ -1237,10 +1265,11 @@ mod tests {
         assert!(!out.eof);
         assert!(out.played);
 
-        drop(script_guard);
-        drop(pos_guard);
+        drop(guard);
+        assert!(!tracker_dir.exists());
         assert!(!script_path.exists());
         assert!(!pos_path.exists());
+        assert!(!tmp_path.exists());
     }
 
     #[test]

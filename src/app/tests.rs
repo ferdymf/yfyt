@@ -1334,14 +1334,17 @@ fn test_handle_message_skips_noop_redraws() {
     }));
 
     // 2. Off-screen ThumbnailFailed returns false, while selected ThumbnailFailed returns true
+    let thumb_gen = app.current_thumb_generation();
     app.thumbs_in_flight.insert("11111111111".into());
     app.thumbs_in_flight.insert("22222222222".into());
     assert!(app.is_selected_thumb_loading());
     assert!(!app.handle_message(AppMessage::ThumbnailFailed {
         video_id: "22222222222".into(),
+        generation: thumb_gen,
     }));
     assert!(app.handle_message(AppMessage::ThumbnailFailed {
         video_id: "11111111111".into(),
+        generation: thumb_gen,
     }));
     assert!(!app.is_selected_thumb_loading());
 
@@ -1755,6 +1758,81 @@ async fn test_enter_actions_menu_keyboard_mouse_and_modes() {
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     assert!(app.modal.is_none());
     assert!(app.watch_history.is_empty());
+
+    app.cancel_active_tasks().await;
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&wh_path);
+    let _ = std::fs::remove_file(&pref_path);
+}
+
+#[tokio::test]
+async fn test_format_cache_lru_eviction_and_thumb_generation_cancellation() {
+    let (mut app, tmp) = make_app_with_history(&[]);
+    let wh_path = app.config.watch_history_file.clone();
+    let pref_path = app.config.cookie_pref_file.clone();
+
+    // 1. Fill format_cache to MAX_FORMAT_CACHE_ENTRIES (128), promote entry 0 via read,
+    // then insert entry 128: must evict ONLY least-recently-used entry 1 (not clear all 128!).
+    let opts = vec![FormatOption::best_auto(), FormatOption::for_height(1080)];
+    for i in 0..MAX_FORMAT_CACHE_ENTRIES {
+        app.insert_format_cache(format!("vid_{i:07}"), opts.clone());
+    }
+    assert_eq!(app.format_cache.len(), MAX_FORMAT_CACHE_ENTRIES);
+
+    assert!(app.get_format_cache("vid_0000000").is_some());
+    app.insert_format_cache("vid_new_128".to_string(), opts);
+
+    assert_eq!(app.format_cache.len(), MAX_FORMAT_CACHE_ENTRIES);
+    assert!(
+        app.format_cache.contains_key("vid_0000000"),
+        "recently accessed entry must be preserved by LRU"
+    );
+    assert!(
+        !app.format_cache.contains_key("vid_0000001"),
+        "least recently used entry must be evicted"
+    );
+    assert!(app.format_cache.contains_key("vid_new_128"));
+
+    // 2. Stale ThumbnailFailed from an older generation is ignored and does not poison thumbs_failed
+    app.screen = Screen::Browse;
+    app.videos = vec![Video {
+        id: "11111111111".into(),
+        title: "First Video".into(),
+        channel: "Chan".into(),
+        channel_url: None,
+        duration: "3:00".into(),
+        is_live: false,
+        view_count: Some(100),
+        views_display: "100".into(),
+        age_display: "1d ago".into(),
+        upload_ts: Some(1_700_000_000),
+        thumb_url: Some("https://i.ytimg.com/vi/11111111111/hqdefault.jpg".into()),
+        url: "https://www.youtube.com/watch?v=11111111111".into(),
+        relevance_rank: 0,
+    }];
+    app.rebuild_filtered(None);
+    let old_gen = app.current_thumb_generation();
+    app.reset_browse_session_cache();
+    let cur_gen = app.current_thumb_generation();
+    assert_ne!(old_gen, cur_gen);
+
+    assert!(!app.handle_message(AppMessage::ThumbnailFailed {
+        video_id: "11111111111".into(),
+        generation: old_gen,
+    }));
+    assert!(!app.thumbs_failed.contains("11111111111"));
+
+    // 3. ThumbnailCancelled for an active-window video clears in-flight without marking failed
+    //    and re-marks thumbs_dirty so the video is fetched cleanly.
+    app.thumbs_in_flight.insert("11111111111".into());
+    app.thumbs_dirty = false;
+    assert!(app.handle_message(AppMessage::ThumbnailCancelled {
+        video_id: "11111111111".into(),
+        generation: cur_gen,
+    }));
+    assert!(!app.thumbs_in_flight.contains("11111111111"));
+    assert!(!app.thumbs_failed.contains("11111111111"));
+    assert!(app.thumbs_dirty);
 
     app.cancel_active_tasks().await;
     let _ = std::fs::remove_file(&tmp);

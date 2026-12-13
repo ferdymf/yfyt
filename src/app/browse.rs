@@ -169,6 +169,8 @@ impl App {
 
         let len = self.filtered.len();
         let cur = self.selected;
+        let generation = self.current_thumb_generation();
+        self.thumb_focus_pos.store(cur, Ordering::Relaxed);
         let mut order = Vec::with_capacity(12);
         order.push(cur);
         for d in 1..=8usize {
@@ -195,7 +197,24 @@ impl App {
                 let picker = self.picker.clone();
                 let target_size = self.preview_thumb_size;
                 let tx = self.tx.clone();
+                let sem = self.thumb_sem.clone();
+                let gen_counter = self.thumb_generation.clone();
+                let focus_pos = self.thumb_focus_pos.clone();
                 tokio::spawn(async move {
+                    if gen_counter.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    let _permit = sem.acquire().await.ok();
+                    if gen_counter.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    if pos.abs_diff(focus_pos.load(Ordering::Relaxed)) > 16 {
+                        let _ = tx.send(AppMessage::ThumbnailCancelled {
+                            video_id: vid,
+                            generation,
+                        });
+                        return;
+                    }
                     let vid_encode = vid.clone();
                     let encoded = tokio::task::spawn_blocking(move || {
                         let mut proto = picker.new_resize_protocol((*img).clone());
@@ -208,14 +227,21 @@ impl App {
                         proto
                     })
                     .await;
+                    if gen_counter.load(Ordering::Acquire) != generation {
+                        return;
+                    }
                     if let Ok(protocol) = encoded {
                         let _ = tx.send(AppMessage::ThumbnailReady {
                             video_id: vid_encode,
+                            generation,
                             image: None,
                             protocol: Box::new(protocol),
                         });
                     } else {
-                        let _ = tx.send(AppMessage::ThumbnailFailed { video_id: vid });
+                        let _ = tx.send(AppMessage::ThumbnailFailed {
+                            video_id: vid,
+                            generation,
+                        });
                     }
                 });
                 continue;
@@ -235,11 +261,29 @@ impl App {
             let target_size = self.preview_thumb_size;
             let tx = self.tx.clone();
             let sem = self.thumb_sem.clone();
+            let gen_counter = self.thumb_generation.clone();
+            let focus_pos = self.thumb_focus_pos.clone();
 
             tokio::spawn(async move {
+                if gen_counter.load(Ordering::Acquire) != generation {
+                    return;
+                }
                 let _permit = sem.acquire().await.ok();
+                if gen_counter.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                if pos.abs_diff(focus_pos.load(Ordering::Relaxed)) > 16 {
+                    let _ = tx.send(AppMessage::ThumbnailCancelled {
+                        video_id: vid,
+                        generation,
+                    });
+                    return;
+                }
                 match load_or_fetch_thumbnail(client, cache_dir, vid.clone(), thumb_url).await {
                     Some(img) => {
+                        if gen_counter.load(Ordering::Acquire) != generation {
+                            return;
+                        }
                         let vid_encode = vid.clone();
                         let encoded = tokio::task::spawn_blocking(move || {
                             let mut proto = picker.new_resize_protocol(img.clone());
@@ -253,18 +297,30 @@ impl App {
                             (Arc::new(img), proto)
                         })
                         .await;
+                        if gen_counter.load(Ordering::Acquire) != generation {
+                            return;
+                        }
                         if let Ok((image, protocol)) = encoded {
                             let _ = tx.send(AppMessage::ThumbnailReady {
                                 video_id: vid_encode,
+                                generation,
                                 image: Some(image),
                                 protocol: Box::new(protocol),
                             });
                         } else {
-                            let _ = tx.send(AppMessage::ThumbnailFailed { video_id: vid });
+                            let _ = tx.send(AppMessage::ThumbnailFailed {
+                                video_id: vid,
+                                generation,
+                            });
                         }
                     }
                     None => {
-                        let _ = tx.send(AppMessage::ThumbnailFailed { video_id: vid });
+                        if gen_counter.load(Ordering::Acquire) == generation {
+                            let _ = tx.send(AppMessage::ThumbnailFailed {
+                                video_id: vid,
+                                generation,
+                            });
+                        }
                     }
                 }
             });
@@ -1057,7 +1113,7 @@ impl App {
         } else {
             (None, false)
         };
-        if let Some(cached) = self.format_cache.get(&video.id).cloned() {
+        if let Some(cached) = self.get_format_cache(&video.id) {
             self.abort_format_prewarm();
             self.format_req_id = self.format_req_id.wrapping_add(1);
             let options =

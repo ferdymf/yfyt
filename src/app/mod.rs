@@ -5,8 +5,9 @@ mod search;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -283,11 +284,17 @@ pub enum AppMessage {
     },
     ThumbnailReady {
         video_id: String,
+        generation: u64,
         image: Option<Arc<DynamicImage>>,
         protocol: Box<StatefulProtocol>,
     },
     ThumbnailFailed {
         video_id: String,
+        generation: u64,
+    },
+    ThumbnailCancelled {
+        video_id: String,
+        generation: u64,
     },
     FormatsLoaded {
         req_id: u64,
@@ -364,7 +371,10 @@ pub struct App {
     pub thumbs_failed: HashSet<String>,
     pub thumbs_dirty: bool,
     thumb_sem: Arc<Semaphore>,
+    thumb_generation: Arc<AtomicU64>,
+    thumb_focus_pos: Arc<AtomicUsize>,
     pub format_cache: HashMap<String, Vec<FormatOption>>,
+    format_cache_order: VecDeque<String>,
     pub format_prewarm_deadline: Option<(String, Instant)>,
     pub format_prewarm_in_flight: Option<InFlightFormatPrewarm>,
     pub format_prewarm_attempted: HashSet<String>,
@@ -461,7 +471,10 @@ impl App {
             thumbs_failed: HashSet::new(),
             thumbs_dirty: false,
             thumb_sem: Arc::new(Semaphore::new(6)),
+            thumb_generation: Arc::new(AtomicU64::new(0)),
+            thumb_focus_pos: Arc::new(AtomicUsize::new(0)),
             format_cache: HashMap::new(),
+            format_cache_order: VecDeque::new(),
             format_prewarm_deadline: None,
             format_prewarm_in_flight: None,
             format_prewarm_attempted: HashSet::new(),
@@ -655,8 +668,12 @@ impl App {
         self.videos = self.watch_history.to_videos();
         self.selected = 0;
         self.scroll_offset = 0;
+        self.thumb_generation.fetch_add(1, Ordering::AcqRel);
+        self.thumbs_in_flight.clear();
+        self.thumbs_failed.clear();
         self.screen = Screen::Browse;
         self.rebuild_filtered(None);
+        self.evict_distant_thumbs();
         self.thumbs_dirty = true;
     }
 
@@ -675,6 +692,7 @@ impl App {
         if self.watch_history.remove(video_id) {
             self.videos = self.watch_history.to_videos();
             if self.videos.is_empty() {
+                self.reset_browse_session_cache();
                 self.filtered.clear();
                 self.filtered_max_channel_width = 0;
                 self.selected = 0;
@@ -851,12 +869,73 @@ impl App {
         self.flush_thumbnail_prefetch();
     }
 
+    pub(super) fn current_thumb_generation(&self) -> u64 {
+        self.thumb_generation.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_video_in_prefetch_window(&self, video_id: &str) -> bool {
+        if self.screen != Screen::Browse || self.filtered.is_empty() {
+            return false;
+        }
+        let lo = self.selected.saturating_sub(3);
+        let hi = (self.selected + 9).min(self.filtered.len());
+        self.filtered[lo..hi].iter().any(|entry| {
+            self.videos
+                .get(entry.video_idx)
+                .is_some_and(|v| v.id == video_id)
+        })
+    }
+
+    pub(super) fn insert_format_cache(&mut self, video_id: String, options: Vec<FormatOption>) {
+        if self.format_cache.contains_key(&video_id) {
+            if let Some(pos) = self.format_cache_order.iter().position(|k| k == &video_id) {
+                self.format_cache_order.remove(pos);
+            }
+            self.format_cache.insert(video_id.clone(), options);
+            self.format_cache_order.push_back(video_id);
+            return;
+        }
+
+        while self.format_cache.len() >= MAX_FORMAT_CACHE_ENTRIES {
+            let evicted = loop {
+                match self.format_cache_order.pop_front() {
+                    Some(oldest) => {
+                        if self.format_cache.remove(&oldest).is_some() {
+                            break true;
+                        }
+                    }
+                    None => break false,
+                }
+            };
+            if !evicted {
+                if let Some(any_key) = self.format_cache.keys().next().cloned() {
+                    self.format_cache.remove(&any_key);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        self.format_cache.insert(video_id.clone(), options);
+        self.format_cache_order.push_back(video_id);
+    }
+
+    pub(super) fn get_format_cache(&mut self, video_id: &str) -> Option<Vec<FormatOption>> {
+        let cached = self.format_cache.get(video_id).cloned()?;
+        if let Some(pos) = self.format_cache_order.iter().position(|k| k == video_id) {
+            self.format_cache_order.remove(pos);
+        }
+        self.format_cache_order.push_back(video_id.to_string());
+        Some(cached)
+    }
+
     pub(super) fn reset_browse_session_cache(&mut self) {
         self.abort_format_prewarm();
         self.format_prewarm_attempted.clear();
         self.filter_input.clear();
         self.url_start_override = None;
         self.last_browse_click = None;
+        self.thumb_generation.fetch_add(1, Ordering::AcqRel);
         self.decoded_images.clear();
         self.thumb_protocols.clear();
         self.thumbs_in_flight.clear();

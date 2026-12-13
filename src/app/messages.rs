@@ -170,9 +170,13 @@ impl App {
             }
             AppMessage::ThumbnailReady {
                 video_id,
+                generation,
                 image,
                 protocol,
             } => {
+                if generation != self.current_thumb_generation() {
+                    return false;
+                }
                 let affects_selected = self.selected_video().is_some_and(|v| v.id == video_id);
                 self.thumbs_in_flight.remove(&video_id);
                 self.thumbs_failed.remove(&video_id);
@@ -188,11 +192,30 @@ impl App {
                     false
                 }
             }
-            AppMessage::ThumbnailFailed { video_id } => {
+            AppMessage::ThumbnailFailed {
+                video_id,
+                generation,
+            } => {
+                if generation != self.current_thumb_generation() {
+                    return false;
+                }
                 let affects_selected = self.selected_video().is_some_and(|v| v.id == video_id);
                 self.thumbs_in_flight.remove(&video_id);
                 self.thumbs_failed.insert(video_id);
                 affects_selected
+            }
+            AppMessage::ThumbnailCancelled {
+                video_id,
+                generation,
+            } => {
+                if generation != self.current_thumb_generation() {
+                    return false;
+                }
+                self.thumbs_in_flight.remove(&video_id);
+                if self.is_video_in_prefetch_window(&video_id) {
+                    self.thumbs_dirty = true;
+                }
+                self.selected_video().is_some_and(|v| v.id == video_id)
             }
             AppMessage::FormatsLoaded {
                 req_id,
@@ -223,12 +246,7 @@ impl App {
                         }
                         // Only cache successful multi-option lookups so transient errors don't stick
                         if options.len() > 1 {
-                            if self.format_cache.len() >= MAX_FORMAT_CACHE_ENTRIES
-                                && !self.format_cache.contains_key(&video_id)
-                            {
-                                self.format_cache.clear();
-                            }
-                            self.format_cache.insert(video_id.clone(), options.clone());
+                            self.insert_format_cache(video_id.clone(), options.clone());
                         }
                         let prepend_audio = self.config.mode == LaunchMode::Audio;
                         if let Some(Modal::Resolution {
