@@ -894,6 +894,13 @@ impl App {
     }
 
     pub(super) fn open_search_screen(&mut self) {
+        if self.is_searching {
+            if let Some(h) = self.search_task.take() {
+                h.abort();
+            }
+            self.search_id = self.search_id.wrapping_add(1);
+            self.is_searching = false;
+        }
         if let Some(h) = self.probe_task.take() {
             h.abort();
         }

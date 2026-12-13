@@ -645,13 +645,24 @@ pub(super) fn render_single_download_modal(
                 );
             }
         }
-        let mut footer_spans = vec![
-            Span::styled("[Enter / Esc]", Style::default().fg(Color::DarkGray)),
-            Span::styled(" Close   ", Style::default().fg(Color::Gray)),
-        ];
+        let narrow = chunks[6].width < 46;
+        let mut footer_spans = if narrow {
+            vec![
+                Span::styled("[Esc]", Style::default().fg(Color::DarkGray)),
+                Span::styled(" Close  ", Style::default().fg(Color::Gray)),
+            ]
+        } else {
+            vec![
+                Span::styled("[Enter / Esc]", Style::default().fg(Color::DarkGray)),
+                Span::styled(" Close   ", Style::default().fg(Color::Gray)),
+            ]
+        };
         if job.is_retryable() {
             footer_spans.push(Span::styled("[R]", Style::default().fg(Color::DarkGray)));
-            footer_spans.push(Span::styled(" Retry   ", Style::default().fg(Color::White)));
+            footer_spans.push(Span::styled(
+                if narrow { " Retry  " } else { " Retry   " },
+                Style::default().fg(Color::White),
+            ));
         }
         footer_spans.push(Span::styled("[X]", Style::default().fg(Color::DarkGray)));
         footer_spans.push(Span::styled(" Clear", Style::default().fg(Color::Gray)));
@@ -904,6 +915,8 @@ pub(super) fn render_multi_downloads_modal(
             }
         } else if job.cancelling {
             (app.spinner_char(), Color::Yellow)
+        } else if matches!(job.stage, DownloadStage::Queued) {
+            ("… ", Color::DarkGray)
         } else {
             (app.spinner_char(), Color::White)
         };
@@ -1003,7 +1016,12 @@ pub(super) fn render_multi_downloads_modal(
     } else {
         "Close"
     };
-    let narrow = chunks[4].width < 64;
+    let narrow = chunks[4].width
+        < if sel_retryable && done_count > 0 {
+            78
+        } else {
+            64
+        };
     let footer = if narrow {
         let mut h = vec![
             Span::styled("[Esc/B]", Style::default().fg(Color::DarkGray)),

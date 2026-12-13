@@ -1492,6 +1492,13 @@ async fn test_download_modal_retry_and_ctrl_g_channel_cancel() {
     assert_eq!(app.screen, Screen::Browse);
     assert_eq!(app.videos.len(), 1);
 
+    // Pressing Ctrl+S while Ctrl+G is still loading cancels the channel fetch cleanly
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    assert!(app.is_searching);
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(!app.is_searching);
+    assert_eq!(app.screen, Screen::Search);
+
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&wh_path);
     let _ = std::fs::remove_file(&pref_path);
