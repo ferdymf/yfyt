@@ -20,6 +20,19 @@ pub(super) fn build_download_pill_spans(app: &App, compact: bool) -> Vec<Span<'s
                 return s;
             }
             match &job.stage {
+                DownloadStage::Queued => {
+                    let mut s = vec![
+                        Span::styled(spin, Style::default().fg(Color::DarkGray)),
+                        Span::styled("↓ Queued", Style::default().fg(Color::Gray)),
+                    ];
+                    if !compact {
+                        s.push(Span::styled(
+                            " [Ctrl+T]",
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    return s;
+                }
                 DownloadStage::Starting => {
                     let mut s = vec![
                         Span::styled(spin, Style::default().fg(Color::White)),
@@ -87,7 +100,7 @@ pub(super) fn build_download_pill_spans(app: &App, compact: bool) -> Vec<Span<'s
             let sum_pct: f64 = active
                 .iter()
                 .map(|j| match &j.stage {
-                    DownloadStage::Starting => 0.0,
+                    DownloadStage::Queued | DownloadStage::Starting => 0.0,
                     DownloadStage::Downloading { percent, .. } => percent.clamp(0.0, 100.0),
                     DownloadStage::PostProcessing => 99.0,
                 })
@@ -275,7 +288,11 @@ pub(super) fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) -> Rect {
             // Dynamically budget query/source title width from exact prefix + suffix overhead
             // so the live Progress Pill is never pushed off-screen on 80-col terminals.
             let count_suffix = format!("  ({count_str})");
-            let spin_w = if app.is_loading_more { 3 } else { 0 };
+            let spin_w = if app.is_loading_more || app.is_searching {
+                3
+            } else {
+                0
+            };
             let source_overhead: usize = match &app.browse_source {
                 BrowseSource::Search(_) => 2 + display_width(&count_suffix),
                 BrowseSource::DirectVideo(_) => 11,
@@ -367,7 +384,7 @@ pub(super) fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) -> Rect {
                 }
             }
 
-            if app.is_loading_more {
+            if app.is_loading_more || app.is_searching {
                 left_spans.push(Span::styled(
                     format!("  {}", app.spinner_char()),
                     Style::default().fg(Color::DarkGray),

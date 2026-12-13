@@ -40,13 +40,14 @@ use crate::youtube::{
     DownloadEvent, DownloadKind, FormatFetchResult, YouTubeTarget, fetch_browse_innertube_page,
     fetch_channel_innertube_page, fetch_formats, fetch_playlist_innertube_page,
     fetch_playlist_or_channel_ytdlp, fetch_single_video, parse_youtube_input, probe_auth_required,
-    run_download, search_innertube_page, search_ytdlp,
+    resolve_video_channel_url, run_download, search_innertube_page, search_ytdlp,
 };
 
 pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const DOUBLE_CLICK_MS: u64 = 400;
 const FORMAT_PREWARM_DEBOUNCE_MS: u64 = 350;
 const MAX_FORMAT_CACHE_ENTRIES: usize = 128;
+pub const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 
 #[derive(Debug)]
 pub struct InFlightFormatPrewarm {
@@ -80,6 +81,7 @@ pub enum Continuation {
     Browse {
         token: String,
         default_channel: Option<String>,
+        default_channel_url: Option<String>,
     },
 }
 
@@ -125,6 +127,13 @@ impl DownloadJob {
 
     pub fn is_failed(&self) -> bool {
         matches!(self.finished_msg, Some((ToastKind::Err, _)))
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self.finished_msg,
+            Some((ToastKind::Err | ToastKind::Warn, _))
+        )
     }
 
     pub fn short_kind_label(&self) -> &str {
@@ -350,6 +359,7 @@ pub struct App {
     // Background downloads manager (newest job first)
     pub downloads: Vec<DownloadJob>,
     pub downloads_unseen_done: bool,
+    pub(super) download_sem: Arc<Semaphore>,
 
     // UI polish
     pub spinner_tick: usize,
@@ -442,6 +452,7 @@ impl App {
             probe_task: None,
             downloads: Vec::new(),
             downloads_unseen_done: false,
+            download_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             spinner_tick: 0,
             toast: initial_toast,
             ignore_repeat_code: None,
@@ -497,20 +508,31 @@ impl App {
         if self.is_searching
             || self.is_loading_more
             || self.probe_task.is_some()
-            || !self.thumbs_in_flight.is_empty()
+            || self.is_selected_thumb_loading()
             || self.has_active_downloads()
             || matches!(self.modal, Some(Modal::Resolution { loading: true, .. }))
         {
             self.spinner_tick = self.spinner_tick.wrapping_add(1);
             changed = true;
         }
+        if self.expire_toast_if_due() {
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn next_toast_expiry(&self) -> Option<Instant> {
+        self.toast.as_ref().map(|t| t.expires_at)
+    }
+
+    pub fn expire_toast_if_due(&mut self) -> bool {
         if let Some(toast) = &self.toast
             && Instant::now() >= toast.expires_at
         {
             self.toast = None;
-            changed = true;
+            return true;
         }
-        changed
+        false
     }
 
     pub fn effective_smart_cookie(&self) -> Option<CookieSource> {

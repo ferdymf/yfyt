@@ -597,7 +597,14 @@ impl App {
                 self.request_quit();
             }
             KeyCode::Esc => {
-                if !self.filter_input.is_empty() {
+                if self.is_searching {
+                    if let Some(handle) = self.search_task.take() {
+                        handle.abort();
+                    }
+                    self.search_id = self.search_id.wrapping_add(1);
+                    self.is_searching = false;
+                    self.set_toast(ToastKind::Warn, "Channel load cancelled.", 2);
+                } else if !self.filter_input.is_empty() {
                     let keep_id = self.selected_video().map(|v| v.id.clone());
                     self.filter_input.clear();
                     self.rebuild_filtered(keep_id.as_deref());
@@ -608,6 +615,9 @@ impl App {
             }
             KeyCode::Char('s') if ctrl => {
                 self.open_search_screen();
+            }
+            KeyCode::Char('g') if ctrl => {
+                self.open_selected_channel();
             }
             KeyCode::Char('r') if ctrl => {
                 if let Some(video) = self.selected_video().cloned() {
@@ -1050,6 +1060,12 @@ impl App {
         let js_args = self.config.ytdlp_js_args.clone();
         let kind_clone = kind.clone();
         let cookie_clone = cookie_source.clone();
+        let download_sem = self.download_sem.clone();
+        let initial_stage = if download_sem.available_permits() == 0 {
+            DownloadStage::Queued
+        } else {
+            DownloadStage::Starting
+        };
 
         let task = tokio::spawn(async move {
             run_download(
@@ -1058,6 +1074,7 @@ impl App {
                 download_dir,
                 js_args,
                 cookie_clone,
+                download_sem,
                 dl_tx,
                 cancel_rx,
             )
@@ -1071,7 +1088,7 @@ impl App {
                 video,
                 kind,
                 used_cookies: cookie_source,
-                stage: DownloadStage::Starting,
+                stage: initial_stage,
                 cancelling: false,
                 finished_msg: None,
                 last_error: None,

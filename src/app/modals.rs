@@ -12,6 +12,7 @@ impl App {
         let mut confirm_quit = false;
         let mut open_downloads = false;
         let mut dl_cancel_or_remove: Option<usize> = None;
+        let mut dl_retry: Option<usize> = None;
         let mut dl_clear_finished = false;
         let mut dl_background_toast = false;
         let mut approve_cookie: Option<(PendingCookieAction, CookieSource, bool)> = None;
@@ -210,6 +211,11 @@ impl App {
                         KeyCode::Char('x' | 'X') if !ctrl => {
                             if downloads_len > 0 {
                                 dl_cancel_or_remove = Some(*selected);
+                            }
+                        }
+                        KeyCode::Char('r' | 'R') if !ctrl => {
+                            if downloads_len > 0 {
+                                dl_retry = Some(*selected);
                             }
                         }
                         KeyCode::Char('c') if ctrl => {
@@ -428,6 +434,17 @@ impl App {
                     *selected = (*selected).min(self.downloads.len() - 1);
                 }
             }
+        }
+        if let Some(idx) = dl_retry
+            && idx < self.downloads.len()
+            && self.downloads[idx].is_retryable()
+        {
+            let prev = self.downloads.remove(idx);
+            let effective = prev
+                .used_cookies
+                .or_else(|| self.cookie_for_video(&prev.video.id));
+            self.start_download_with_cookies(prev.video, prev.kind, effective, true);
+            self.set_toast(ToastKind::Info, "Retrying download...", 2);
         }
         if dl_clear_finished {
             let before = self.downloads.len();

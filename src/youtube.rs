@@ -2,13 +2,14 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::cookies::{
     CookieSource, is_auth_required_error, is_cookie_read_error, summarize_auth_error,
@@ -25,7 +26,82 @@ const INNERTUBE_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?p
 const INNERTUBE_RESOLVE_URL: &str =
     "https://www.youtube.com/youtubei/v1/navigation/resolve_url?prettyPrint=false";
 const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const INNERTUBE_CLIENT_VERSION: &str = "2.20251201.00.00";
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const YTDLP_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+const YTDLP_METADATA_TIMEOUT: Duration = Duration::from_secs(25);
+const YTDLP_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn innertube_web_context() -> Value {
+    json!({
+        "client": {
+            "clientName": "WEB",
+            "clientVersion": INNERTUBE_CLIENT_VERSION,
+            "hl": "en",
+            "gl": "US"
+        }
+    })
+}
+
+/// Spawn a metadata `yt-dlp` command in its own process group (on Unix) and enforce a hard
+/// wall-clock timeout so stalled JS challenges or redirects can never hang the TUI indefinitely.
+async fn run_ytdlp_output_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe.take() {
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut out, &mut buf).await;
+        }
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe.take() {
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err, &mut buf).await;
+        }
+        buf
+    });
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout = out_task.await.unwrap_or_default();
+            let stderr = err_task.await.unwrap_or_default();
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        Ok(Err(e)) => {
+            out_task.abort();
+            err_task.abort();
+            Err(format!("Failed to wait for yt-dlp: {e}"))
+        }
+        Err(_) => {
+            terminate_child(&mut child).await;
+            out_task.abort();
+            err_task.abort();
+            Err(format!("yt-dlp timed out after {}s.", timeout.as_secs()))
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YouTubeTarget {
@@ -313,8 +389,63 @@ pub fn parse_youtube_timestamp(raw: &str) -> Option<u64> {
 #[derive(Debug, Clone)]
 pub struct PlaylistPage {
     pub title: Option<String>,
+    pub channel_url: Option<String>,
     pub videos: Vec<Video>,
     pub continuation: Option<String>,
+}
+
+/// Validate and normalize a YouTube channel URL or relative path (`/@handle`, `/channel/UC...`,
+/// `/c/...`, `/user/...`) into a safe `https://www.youtube.com/...` URL.
+pub fn normalize_channel_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let candidate = if trimmed.starts_with('/') {
+        format!("https://www.youtube.com{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    match parse_youtube_input(&candidate) {
+        Some(YouTubeTarget::Channel { url, .. }) => Some(url),
+        _ => None,
+    }
+}
+
+fn extract_channel_url_from_browse_endpoint(ep: &Value) -> Option<String> {
+    if let Some(base) = ep.get("canonicalBaseUrl").and_then(Value::as_str)
+        && let Some(url) = normalize_channel_url(base)
+    {
+        return Some(url);
+    }
+    if let Some(bid) = ep.get("browseId").and_then(Value::as_str)
+        && bid.starts_with("UC")
+        && let Some(url) = normalize_channel_url(&format!("/channel/{bid}"))
+    {
+        return Some(url);
+    }
+    None
+}
+
+fn extract_channel_url_from_text_runs(val: &Value) -> Option<String> {
+    let runs = val.get("runs")?.as_array()?;
+    for run in runs {
+        if let Some(ep) = run.pointer("/navigationEndpoint/browseEndpoint")
+            && let Some(url) = extract_channel_url_from_browse_endpoint(ep)
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// Resolve the channel URL for a video ID via fast InnerTube `/player` (used when `Ctrl+G` is
+/// pressed on a video without a pre-populated `channel_url`, e.g., older Watch History entries).
+pub async fn resolve_video_channel_url(client: &reqwest::Client, video_id: &str) -> Option<String> {
+    fetch_single_video_innertube(client, video_id)
+        .await
+        .ok()
+        .and_then(|v| v.channel_url)
 }
 
 pub fn build_http_client() -> reqwest::Client {
@@ -343,25 +474,11 @@ pub async fn search_innertube_page(
 ) -> Result<SearchPage, String> {
     let body = match continuation {
         Some(token) => json!({
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": "2.20251201.00.00",
-                    "hl": "en",
-                    "gl": "US"
-                }
-            },
+            "context": innertube_web_context(),
             "continuation": token
         }),
         None => json!({
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": "2.20251201.00.00",
-                    "hl": "en",
-                    "gl": "US"
-                }
-            },
+            "context": innertube_web_context(),
             "query": query
         }),
     };
@@ -567,6 +684,18 @@ fn parse_video_renderer(vr: &Value, rank: usize) -> Option<Video> {
         None => "N/A".to_string(),
     };
 
+    let channel_url = vr
+        .get("ownerText")
+        .and_then(extract_channel_url_from_text_runs)
+        .or_else(|| {
+            vr.get("longBylineText")
+                .and_then(extract_channel_url_from_text_runs)
+        })
+        .or_else(|| {
+            vr.get("shortBylineText")
+                .and_then(extract_channel_url_from_text_runs)
+        });
+
     let thumb_url = vr
         .pointer("/thumbnail/thumbnails")
         .and_then(Value::as_array)
@@ -580,6 +709,7 @@ fn parse_video_renderer(vr: &Value, rank: usize) -> Option<Video> {
         id: id.to_string(),
         title,
         channel,
+        channel_url,
         duration,
         is_live,
         view_count,
@@ -638,6 +768,7 @@ fn placeholder_video_for_id(video_id: &str) -> Video {
         id: video_id.to_string(),
         title: format!("YouTube Video ({video_id})"),
         channel: "YouTube".to_string(),
+        channel_url: None,
         duration: "N/A".to_string(),
         is_live: false,
         view_count: None,
@@ -655,14 +786,7 @@ async fn fetch_single_video_innertube(
     video_id: &str,
 ) -> Result<Video, String> {
     let body = json!({
-        "context": {
-            "client": {
-                "clientName": "WEB",
-                "clientVersion": "2.20251201.00.00",
-                "hl": "en",
-                "gl": "US"
-            }
-        },
+        "context": innertube_web_context(),
         "videoId": video_id
     });
 
@@ -794,10 +918,28 @@ fn parse_innertube_player_video(root: &Value, fallback_id: &str) -> Option<Video
         .map(normalize_thumb_url)
         .or_else(|| Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")));
 
+    let channel_url = mf
+        .and_then(|m| m.get("ownerProfileUrl"))
+        .and_then(Value::as_str)
+        .and_then(normalize_channel_url)
+        .or_else(|| {
+            vd.and_then(|v| v.get("channelId"))
+                .and_then(Value::as_str)
+                .filter(|cid| cid.starts_with("UC"))
+                .and_then(|cid| normalize_channel_url(&format!("/channel/{cid}")))
+        })
+        .or_else(|| {
+            mf.and_then(|m| m.get("externalChannelId"))
+                .and_then(Value::as_str)
+                .filter(|cid| cid.starts_with("UC"))
+                .and_then(|cid| normalize_channel_url(&format!("/channel/{cid}")))
+        });
+
     Some(Video {
         id: id.to_string(),
         title,
         channel,
+        channel_url,
         duration,
         is_live: is_live_now,
         view_count,
@@ -857,17 +999,9 @@ async fn fetch_single_video_ytdlp(
     if let Some(src) = cookie_source {
         cmd.args(src.ytdlp_args());
     }
-    cmd.arg("--")
-        .arg(&url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.arg("--").arg(&url);
 
-    let output = cmd
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+    let output = run_ytdlp_output_with_timeout(cmd, YTDLP_METADATA_TIMEOUT).await?;
 
     if !output.status.success() || output.stdout.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -896,7 +1030,7 @@ pub async fn fetch_playlist_innertube_page(
     continuation: Option<&str>,
     rank_offset: usize,
 ) -> Result<PlaylistPage, String> {
-    fetch_browse_innertube_page(client, list_id, continuation, rank_offset, None).await
+    fetch_browse_innertube_page(client, list_id, continuation, rank_offset, None, None).await
 }
 
 /// Fast native InnerTube `/browse` continuation fetcher for playlists and channels.
@@ -907,28 +1041,15 @@ pub async fn fetch_browse_innertube_page(
     continuation: Option<&str>,
     rank_offset: usize,
     default_channel: Option<&str>,
+    default_channel_url: Option<&str>,
 ) -> Result<PlaylistPage, String> {
     let body = match (continuation, list_id) {
         (Some(token), _) => json!({
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": "2.20251201.00.00",
-                    "hl": "en",
-                    "gl": "US"
-                }
-            },
+            "context": innertube_web_context(),
             "continuation": token
         }),
         (None, Some(lid)) => json!({
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": "2.20251201.00.00",
-                    "hl": "en",
-                    "gl": "US"
-                }
-            },
+            "context": innertube_web_context(),
             "browseId": format!("VL{lid}")
         }),
         (None, None) => return Err("Missing playlist ID or continuation token.".into()),
@@ -957,6 +1078,7 @@ pub async fn fetch_browse_innertube_page(
         rank_offset,
         false,
         default_channel,
+        default_channel_url,
     )
 }
 
@@ -968,14 +1090,7 @@ pub async fn fetch_channel_innertube_page(
     fallback_label: &str,
     rank_offset: usize,
 ) -> Result<PlaylistPage, String> {
-    let web_ctx = json!({
-        "client": {
-            "clientName": "WEB",
-            "clientVersion": "2.20251201.00.00",
-            "hl": "en",
-            "gl": "US"
-        }
-    });
+    let web_ctx = innertube_web_context();
 
     let resolved = async {
         let resp = client
@@ -1022,14 +1137,7 @@ pub async fn fetch_channel_innertube_page(
     };
 
     let mut body = json!({
-        "context": {
-            "client": {
-                "clientName": "WEB",
-                "clientVersion": "2.20251201.00.00",
-                "hl": "en",
-                "gl": "US"
-            }
-        },
+        "context": innertube_web_context(),
         "browseId": browse_id
     });
     if let Some(p) = params {
@@ -1053,7 +1161,14 @@ pub async fn fetch_channel_innertube_page(
         .await
         .map_err(|e| format!("Failed to parse YouTube channel response: {e}"))?;
 
-    parse_innertube_browse_response(&root, false, rank_offset, true, Some(fallback_label))
+    parse_innertube_browse_response(
+        &root,
+        false,
+        rank_offset,
+        true,
+        Some(fallback_label),
+        normalize_channel_url(channel_url).as_deref(),
+    )
 }
 
 fn extract_direct_channel_id(channel_url: &str) -> Option<&str> {
@@ -1068,7 +1183,7 @@ fn parse_innertube_playlist_response(
     is_continuation: bool,
     rank_offset: usize,
 ) -> Result<PlaylistPage, String> {
-    parse_innertube_browse_response(root, is_continuation, rank_offset, false, None)
+    parse_innertube_browse_response(root, is_continuation, rank_offset, false, None, None)
 }
 
 fn parse_innertube_browse_response(
@@ -1077,6 +1192,7 @@ fn parse_innertube_browse_response(
     rank_offset: usize,
     is_channel: bool,
     fallback_channel: Option<&str>,
+    fallback_channel_url: Option<&str>,
 ) -> Result<PlaylistPage, String> {
     let title = root
         .pointer("/metadata/channelMetadataRenderer/title")
@@ -1108,11 +1224,29 @@ fn parse_innertube_browse_response(
                 .filter(|s| !s.is_empty())
         });
 
+    let page_channel_url = root
+        .pointer("/metadata/channelMetadataRenderer/vanityChannelUrl")
+        .and_then(Value::as_str)
+        .and_then(normalize_channel_url)
+        .or_else(|| {
+            root.pointer("/metadata/channelMetadataRenderer/channelUrl")
+                .and_then(Value::as_str)
+                .and_then(normalize_channel_url)
+        })
+        .or_else(|| {
+            root.pointer("/metadata/channelMetadataRenderer/externalId")
+                .and_then(Value::as_str)
+                .filter(|cid| cid.starts_with("UC"))
+                .and_then(|cid| normalize_channel_url(&format!("/channel/{cid}")))
+        })
+        .or_else(|| fallback_channel_url.map(ToString::to_string));
+
     let effective_channel: Option<&str> = if is_channel {
         title.as_deref().or(fallback_channel)
     } else {
         fallback_channel
     };
+    let effective_channel_url = page_channel_url.as_deref();
 
     let mut videos = Vec::new();
     let mut next_continuation: Option<String> = None;
@@ -1132,6 +1266,7 @@ fn parse_innertube_browse_response(
                             items,
                             rank_offset,
                             effective_channel,
+                            effective_channel_url,
                             &mut seen_ids,
                             &mut videos,
                             &mut next_continuation,
@@ -1171,6 +1306,7 @@ fn parse_innertube_browse_response(
                             items,
                             rank_offset,
                             effective_channel,
+                            effective_channel_url,
                             &mut seen_ids,
                             &mut videos,
                             &mut next_continuation,
@@ -1186,6 +1322,7 @@ fn parse_innertube_browse_response(
                     grid_items,
                     rank_offset,
                     effective_channel,
+                    effective_channel_url,
                     &mut seen_ids,
                     &mut videos,
                     &mut next_continuation,
@@ -1196,6 +1333,7 @@ fn parse_innertube_browse_response(
 
     Ok(PlaylistPage {
         title,
+        channel_url: page_channel_url,
         videos,
         continuation: next_continuation,
     })
@@ -1205,6 +1343,7 @@ fn collect_browse_items(
     items: &[Value],
     rank_offset: usize,
     default_channel: Option<&str>,
+    default_channel_url: Option<&str>,
     seen_ids: &mut HashSet<String>,
     videos: &mut Vec<Video>,
     next_continuation: &mut Option<String>,
@@ -1215,6 +1354,7 @@ fn collect_browse_items(
                 std::slice::from_ref(inner),
                 rank_offset,
                 default_channel,
+                default_channel_url,
                 seen_ids,
                 videos,
                 next_continuation,
@@ -1222,16 +1362,22 @@ fn collect_browse_items(
             continue;
         }
         if let Some(lv) = item.get("lockupViewModel") {
-            if let Some(video) =
-                parse_lockup_view_model(lv, rank_offset + videos.len(), default_channel)
-                && seen_ids.insert(video.id.clone())
+            if let Some(video) = parse_lockup_view_model(
+                lv,
+                rank_offset + videos.len(),
+                default_channel,
+                default_channel_url,
+            ) && seen_ids.insert(video.id.clone())
             {
                 videos.push(video);
             }
         } else if let Some(slv) = item.get("shortsLockupViewModel") {
-            if let Some(video) =
-                parse_shorts_lockup_view_model(slv, rank_offset + videos.len(), default_channel)
-                && seen_ids.insert(video.id.clone())
+            if let Some(video) = parse_shorts_lockup_view_model(
+                slv,
+                rank_offset + videos.len(),
+                default_channel,
+                default_channel_url,
+            ) && seen_ids.insert(video.id.clone())
             {
                 videos.push(video);
             }
@@ -1249,6 +1395,7 @@ fn collect_browse_items(
                 pvl,
                 rank_offset,
                 default_channel,
+                default_channel_url,
                 seen_ids,
                 videos,
                 next_continuation,
@@ -1267,6 +1414,9 @@ fn collect_browse_items(
                     video.channel = clean;
                 }
             }
+            if video.channel_url.is_none() {
+                video.channel_url = default_channel_url.map(ToString::to_string);
+            }
             videos.push(video);
         }
 
@@ -1282,6 +1432,7 @@ fn parse_shorts_lockup_view_model(
     slv: &Value,
     rank: usize,
     default_channel: Option<&str>,
+    default_channel_url: Option<&str>,
 ) -> Option<Video> {
     let id = slv
         .pointer("/onTap/innertubeCommand/reelWatchEndpoint/videoId")
@@ -1334,6 +1485,7 @@ fn parse_shorts_lockup_view_model(
         id: id.to_string(),
         title,
         channel,
+        channel_url: default_channel_url.map(ToString::to_string),
         duration: "SHORT".to_string(),
         is_live: false,
         view_count,
@@ -1362,6 +1514,7 @@ fn parse_lockup_view_model(
     lv: &Value,
     rank: usize,
     default_channel: Option<&str>,
+    default_channel_url: Option<&str>,
 ) -> Option<Video> {
     let id = lv.get("contentId")?.as_str()?;
     if !is_valid_video_id(id) {
@@ -1417,6 +1570,33 @@ fn parse_lockup_view_model(
     let channel = channel
         .or_else(|| default_channel.map(sanitize_text).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "Unknown".to_string());
+
+    let channel_url = lv
+        .pointer("/metadata/lockupMetadataViewModel/image/decoratedAvatarViewModel/rendererContext/commandContext/onTap/innertubeCommand/browseEndpoint")
+        .and_then(extract_channel_url_from_browse_endpoint)
+        .or_else(|| {
+            lv.pointer(
+                "/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows",
+            )
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter().find_map(|row| {
+                    row.get("metadataParts")
+                        .and_then(Value::as_array)?
+                        .iter()
+                        .find_map(|part| {
+                            part.pointer("/text/commandRuns")
+                                .and_then(Value::as_array)?
+                                .iter()
+                                .find_map(|cr| {
+                                    cr.pointer("/onTap/innertubeCommand/browseEndpoint")
+                                        .and_then(extract_channel_url_from_browse_endpoint)
+                                })
+                        })
+                })
+            })
+        })
+        .or_else(|| default_channel_url.map(ToString::to_string));
 
     let mut duration_text: Option<String> = None;
     let mut is_live = false;
@@ -1489,6 +1669,7 @@ fn parse_lockup_view_model(
         id: id.to_string(),
         title,
         channel,
+        channel_url,
         duration,
         is_live,
         view_count,
@@ -1582,10 +1763,19 @@ fn parse_playlist_video_renderer(pvr: &Value, rank: usize) -> Option<Video> {
         .map(normalize_thumb_url)
         .or_else(|| Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")));
 
+    let channel_url = pvr
+        .get("shortBylineText")
+        .and_then(extract_channel_url_from_text_runs)
+        .or_else(|| {
+            pvr.get("longBylineText")
+                .and_then(extract_channel_url_from_text_runs)
+        });
+
     Some(Video {
         id: id.to_string(),
         title,
         channel,
+        channel_url,
         duration,
         is_live,
         view_count,
@@ -1624,17 +1814,9 @@ pub async fn fetch_playlist_or_channel_ytdlp(
     if let Some(src) = cookie_source {
         cmd.args(src.ytdlp_args());
     }
-    cmd.arg("--")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.arg("--").arg(url);
 
-    let output = cmd
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+    let output = run_ytdlp_output_with_timeout(cmd, YTDLP_SEARCH_TIMEOUT).await?;
 
     if !output.status.success() || output.stdout.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1764,10 +1946,29 @@ fn parse_ytdlp_video_entry(entry: &Value, rank: usize) -> Option<Video> {
         .or_else(|| entry.get("thumbnail").and_then(Value::as_str))
         .map(normalize_thumb_url);
 
+    let channel_url = entry
+        .get("channel_url")
+        .and_then(Value::as_str)
+        .and_then(normalize_channel_url)
+        .or_else(|| {
+            entry
+                .get("uploader_url")
+                .and_then(Value::as_str)
+                .and_then(normalize_channel_url)
+        })
+        .or_else(|| {
+            entry
+                .get("channel_id")
+                .and_then(Value::as_str)
+                .filter(|cid| cid.starts_with("UC"))
+                .and_then(|cid| normalize_channel_url(&format!("/channel/{cid}")))
+        });
+
     Some(Video {
         id: id.to_string(),
         title,
         channel,
+        channel_url,
         duration,
         is_live,
         view_count,
@@ -1798,16 +1999,9 @@ pub async fn search_ytdlp(query: &str, ytdlp_js_args: &[String]) -> Result<Vec<V
     ])
     .args(ytdlp_js_args)
     .arg("--")
-    .arg(format!("ytsearch50:{query}"))
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .kill_on_drop(true);
+    .arg(format!("ytsearch50:{query}"));
 
-    let output = cmd
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+    let output = run_ytdlp_output_with_timeout(cmd, YTDLP_SEARCH_TIMEOUT).await?;
 
     if !output.status.success() || output.stdout.is_empty() {
         return Err("Failed to fetch data. Check your internet connection and try again.".into());
@@ -1851,19 +2045,12 @@ pub async fn fetch_formats(
     if let Some(src) = cookie_source {
         cmd.args(src.ytdlp_args());
     }
-    cmd.arg("--")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.arg("--").arg(url);
 
-    let output = match cmd.output().await {
+    let output = match run_ytdlp_output_with_timeout(cmd, YTDLP_METADATA_TIMEOUT).await {
         Ok(o) => o,
-        Err(e) => {
-            return FormatFetchResult::Failed {
-                reason: format!("Failed to run yt-dlp: {e}"),
-            };
+        Err(reason) => {
+            return FormatFetchResult::Failed { reason };
         }
     };
 
@@ -1912,13 +2099,11 @@ pub async fn probe_auth_required(url: &str, ytdlp_js_args: &[String]) -> Option<
     ])
     .args(ytdlp_js_args)
     .arg("--")
-    .arg(url)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    .arg(url);
 
-    let output = cmd.output().await.ok()?;
+    let output = run_ytdlp_output_with_timeout(cmd, YTDLP_PROBE_TIMEOUT)
+        .await
+        .ok()?;
     if output.status.success() {
         return None;
     }
@@ -2040,6 +2225,92 @@ pub enum DownloadEvent {
 }
 
 static DOWNLOAD_STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+const STALE_STAGING_GRACE: Duration = Duration::from_secs(5);
+const STALE_STAGING_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Best-effort background cleanup of orphaned `.yfyt-dl-<pid>-<seq>` staging directories
+/// left behind by previous crashes or `SIGKILL`. Never follows symlinks and never touches
+/// directories belonging to the current running process.
+pub fn cleanup_stale_download_staging(download_dir: &Path) {
+    cleanup_stale_download_staging_inner(download_dir, STALE_STAGING_GRACE, STALE_STAGING_MAX_AGE);
+}
+
+fn parse_staging_dir_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(".yfyt-dl-")?;
+    let (pid_str, seq_str) = rest.split_once('-')?;
+    if pid_str.is_empty()
+        || seq_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || !seq_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    pid_str.parse::<u32>().ok().filter(|&p| p > 0)
+}
+
+#[cfg(unix)]
+fn is_pid_definitely_dead(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw <= 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` checks process existence without delivering a signal.
+    let rc = unsafe { libc::kill(raw, 0) };
+    if rc == 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn is_pid_definitely_dead(_pid: u32) -> bool {
+    false
+}
+
+fn cleanup_stale_download_staging_inner(
+    download_dir: &Path,
+    dead_pid_grace: Duration,
+    max_age: Duration,
+) {
+    let Ok(entries) = fs::read_dir(download_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let self_pid = std::process::id();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(pid) = parse_staging_dir_pid(name_str) else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .unwrap_or_default();
+
+        let should_remove =
+            (is_pid_definitely_dead(pid) && age >= dead_pid_grace) || age >= max_age;
+        if should_remove {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
 
 /// Owns a per-download hidden staging directory inside `download_dir` so cancellation or
 /// failure removes ONLY files created by this download and can never touch unrelated user files.
@@ -2143,15 +2414,38 @@ fn finalize_staged_downloads(
     Ok(moved)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_download(
     url: String,
     kind: DownloadKind,
     download_dir: PathBuf,
     ytdlp_js_args: Vec<String>,
     cookie_source: Option<CookieSource>,
+    download_sem: Arc<Semaphore>,
     tx: mpsc::UnboundedSender<DownloadEvent>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
+    let _permit = match download_sem.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            let _ = tx.send(DownloadEvent::Progress(DownloadStage::Queued));
+            tokio::select! {
+                res = download_sem.acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        let _ = tx.send(DownloadEvent::Cancelled);
+                        return;
+                    }
+                },
+                _ = &mut cancel_rx => {
+                    let _ = tx.send(DownloadEvent::Cancelled);
+                    return;
+                }
+            }
+        }
+    };
+    let _ = tx.send(DownloadEvent::Progress(DownloadStage::Starting));
+
     let dir_init = download_dir.clone();
     let prep = tokio::task::spawn_blocking(move || create_staging_dir(&dir_init)).await;
 
@@ -2679,6 +2973,7 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
         let (cancel_tx, cancel_rx) = oneshot::channel();
 
         let dl_dir = tmp_dir.clone();
+        let dl_sem = Arc::new(Semaphore::new(3));
         let handle = tokio::spawn(async move {
             run_download(
                 url.to_string(),
@@ -2689,6 +2984,7 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
                 dl_dir,
                 vec![],
                 None,
+                dl_sem,
                 tx,
                 cancel_rx,
             )
@@ -3034,8 +3330,15 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
             }
         });
 
-        let page =
-            parse_innertube_browse_response(&ch_json, false, 0, true, Some("@Fireship")).unwrap();
+        let page = parse_innertube_browse_response(
+            &ch_json,
+            false,
+            0,
+            true,
+            Some("@Fireship"),
+            Some("https://www.youtube.com/@Fireship/videos"),
+        )
+        .unwrap();
         assert_eq!(page.title.as_deref(), Some("Fireship"));
         assert_eq!(page.videos.len(), 2);
         assert_eq!(page.videos[0].id, "jB7dhzsucMs");
@@ -3081,8 +3384,15 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
                 }
             }]
         });
-        let page2 =
-            parse_innertube_browse_response(&cont_json, true, 2, false, Some("Fireship")).unwrap();
+        let page2 = parse_innertube_browse_response(
+            &cont_json,
+            true,
+            2,
+            false,
+            Some("Fireship"),
+            Some("https://www.youtube.com/@Fireship/videos"),
+        )
+        .unwrap();
         assert_eq!(page2.videos.len(), 1);
         assert_eq!(page2.videos[0].channel, "Fireship");
         assert_eq!(page2.videos[0].relevance_rank, 2);
@@ -3128,9 +3438,15 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
                 }
             }
         });
-        let empty_page =
-            parse_innertube_browse_response(&empty_live_tab, false, 0, true, Some("@Creator"))
-                .unwrap();
+        let empty_page = parse_innertube_browse_response(
+            &empty_live_tab,
+            false,
+            0,
+            true,
+            Some("@Creator"),
+            None,
+        )
+        .unwrap();
         assert!(empty_page.videos.is_empty());
     }
 
@@ -3195,6 +3511,7 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
                 Some(tok),
                 ch.videos.len(),
                 Some("Fireship"),
+                ch.channel_url.as_deref(),
             )
             .await
             .expect("channel page 2 should load");
@@ -3202,5 +3519,173 @@ sb2 mhtml 48x27        0    │                  mhtml │ images
             assert!(!ch2.videos.is_empty());
             assert_eq!(ch2.videos[0].channel, "Fireship");
         }
+    }
+
+    #[test]
+    fn test_channel_url_extraction_across_parsers() {
+        assert_eq!(
+            normalize_channel_url("/@Fireship").as_deref(),
+            Some("https://www.youtube.com/@Fireship/videos")
+        );
+        assert_eq!(
+            normalize_channel_url("https://www.youtube.com/channel/UCsBjURrPoezykLs9EqgamOA")
+                .as_deref(),
+            Some("https://www.youtube.com/channel/UCsBjURrPoezykLs9EqgamOA/videos")
+        );
+        assert!(normalize_channel_url("https://evil.example/@Fireship").is_none());
+        assert!(normalize_channel_url("https://www.youtube.com/@Bad Space").is_none());
+
+        let vr = json!({
+            "videoId": "5C_HPTJg5ek",
+            "title": { "runs": [{ "text": "Rust in 100 Seconds" }] },
+            "ownerText": {
+                "runs": [{
+                    "text": "Fireship",
+                    "navigationEndpoint": {
+                        "browseEndpoint": {
+                            "browseId": "UCsBjURrPoezykLs9EqgamOA",
+                            "canonicalBaseUrl": "/@Fireship"
+                        }
+                    }
+                }]
+            }
+        });
+        let v_search = parse_video_renderer(&vr, 0).expect("parsed videoRenderer");
+        assert_eq!(
+            v_search.channel_url.as_deref(),
+            Some("https://www.youtube.com/@Fireship/videos")
+        );
+
+        let player = json!({
+            "videoDetails": {
+                "videoId": "5C_HPTJg5ek",
+                "title": "Rust in 100 Seconds",
+                "author": "Fireship",
+                "channelId": "UCsBjURrPoezykLs9EqgamOA",
+                "lengthSeconds": "155"
+            }
+        });
+        let v_player = parse_innertube_player_video(&player, "5C_HPTJg5ek").expect("player video");
+        assert_eq!(
+            v_player.channel_url.as_deref(),
+            Some("https://www.youtube.com/channel/UCsBjURrPoezykLs9EqgamOA/videos")
+        );
+
+        let ytdlp_entry = json!({
+            "id": "5C_HPTJg5ek",
+            "title": "Rust in 100 Seconds",
+            "uploader": "Fireship",
+            "uploader_url": "https://www.youtube.com/@Fireship"
+        });
+        let v_ytdlp = parse_ytdlp_video_entry(&ytdlp_entry, 0).expect("ytdlp video");
+        assert_eq!(
+            v_ytdlp.channel_url.as_deref(),
+            Some("https://www.youtube.com/@Fireship/videos")
+        );
+    }
+
+    #[test]
+    fn test_cleanup_stale_download_staging_safety() {
+        let tmp = std::env::temp_dir().join(format!(
+            "yfyt_stale_staging_{}_{}",
+            std::process::id(),
+            DOWNLOAD_STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let self_dir = tmp.join(format!(".yfyt-dl-{}-1", std::process::id()));
+        let dead_dir = tmp.join(".yfyt-dl-99999999-1");
+        let user_dir = tmp.join("my_videos");
+        let keep_target = tmp.join("real_target");
+        fs::create_dir_all(&self_dir).unwrap();
+        fs::create_dir_all(&dead_dir).unwrap();
+        fs::write(dead_dir.join("video.part"), b"partial").unwrap();
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&keep_target).unwrap();
+
+        #[cfg(unix)]
+        let link_path = tmp.join(".yfyt-dl-99999998-2");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&keep_target, &link_path).unwrap();
+
+        cleanup_stale_download_staging_inner(&tmp, Duration::ZERO, Duration::from_secs(86_400));
+
+        assert!(self_dir.is_dir(), "own process staging dir must remain");
+        assert!(user_dir.is_dir(), "unrelated dir must remain");
+        assert!(keep_target.is_dir(), "symlink target must remain untouched");
+        #[cfg(unix)]
+        {
+            assert!(
+                !dead_dir.exists(),
+                "dead PID staging dir must be cleaned up"
+            );
+            assert!(
+                fs::symlink_metadata(&link_path).is_ok(),
+                "symlink must never be followed or deleted"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_run_download_queues_and_cancels_before_spawning() {
+        let sem = Arc::new(Semaphore::new(1));
+        let _held = sem.clone().acquire_owned().await.unwrap();
+
+        let tmp = std::env::temp_dir().join(format!("yfyt_dl_queue_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let dl_dir = tmp.clone();
+
+        let handle = tokio::spawn(async move {
+            run_download(
+                "https://www.youtube.com/watch?v=5C_HPTJg5ek".to_string(),
+                DownloadKind::AudioMp3,
+                dl_dir,
+                vec![],
+                None,
+                sem,
+                tx,
+                cancel_rx,
+            )
+            .await;
+        });
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("queued event timed out")
+            .expect("channel closed");
+        assert!(matches!(
+            ev1,
+            DownloadEvent::Progress(DownloadStage::Queued)
+        ));
+
+        let _ = cancel_tx.send(());
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("cancel event timed out")
+            .expect("channel closed");
+        assert!(matches!(ev2, DownloadEvent::Cancelled));
+        handle.await.unwrap();
+        assert!(
+            !tmp.exists(),
+            "queued cancelled download must not create staging dir"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_ytdlp_timeout_helper_terminates_stalled_child() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let start = std::time::Instant::now();
+        let res = run_ytdlp_output_with_timeout(cmd, Duration::from_millis(80)).await;
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

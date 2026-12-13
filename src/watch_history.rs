@@ -8,6 +8,7 @@ use crate::models::{
     Video, format_age_from_ts, format_duration_secs, is_valid_video_id, now_unix_secs,
     parse_duration_str_to_secs, sanitize_text, write_private_atomic,
 };
+use crate::youtube::normalize_channel_url;
 
 pub const WATCH_HISTORY_MAX: usize = 200;
 pub const MIN_RESUME_SECS: f64 = 5.0;
@@ -21,6 +22,8 @@ pub struct WatchEntry {
     pub title: String,
     #[serde(default)]
     pub channel: String,
+    #[serde(default)]
+    pub channel_url: Option<String>,
     #[serde(default)]
     pub duration: String,
     #[serde(default)]
@@ -86,6 +89,7 @@ impl WatchEntry {
             id: self.id.clone(),
             title: self.title.clone(),
             channel,
+            channel_url: self.channel_url.clone(),
             duration,
             is_live: self.is_live,
             view_count: self.view_count,
@@ -168,6 +172,10 @@ impl WatchHistory {
                         entry.id = sanitize_text(&entry.id);
                         entry.title = sanitize_text(&entry.title);
                         entry.channel = sanitize_text(&entry.channel);
+                        entry.channel_url = entry
+                            .channel_url
+                            .map(|u| sanitize_text(&u))
+                            .and_then(|u| normalize_channel_url(&u));
                         entry.duration = sanitize_text(&entry.duration);
                         entry.views_display = sanitize_text(&entry.views_display);
                         entry.age_display = sanitize_text(&entry.age_display);
@@ -330,6 +338,10 @@ impl WatchHistory {
             id: video.id.clone(),
             title: sanitize_text(&video.title),
             channel: sanitize_text(&video.channel),
+            channel_url: video
+                .channel_url
+                .clone()
+                .or_else(|| prev.as_ref().and_then(|p| p.channel_url.clone())),
             duration: duration_label,
             is_live: video.is_live,
             view_count: video
@@ -417,6 +429,7 @@ mod tests {
             id: id.into(),
             title: title.into(),
             channel: "Fireship".into(),
+            channel_url: None,
             duration: dur.into(),
             is_live,
             view_count: Some(123_456),

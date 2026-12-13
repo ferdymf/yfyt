@@ -138,6 +138,7 @@ impl App {
                             let cont = page.continuation.map(|token| Continuation::Browse {
                                 token,
                                 default_channel: None,
+                                default_channel_url: None,
                             });
                             let _ = tx.send(AppMessage::PlaylistLoaded {
                                 search_id: sid,
@@ -201,9 +202,11 @@ impl App {
                             && !page.videos.is_empty()
                         {
                             let ch_name = page.title.unwrap_or_else(|| label.clone());
+                            let ch_url = page.channel_url;
                             let cont = page.continuation.map(|token| Continuation::Browse {
                                 token,
                                 default_channel: Some(ch_name.clone()),
+                                default_channel_url: ch_url,
                             });
                             let _ = tx.send(AppMessage::PlaylistLoaded {
                                 search_id: sid,
@@ -407,6 +410,7 @@ impl App {
                 Continuation::Browse {
                     token,
                     default_channel,
+                    default_channel_url,
                 } => {
                     match fetch_browse_innertube_page(
                         &client,
@@ -414,6 +418,7 @@ impl App {
                         Some(&token),
                         rank_offset,
                         default_channel.as_deref(),
+                        default_channel_url.as_deref(),
                     )
                     .await
                     {
@@ -421,6 +426,7 @@ impl App {
                             let next = page.continuation.map(|tok| Continuation::Browse {
                                 token: tok,
                                 default_channel,
+                                default_channel_url,
                             });
                             let _ = tx.send(AppMessage::SearchPageLoaded {
                                 search_id: sid,
@@ -778,6 +784,113 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Open the channel of the currently selected Browse video (`Ctrl+G`) without modifying
+    /// search history. Resolves missing channel URLs (e.g., older Watch History entries) via
+    /// InnerTube `/player` before fetching the channel's `/videos` tab.
+    pub fn open_selected_channel(&mut self) {
+        let Some(video) = self.selected_video().cloned() else {
+            return;
+        };
+
+        if let Some(handle) = self.search_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.load_more_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.probe_task.take() {
+            handle.abort();
+        }
+        self.abort_format_prewarm();
+
+        self.search_id = self.search_id.wrapping_add(1);
+        let sid = self.search_id;
+        self.is_searching = true;
+        self.is_loading_more = false;
+        self.search_error = None;
+
+        let fallback_label = if video.channel.is_empty() || video.channel == "Unknown" {
+            "Channel".to_string()
+        } else {
+            video.channel.clone()
+        };
+        self.set_toast(
+            ToastKind::Info,
+            format!("Opening channel {fallback_label}..."),
+            4,
+        );
+
+        let client = self.http_client.clone();
+        let tx = self.tx.clone();
+        let force_ytdlp = self.config.force_ytdlp_search;
+        let js_args = self.config.ytdlp_js_args.clone();
+        let explicit_cookies = self.config.explicit_cookies.clone();
+        let known_url = video.channel_url;
+        let video_id = video.id;
+
+        self.search_task = Some(tokio::spawn(async move {
+            let channel_url = match known_url {
+                Some(u) => Some(u),
+                None => resolve_video_channel_url(&client, &video_id).await,
+            };
+            let Some(url) = channel_url else {
+                let _ = tx.send(AppMessage::SearchFailed {
+                    search_id: sid,
+                    error: format!("Could not resolve channel for {fallback_label}."),
+                });
+                return;
+            };
+
+            if !force_ytdlp
+                && let Ok(page) =
+                    fetch_channel_innertube_page(&client, &url, &fallback_label, 0).await
+                && !page.videos.is_empty()
+            {
+                let ch_name = page.title.unwrap_or_else(|| fallback_label.clone());
+                let ch_url = page.channel_url.or(Some(url));
+                let cont = page.continuation.map(|token| Continuation::Browse {
+                    token,
+                    default_channel: Some(ch_name.clone()),
+                    default_channel_url: ch_url,
+                });
+                let _ = tx.send(AppMessage::PlaylistLoaded {
+                    search_id: sid,
+                    source: BrowseSource::Channel(ch_name),
+                    videos: page.videos,
+                    continuation: cont,
+                    focus_video_id: None,
+                    start_secs: None,
+                });
+                return;
+            }
+
+            match fetch_playlist_or_channel_ytdlp(&url, &js_args, explicit_cookies.as_ref()).await {
+                Ok((title, videos)) if !videos.is_empty() => {
+                    let _ = tx.send(AppMessage::PlaylistLoaded {
+                        search_id: sid,
+                        source: BrowseSource::Channel(title.unwrap_or(fallback_label)),
+                        videos,
+                        continuation: None,
+                        focus_video_id: None,
+                        start_secs: None,
+                    });
+                }
+                Ok(_) => {
+                    let _ = tx.send(AppMessage::SearchFailed {
+                        search_id: sid,
+                        error: format!("No videos found for {fallback_label}."),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppMessage::SearchFailed {
+                        search_id: sid,
+                        error: err,
+                    });
+                }
+            }
+        }));
     }
 
     pub(super) fn open_search_screen(&mut self) {

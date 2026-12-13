@@ -645,15 +645,17 @@ pub(super) fn render_single_download_modal(
                 );
             }
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("[Enter / Esc]", Style::default().fg(Color::DarkGray)),
-                Span::styled(" Close   ", Style::default().fg(Color::Gray)),
-                Span::styled("[X]", Style::default().fg(Color::DarkGray)),
-                Span::styled(" Clear", Style::default().fg(Color::Gray)),
-            ])),
-            chunks[6],
-        );
+        let mut footer_spans = vec![
+            Span::styled("[Enter / Esc]", Style::default().fg(Color::DarkGray)),
+            Span::styled(" Close   ", Style::default().fg(Color::Gray)),
+        ];
+        if job.is_retryable() {
+            footer_spans.push(Span::styled("[R]", Style::default().fg(Color::DarkGray)));
+            footer_spans.push(Span::styled(" Retry   ", Style::default().fg(Color::White)));
+        }
+        footer_spans.push(Span::styled("[X]", Style::default().fg(Color::DarkGray)));
+        footer_spans.push(Span::styled(" Clear", Style::default().fg(Color::Gray)));
+        frame.render_widget(Paragraph::new(Line::from(footer_spans)), chunks[6]);
     } else if job.cancelling {
         let cancel_line = Line::from(vec![
             Span::styled(
@@ -705,6 +707,16 @@ pub(super) fn render_job_progress_line(
     avail: usize,
 ) -> Line<'static> {
     match stage {
+        DownloadStage::Queued => Line::from(vec![
+            Span::styled("…  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                truncate_width(
+                    "Queued — waiting for download slot...",
+                    avail.saturating_sub(3),
+                ),
+                Style::default().fg(Color::Gray),
+            ),
+        ]),
         DownloadStage::Starting => Line::from(vec![
             Span::styled(
                 format!("{}  ", app.spinner_char()),
@@ -981,6 +993,10 @@ pub(super) fn render_multi_downloads_modal(
     );
 
     let sel_active = app.downloads.get(sel).is_some_and(DownloadJob::is_active);
+    let sel_retryable = app
+        .downloads
+        .get(sel)
+        .is_some_and(DownloadJob::is_retryable);
     let x_lbl = if sel_active { "Cancel" } else { "Remove" };
     let esc_lbl = if active_count > 0 {
         "Background"
@@ -992,9 +1008,16 @@ pub(super) fn render_multi_downloads_modal(
         let mut h = vec![
             Span::styled("[Esc/B]", Style::default().fg(Color::DarkGray)),
             Span::styled(format!(" {esc_lbl}  "), Style::default().fg(Color::White)),
-            Span::styled("[X]", Style::default().fg(Color::DarkGray)),
-            Span::styled(format!(" {x_lbl}"), Style::default().fg(Color::Gray)),
         ];
+        if sel_retryable {
+            h.push(Span::styled("[R]", Style::default().fg(Color::DarkGray)));
+            h.push(Span::styled(" Retry  ", Style::default().fg(Color::White)));
+        }
+        h.push(Span::styled("[X]", Style::default().fg(Color::DarkGray)));
+        h.push(Span::styled(
+            format!(" {x_lbl}"),
+            Style::default().fg(Color::Gray),
+        ));
         if done_count > 0 {
             h.push(Span::styled("  [C]", Style::default().fg(Color::DarkGray)));
             h.push(Span::styled(" Clear", Style::default().fg(Color::Gray)));
@@ -1004,9 +1027,16 @@ pub(super) fn render_multi_downloads_modal(
         let mut h = vec![
             Span::styled("[Esc / B]", Style::default().fg(Color::DarkGray)),
             Span::styled(format!(" {esc_lbl}   "), Style::default().fg(Color::White)),
-            Span::styled("[X]", Style::default().fg(Color::DarkGray)),
-            Span::styled(format!(" {x_lbl}   "), Style::default().fg(Color::Gray)),
         ];
+        if sel_retryable {
+            h.push(Span::styled("[R]", Style::default().fg(Color::DarkGray)));
+            h.push(Span::styled(" Retry   ", Style::default().fg(Color::White)));
+        }
+        h.push(Span::styled("[X]", Style::default().fg(Color::DarkGray)));
+        h.push(Span::styled(
+            format!(" {x_lbl}   "),
+            Style::default().fg(Color::Gray),
+        ));
         if done_count > 0 {
             h.push(Span::styled("[C]", Style::default().fg(Color::DarkGray)));
             h.push(Span::styled(
@@ -1212,6 +1242,7 @@ pub(super) fn render_help_modal(
         ("Ctrl+T", "Open Downloads / Progress"),
         ("Ctrl+Y", "Copy video URL to clipboard"),
         ("Ctrl+O", "Cycle sort order"),
+        ("Ctrl+G", "Open video's channel"),
         ("Ctrl+H", "Open Watch History"),
         ("Ctrl+S", "New search / paste URL"),
         ("Ctrl+L", "Load more results / playlist"),
@@ -1241,7 +1272,7 @@ pub(super) fn render_help_modal(
         ("↑/↓  j/k", "Move selection / scroll"),
         ("Enter", "Confirm / skip to Best (auto)"),
         ("Esc / B", "Hide download to background"),
-        ("X / C", "Cancel / clear finished downloads"),
+        ("R / X / C", "Retry / cancel / clear downloads"),
         ("S / X", "Remember / forget cookie browser"),
         ("Ctrl+C", "Quit app / cancel active modal"),
         ("F1 / ?", "Toggle Quick Help (? if empty)"),

@@ -89,6 +89,7 @@ fn test_render_all_screens_modals_and_responsive_breakpoints() {
             id: "5C_HPTJg5ek".into(),
             title: "Learn Rust Programming 🦀 日本語テスト Complete Course".into(),
             channel: "Fireship".into(),
+            channel_url: None,
             duration: "2:29".into(),
             is_live: false,
             view_count: Some(2_727_698),
@@ -103,6 +104,7 @@ fn test_render_all_screens_modals_and_responsive_breakpoints() {
             id: "BpPEoZW5IiY".into(),
             title: "Live Coding Rust TUI".into(),
             channel: "Live Channel".into(),
+            channel_url: None,
             duration: "LIVE".into(),
             is_live: true,
             view_count: Some(1_234),
@@ -286,6 +288,7 @@ fn test_render_background_download_pill_and_multi_modal() {
         id: "11111111111".into(),
         title: "Rust Async Deep Dive".into(),
         channel: "Fireship".into(),
+        channel_url: None,
         duration: "12:00".into(),
         is_live: false,
         view_count: Some(50_000),
@@ -300,6 +303,7 @@ fn test_render_background_download_pill_and_multi_modal() {
         id: "22222222222".into(),
         title: "Lofi Beats Study Mix".into(),
         channel: "ChilledCow".into(),
+        channel_url: None,
         duration: "45:00".into(),
         is_live: false,
         view_count: Some(100_000),
@@ -451,6 +455,7 @@ fn test_grapheme_widths_non_overflow_and_search_empty_enter_hint() {
             id: "aaaaaaaaaaa".into(),
             title: "🔥 LIVE ❤️ SPECIAL ‼️ EXTRA LONG THREE LINE PREVIEW TITLE WITH EMOJI 👨‍💻 🇮🇩 AND JAPANESE 日本語テスト 2026".into(),
             channel: "SuperLongChannelNameWithEmoji ❤️ ‼️ 2026".into(),
+            channel_url: None,
             duration: "10:59:12".into(),
             is_live: false,
             view_count: Some(9_876_543),
@@ -465,6 +470,7 @@ fn test_grapheme_widths_non_overflow_and_search_empty_enter_hint() {
             id: "bbbbbbbbbbb".into(),
             title: "Short".into(),
             channel: "Ch".into(),
+            channel_url: None,
             duration: "1:05".into(),
             is_live: false,
             view_count: Some(10),
@@ -559,6 +565,71 @@ fn test_grapheme_widths_non_overflow_and_search_empty_enter_hint() {
         app.screen = Screen::Search;
         let _ = render_to_string(&mut app, w, h);
     }
+
+    let _ = std::fs::remove_file(&app.config.watch_history_file);
+}
+
+#[test]
+fn test_queued_download_and_retry_hint_render() {
+    let mut app = make_test_app();
+    let v = Video {
+        id: "5C_HPTJg5ek".into(),
+        title: "Rust in 100 Seconds".into(),
+        channel: "Fireship".into(),
+        channel_url: Some("https://www.youtube.com/@Fireship/videos".into()),
+        duration: "2:35".into(),
+        is_live: false,
+        view_count: Some(1_000_000),
+        views_display: "1.0M".into(),
+        age_display: "2y ago".into(),
+        upload_ts: Some(1_700_000_000),
+        thumb_url: None,
+        url: "https://www.youtube.com/watch?v=5C_HPTJg5ek".into(),
+        relevance_rank: 0,
+    };
+    app.screen = Screen::Browse;
+    app.videos = vec![v.clone()];
+    app.rebuild_filtered(None);
+    app.downloads.push(DownloadJob {
+        id: 1,
+        video: v,
+        kind: DownloadKind::AudioMp3,
+        used_cookies: None,
+        stage: DownloadStage::Queued,
+        cancelling: false,
+        finished_msg: None,
+        last_error: None,
+        cancel_tx: None,
+        task: None,
+    });
+
+    // Top-bar pill shows Queued when alone
+    let browse_out = render_to_string(&mut app, 110, 26);
+    assert!(
+        browse_out.contains("Queued"),
+        "pill should show Queued: {browse_out}"
+    );
+
+    // Single Downloads modal shows queued waiting status
+    app.modal = Some(Modal::Download { selected: 0 });
+    let modal_out = render_to_string(&mut app, 110, 26);
+    assert!(
+        modal_out.contains("Queued"),
+        "modal should show Queued: {modal_out}"
+    );
+
+    // Failed job renders [R] Retry hint
+    app.downloads[0].finished_msg = Some((ToastKind::Err, "Download failed (exit: 1).".into()));
+    app.downloads[0].last_error = Some("ERROR: connection reset".into());
+    let fail_out = render_to_string(&mut app, 110, 26);
+    assert!(
+        fail_out.contains("[R]"),
+        "failed modal should show [R] Retry: {fail_out}"
+    );
+    assert!(
+        fail_out.contains("Retry"),
+        "failed modal should show Retry: {fail_out}"
+    );
 
     let _ = std::fs::remove_file(&app.config.watch_history_file);
 }

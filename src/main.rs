@@ -236,14 +236,156 @@ fn parse_mpv_tracker_output(path: &Path, exit_code: Option<i32>) -> PlaybackOutc
 
 struct InputReader {
     stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    wake_wr: Option<libc::c_int>,
     handle: Option<ThreadJoinHandle<()>>,
+}
+
+#[cfg(unix)]
+struct OwnedFd(libc::c_int);
+
+#[cfg(unix)]
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: OwnedFd uniquely owns this pipe file descriptor.
+            unsafe {
+                let _ = libc::close(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn create_wake_pipe() -> Option<(OwnedFd, libc::c_int)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element array for `pipe`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let rd = OwnedFd(fds[0]);
+    let wr = OwnedFd(fds[1]);
+    for fd in [rd.0, wr.0] {
+        // SAFETY: `fd` is a valid open pipe descriptor; set FD_CLOEXEC and O_NONBLOCK.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+                return None;
+            }
+            let fl = libc::fcntl(fd, libc::F_GETFL);
+            if fl < 0 || libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) < 0 {
+                return None;
+            }
+        }
+    }
+    let wr_fd = wr.0;
+    std::mem::forget(wr);
+    Some((rd, wr_fd))
 }
 
 impl InputReader {
     fn start(tx: mpsc::UnboundedSender<Event>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+
+        #[cfg(unix)]
+        let (wake_rd, wake_wr) = {
+            // Only poll STDIN_FILENO directly when stdin is a TTY (matching crossterm's tty_fd).
+            let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+            if stdin_is_tty {
+                match create_wake_pipe() {
+                    Some((rd, wr)) => (Some(rd), Some(wr)),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            }
+        };
+
         let handle = thread::spawn(move || {
+            #[cfg(unix)]
+            if let Some(wake_rd_guard) = wake_rd {
+                let wake_fd = wake_rd_guard.0;
+                'outer: while !stop_flag.load(Ordering::Relaxed) {
+                    // Drain any already-buffered crossterm events before sleeping in the kernel
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        match event::poll(Duration::ZERO) {
+                            Ok(true) => {
+                                if stop_flag.load(Ordering::Relaxed) {
+                                    break 'outer;
+                                }
+                                match event::read() {
+                                    Ok(ev) => {
+                                        if tx.send(ev).is_err() {
+                                            break 'outer;
+                                        }
+                                    }
+                                    Err(_) => break 'outer,
+                                }
+                            }
+                            Ok(false) => break,
+                            Err(_) => break 'outer,
+                        }
+                    }
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    // Sleep with 0 idle wakeups until stdin has input or stop() writes to wake_pipe
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: libc::STDIN_FILENO,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    // SAFETY: `pfds` is a valid 2-element pollfd array.
+                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+                        || stop_flag.load(Ordering::Relaxed)
+                    {
+                        break;
+                    }
+                    if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                        && (pfds[0].revents & libc::POLLIN) == 0
+                    {
+                        break;
+                    }
+                    if (pfds[0].revents & libc::POLLIN) != 0 {
+                        match event::poll(Duration::from_millis(15)) {
+                            Ok(true) => {
+                                if stop_flag.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                match event::read() {
+                                    Ok(ev) => {
+                                        if tx.send(ev).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+                return;
+            }
+
             while !stop_flag.load(Ordering::Relaxed) {
                 match event::poll(Duration::from_millis(25)) {
                     Ok(true) => {
@@ -263,14 +405,31 @@ impl InputReader {
         });
         Self {
             stop,
+            #[cfg(unix)]
+            wake_wr,
             handle: Some(handle),
         }
     }
 
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        #[cfg(unix)]
+        if let Some(wr) = self.wake_wr {
+            let byte: u8 = 1;
+            // SAFETY: `wr` is a valid non-blocking pipe write end owned by Self.
+            unsafe {
+                let _ = libc::write(wr, (&raw const byte).cast(), 1);
+            }
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+        }
+        #[cfg(unix)]
+        if let Some(wr) = self.wake_wr.take() {
+            // SAFETY: Reader thread has exited; close write end exactly once.
+            unsafe {
+                let _ = libc::close(wr);
+            }
         }
     }
 }
@@ -780,9 +939,13 @@ async fn main() {
         std::process::exit(1);
     }
 
-    // Background cache maintenance (never blocks startup)
+    // Background cache & orphaned download staging maintenance (never blocks startup)
     let cache_dir_bg = config.cache_dir.clone();
-    tokio::task::spawn_blocking(move || cache::cleanup_cache(&cache_dir_bg));
+    let download_dir_bg = config.download_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        cache::cleanup_cache(&cache_dir_bg);
+        youtube::cleanup_stale_download_staging(&download_dir_bg);
+    });
 
     // Query Kitty / Sixel / iTerm2 graphics capabilities BEFORE entering raw mode or spawning input thread
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
@@ -800,9 +963,12 @@ async fn main() {
         orig_hook(info);
     }));
 
-    // Register SIGINT & SIGTERM handlers (so child `mpv` gets SIG_DFL and Ctrl+C stops mpv, not us!)
+    // Register SIGINT, SIGTERM, SIGHUP & SIGWINCH handlers (so child `mpv` gets SIG_DFL and
+    // closing the terminal window still cancels downloads & removes staging directories cleanly).
     let mut sigterm = signal(SignalKind::terminate()).ok();
+    let mut sighup = signal(SignalKind::hangup()).ok();
     let mut sigint = signal(SignalKind::interrupt()).ok();
+    let mut sigwinch = signal(SignalKind::window_change()).ok();
 
     let mut terminal = match enter_tui() {
         Ok(t) => Some(t),
@@ -834,7 +1000,7 @@ async fn main() {
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut needs_redraw = true;
-    let mut terminated_by_signal = false;
+    let mut terminated_exit_code: Option<i32> = None;
 
     loop {
         if needs_redraw && let Some(term) = terminal.as_mut() {
@@ -898,7 +1064,6 @@ async fn main() {
         let is_animating = app.is_searching
             || app.is_loading_more
             || app.probe_task.is_some()
-            || app.toast.is_some()
             || app.is_selected_thumb_loading()
             || app.has_active_downloads()
             || matches!(app.modal, Some(Modal::Resolution { loading: true, .. }));
@@ -979,12 +1144,41 @@ async fn main() {
                 app.trigger_format_prewarm_if_due();
             }
             _ = async {
+                match app.next_toast_expiry() {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if app.expire_toast_if_due() {
+                    needs_redraw = true;
+                }
+            }
+            _ = async {
+                match sigwinch.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                needs_redraw = true;
+            }
+            _ = async {
                 match sigterm.as_mut() {
                     Some(s) => { s.recv().await; }
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                terminated_by_signal = true;
+                terminated_exit_code = Some(143);
+                app.should_quit = true;
+            }
+            _ = async {
+                match sighup.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                terminated_exit_code = Some(129);
                 app.should_quit = true;
             }
             _ = async {
@@ -1003,8 +1197,8 @@ async fn main() {
     drop(terminal);
     restore_terminal();
 
-    if terminated_by_signal {
-        std::process::exit(143);
+    if let Some(code) = terminated_exit_code {
+        std::process::exit(code);
     }
 
     println!("  \x1b[90mExiting.\x1b[0m\n");

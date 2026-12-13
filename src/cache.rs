@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use image::DynamicImage;
 
-use crate::config::{CACHE_EVICT_COUNT, CACHE_MAX_BYTES};
+use crate::config::{CACHE_MAX_BYTES, CACHE_TARGET_BYTES};
 use crate::models::is_safe_cache_id;
 
 /// Maximum thumbnail response size (10 MiB) to prevent unbounded RAM usage on malformed responses.
@@ -16,8 +16,12 @@ static CACHE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Background cache maintenance:
 /// 1. Delete stale `*.part` files older than 5 minutes.
-/// 2. If cache exceeds 200 MB, evict the 20 oldest thumbnail files.
+/// 2. If cache exceeds 200 MB, evict oldest thumbnail files until total size drops to <= 180 MB.
 pub fn cleanup_cache(cache_dir: &Path) {
+    cleanup_cache_with_limits(cache_dir, CACHE_MAX_BYTES, CACHE_TARGET_BYTES);
+}
+
+fn cleanup_cache_with_limits(cache_dir: &Path, max_bytes: u64, target_bytes: u64) {
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return;
     };
@@ -25,7 +29,7 @@ pub fn cleanup_cache(cache_dir: &Path) {
     let now = SystemTime::now();
     let stale_cutoff = Duration::from_secs(5 * 60);
     let mut total_bytes: u64 = 0;
-    let mut thumbs: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut thumbs: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
 
     for entry in entries.flatten() {
         let path = entry.path();
@@ -51,18 +55,24 @@ pub fn cleanup_cache(cache_dir: &Path) {
             continue;
         }
 
-        total_bytes = total_bytes.saturating_add(meta.len());
+        let len = meta.len();
+        total_bytes = total_bytes.saturating_add(len);
 
         if is_image_path(&path) {
             let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            thumbs.push((mtime, path));
+            thumbs.push((mtime, len, path));
         }
     }
 
-    if total_bytes > CACHE_MAX_BYTES {
-        thumbs.sort_by_key(|(mtime, _)| *mtime);
-        for (_, path) in thumbs.into_iter().take(CACHE_EVICT_COUNT) {
-            let _ = fs::remove_file(path);
+    if total_bytes > max_bytes {
+        thumbs.sort_by_key(|(mtime, _, _)| *mtime);
+        for (_, len, path) in thumbs {
+            if total_bytes <= target_bytes {
+                break;
+            }
+            if fs::remove_file(path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(len);
+            }
         }
     }
 }
@@ -295,6 +305,33 @@ mod tests {
             std::os::unix::fs::symlink("/etc/hosts", &link).unwrap();
             assert_eq!(find_existing_cached_thumb(&tmp, "dQw4w9WgXcQ"), None);
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_cleanup_cache_size_based_eviction_reaches_target_watermark() {
+        let tmp =
+            std::env::temp_dir().join(format!("yfyt_cache_evict_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut created = Vec::new();
+        for i in 0..5u32 {
+            let p = tmp.join(format!("vid_{i:02}.jpg"));
+            fs::write(&p, vec![b'x'; 100]).unwrap();
+            created.push(p);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Total = 500 bytes > max 350 -> evict oldest until <= target 220 (must remove 3, leave 2)
+        cleanup_cache_with_limits(&tmp, 350, 220);
+
+        assert!(!created[0].exists());
+        assert!(!created[1].exists());
+        assert!(!created[2].exists());
+        assert!(created[3].exists());
+        assert!(created[4].exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

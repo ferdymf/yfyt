@@ -11,6 +11,7 @@ pub struct Video {
     pub id: String,
     pub title: String,
     pub channel: String,
+    pub channel_url: Option<String>,
     pub duration: String,
     pub is_live: bool,
     pub view_count: Option<u64>,
@@ -110,6 +111,7 @@ impl FormatOption {
 
 #[derive(Debug, Clone)]
 pub enum DownloadStage {
+    Queued,
     Starting,
     Downloading {
         percent: f64,

@@ -10,7 +10,7 @@ use crate::models::{FormatOption, SortMode, sanitize_text};
 
 pub const HISTORY_MAX: usize = 500;
 pub const CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024; // 200 MB
-pub const CACHE_EVICT_COUNT: usize = 20;
+pub const CACHE_TARGET_BYTES: u64 = 180 * 1024 * 1024; // 180 MB target watermark after eviction
 
 pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# yfyt configuration file
 # Precedence: CLI flags > Environment variables (YFYT_*) > config.toml > defaults
@@ -984,6 +984,7 @@ pub fn print_help(bin_name: &str) {
     println!("  \x1b[90mCtrl+T\x1b[0m      Open Downloads manager / background transfers");
     println!("  \x1b[90mCtrl+Y\x1b[0m      Copy video URL to clipboard");
     println!("  \x1b[90mCtrl+O\x1b[0m      Cycle sort (Newest / Relevance / Views)");
+    println!("  \x1b[90mCtrl+G\x1b[0m      Open selected video's channel");
     println!("  \x1b[90mCtrl+H\x1b[0m      Open Watch History (Continue Watching)");
     println!("  \x1b[90mCtrl+S\x1b[0m      New search or paste YouTube URL / playlist");
     println!("  \x1b[90mCtrl+L\x1b[0m      Load more results / playlist items");

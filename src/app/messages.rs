@@ -409,14 +409,8 @@ impl App {
                         DownloadEvent::Progress(s) => {
                             job.stage = s;
                         }
-                        DownloadEvent::ErrorLine(e) => {
-                            // Preserve an earlier cookie-decryption warning so downstream age-gate errors don't mask it
-                            let keep_existing =
-                                job.last_error.as_deref().is_some_and(is_cookie_read_error)
-                                    && !is_cookie_read_error(&e);
-                            if !keep_existing {
-                                job.last_error = Some(e);
-                            }
+                        DownloadEvent::ErrorLine(_) => {
+                            unreachable!("DownloadEvent::ErrorLine handled before main match")
                         }
                         DownloadEvent::Finished {
                             exit_code,

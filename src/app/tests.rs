@@ -113,6 +113,7 @@ fn test_filtered_history_delete_key_and_browse_sort_filter() {
             id: "aaaaaaaaaaa".into(),
             title: "Old Popular Video".into(),
             channel: "ChA".into(),
+            channel_url: None,
             duration: "5:00".into(),
             is_live: false,
             view_count: Some(9_000_000),
@@ -127,6 +128,7 @@ fn test_filtered_history_delete_key_and_browse_sort_filter() {
             id: "bbbbbbbbbbb".into(),
             title: "Brand New Video".into(),
             channel: "ChB".into(),
+            channel_url: None,
             duration: "2:00".into(),
             is_live: false,
             view_count: Some(500),
@@ -212,6 +214,7 @@ fn test_cookie_consent_modal_flow_session_save_forget_and_no_loop() {
         id: "age12345678".into(),
         title: "Age Restricted Video".into(),
         channel: "Creator".into(),
+        channel_url: None,
         duration: "4:20".into(),
         is_live: false,
         view_count: Some(1000),
@@ -478,6 +481,7 @@ fn test_watch_history_resume_direct_url_playlist_and_help_modal() {
         id: "11111111111".into(),
         title: "Episode 1".into(),
         channel: "Creator".into(),
+        channel_url: None,
         duration: "10:00".into(),
         is_live: false,
         view_count: Some(500),
@@ -492,6 +496,7 @@ fn test_watch_history_resume_direct_url_playlist_and_help_modal() {
         id: "22222222222".into(),
         title: "Episode 2".into(),
         channel: "Creator".into(),
+        channel_url: None,
         duration: "15:00".into(),
         is_live: false,
         view_count: Some(900),
@@ -613,6 +618,7 @@ fn test_bugfix_regressions_races_cookies_paste_audio_and_modals() {
         id: "11111111111".into(),
         title: "Alpha Video".into(),
         channel: "Creator".into(),
+        channel_url: None,
         duration: "10:00".into(),
         is_live: false,
         view_count: Some(500),
@@ -627,6 +633,7 @@ fn test_bugfix_regressions_races_cookies_paste_audio_and_modals() {
         id: "22222222222".into(),
         title: "Beta Video".into(),
         channel: "Creator".into(),
+        channel_url: None,
         duration: "12:00".into(),
         is_live: false,
         view_count: Some(800),
@@ -869,6 +876,7 @@ fn test_background_downloads_progress_pill_multi_queue_and_quit_guard() {
         id: "11111111111".into(),
         title: "First Background Video".into(),
         channel: "Creator".into(),
+        channel_url: None,
         duration: "10:00".into(),
         is_live: false,
         view_count: Some(500),
@@ -883,6 +891,7 @@ fn test_background_downloads_progress_pill_multi_queue_and_quit_guard() {
         id: "22222222222".into(),
         title: "Second Audio Track".into(),
         channel: "Creator".into(),
+        channel_url: None,
         duration: "4:00".into(),
         is_live: false,
         view_count: Some(900),
@@ -1046,6 +1055,7 @@ fn test_double_click_state_resets_across_filter_and_keypress() {
             id: "11111111111".into(),
             title: "Alpha Video".into(),
             channel: "Creator".into(),
+            channel_url: None,
             duration: "5:00".into(),
             is_live: false,
             view_count: Some(100),
@@ -1060,6 +1070,7 @@ fn test_double_click_state_resets_across_filter_and_keypress() {
             id: "22222222222".into(),
             title: "Lofi Beats".into(),
             channel: "Music".into(),
+            channel_url: None,
             duration: "10:00".into(),
             is_live: false,
             view_count: Some(200),
@@ -1118,6 +1129,7 @@ async fn test_format_prewarm_debounce_cancel_cache_and_inflight_adoption() {
             id: "11111111111".into(),
             title: "First Video".into(),
             channel: "Creator".into(),
+            channel_url: None,
             duration: "5:00".into(),
             is_live: false,
             view_count: Some(100),
@@ -1132,6 +1144,7 @@ async fn test_format_prewarm_debounce_cancel_cache_and_inflight_adoption() {
             id: "22222222222".into(),
             title: "Second Video".into(),
             channel: "Creator".into(),
+            channel_url: None,
             duration: "8:00".into(),
             is_live: false,
             view_count: Some(200),
@@ -1266,6 +1279,7 @@ fn test_handle_message_skips_noop_redraws() {
             id: "11111111111".into(),
             title: "Selected Video".into(),
             channel: "Creator".into(),
+            channel_url: None,
             duration: "5:00".into(),
             is_live: false,
             view_count: Some(100),
@@ -1280,6 +1294,7 @@ fn test_handle_message_skips_noop_redraws() {
             id: "22222222222".into(),
             title: "Offscreen Prefetched Video".into(),
             channel: "Longer Channel Name".into(),
+            channel_url: None,
             duration: "8:00".into(),
             is_live: false,
             view_count: Some(200),
@@ -1327,6 +1342,155 @@ fn test_handle_message_skips_noop_redraws() {
         tried_cookies: None,
     }));
     assert!(app.format_cache.contains_key("11111111111"));
+
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&wh_path);
+    let _ = std::fs::remove_file(&pref_path);
+}
+
+#[tokio::test]
+async fn test_on_tick_ignores_offscreen_thumbs_and_toast_expiry_timer() {
+    let (mut app, tmp) = make_app_with_history(&[]);
+    let wh_path = app.config.watch_history_file.clone();
+    let pref_path = app.config.cookie_pref_file.clone();
+    app.screen = Screen::Browse;
+    app.videos = vec![
+        Video {
+            id: "11111111111".into(),
+            title: "Selected".into(),
+            channel: "Chan".into(),
+            channel_url: Some("https://www.youtube.com/@Chan/videos".into()),
+            duration: "3:00".into(),
+            is_live: false,
+            view_count: Some(10),
+            views_display: "10".into(),
+            age_display: "1d ago".into(),
+            upload_ts: Some(1_700_000_000),
+            thumb_url: None,
+            url: "https://www.youtube.com/watch?v=11111111111".into(),
+            relevance_rank: 0,
+        },
+        Video {
+            id: "22222222222".into(),
+            title: "Offscreen".into(),
+            channel: "Chan".into(),
+            channel_url: Some("https://www.youtube.com/@Chan/videos".into()),
+            duration: "4:00".into(),
+            is_live: false,
+            view_count: Some(20),
+            views_display: "20".into(),
+            age_display: "2d ago".into(),
+            upload_ts: Some(1_700_000_000),
+            thumb_url: None,
+            url: "https://www.youtube.com/watch?v=22222222222".into(),
+            relevance_rank: 1,
+        },
+    ];
+    app.rebuild_filtered(None);
+
+    // Off-screen thumbnail in-flight must NOT cause on_tick() to redraw
+    app.thumbs_in_flight.insert("22222222222".into());
+    assert!(!app.is_selected_thumb_loading());
+    assert!(!app.on_tick());
+
+    // Selected thumbnail in-flight DOES animate spinner
+    app.thumbs_in_flight.insert("11111111111".into());
+    assert!(app.is_selected_thumb_loading());
+    assert!(app.on_tick());
+    app.thumbs_in_flight.clear();
+
+    // One-shot toast expiry helpers
+    assert!(app.next_toast_expiry().is_none());
+    app.toast = Some(Toast {
+        kind: ToastKind::Info,
+        message: "Done".into(),
+        expires_at: Instant::now() - Duration::from_millis(1),
+    });
+    assert!(app.next_toast_expiry().is_some());
+    assert!(app.expire_toast_if_due());
+    assert!(app.toast.is_none());
+
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&wh_path);
+    let _ = std::fs::remove_file(&pref_path);
+}
+
+#[tokio::test]
+async fn test_download_modal_retry_and_ctrl_g_channel_cancel() {
+    let (mut app, tmp) = make_app_with_history(&["rust"]);
+    let wh_path = app.config.watch_history_file.clone();
+    let pref_path = app.config.cookie_pref_file.clone();
+    let video = Video {
+        id: "5C_HPTJg5ek".into(),
+        title: "Rust in 100 Seconds".into(),
+        channel: "Fireship".into(),
+        channel_url: Some("https://www.youtube.com/@Fireship/videos".into()),
+        duration: "2:35".into(),
+        is_live: false,
+        view_count: Some(1_000_000),
+        views_display: "1.0M".into(),
+        age_display: "1 year ago".into(),
+        upload_ts: Some(1_700_000_000),
+        thumb_url: None,
+        url: "https://www.youtube.com/watch?v=5C_HPTJg5ek".into(),
+        relevance_rank: 0,
+    };
+    app.screen = Screen::Browse;
+    app.videos = vec![video.clone()];
+    app.rebuild_filtered(None);
+
+    // Hold all download permits so a retried job queues cleanly without running yt-dlp
+    let _p1 = app.download_sem.clone().acquire_owned().await.unwrap();
+    let _p2 = app.download_sem.clone().acquire_owned().await.unwrap();
+    let _p3 = app.download_sem.clone().acquire_owned().await.unwrap();
+
+    // Completed Ok job must NOT be retried by 'r'
+    app.downloads.push(DownloadJob {
+        id: 1,
+        video: video.clone(),
+        kind: DownloadKind::AudioMp3,
+        used_cookies: None,
+        stage: DownloadStage::Starting,
+        cancelling: false,
+        finished_msg: Some((ToastKind::Ok, "Saved".into())),
+        last_error: None,
+        cancel_tx: None,
+        task: None,
+    });
+    // Failed Err job MUST be retried by 'r' and enter Queued stage
+    app.downloads.push(DownloadJob {
+        id: 2,
+        video: video.clone(),
+        kind: DownloadKind::AudioMp3,
+        used_cookies: None,
+        stage: DownloadStage::Starting,
+        cancelling: false,
+        finished_msg: Some((ToastKind::Err, "Download failed".into())),
+        last_error: Some("ERROR: network timeout".into()),
+        cancel_tx: None,
+        task: None,
+    });
+    app.modal = Some(Modal::Download { selected: 0 });
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(!app.has_active_downloads(), "completed job must not retry");
+
+    app.modal = Some(Modal::Download { selected: 1 });
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert_eq!(app.active_download_count(), 1);
+    assert!(matches!(app.downloads[0].stage, DownloadStage::Queued));
+    app.cancel_active_tasks().await;
+    app.modal = None;
+
+    // Ctrl+G starts channel load without polluting search history; Esc cancels cleanly
+    let hist_before = app.history.entries().to_vec();
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    assert!(app.is_searching);
+    assert_eq!(app.history.entries(), hist_before.as_slice());
+
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.is_searching);
+    assert_eq!(app.screen, Screen::Browse);
+    assert_eq!(app.videos.len(), 1);
 
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&wh_path);

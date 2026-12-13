@@ -146,6 +146,7 @@ yfyt --help                              # View all CLI flags & options
 | `Ctrl+T` *(or click Progress Pill)* | Open Downloads manager |
 | `Ctrl+Y` | Copy video URL to clipboard |
 | `Ctrl+O` | Cycle sort (`Newest` → `Relevance` → `Views`) |
+| `Ctrl+G` | Open selected video's channel |
 | `Ctrl+H` | Open Watch History (`Ctrl+X` delete, `Ctrl+K` clear all) |
 | `Ctrl+S` | Open Search screen |
 | `Ctrl+L` | Load next page *(also auto-loads near bottom)* |
@@ -168,7 +169,7 @@ yfyt --help                              # View all CLI flags & options
 | `Enter` | Confirm *(skips loading straight to `Best (auto)` in picker)* |
 | `0` / `R` | Toggle resume vs. start from `0:00` *(Resolution modal)* |
 | `B` / `Esc` | Send active downloads to background *(Downloads modal)* |
-| `X` / `C` | Cancel active (or remove finished) download / clear finished |
+| `R` / `X` / `C` | Retry failed/cancelled, cancel/remove, or clear finished downloads |
 
 ---
 
