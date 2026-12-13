@@ -1,6 +1,12 @@
 <div align="center">
 
-# ▶ yfyt
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg" />
+    <img src="assets/logo-dark.svg" alt="yfyt" width="210" />
+  </picture>
+</p>
 
 **Minimalist, fast YouTube TUI & CLI written in Rust.**
 
