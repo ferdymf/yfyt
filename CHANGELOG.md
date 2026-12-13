@@ -5,6 +5,15 @@ All notable changes to `yfyt` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-13
+
+### Changed
+- **Single-Syscall Buffered Terminal Rendering**: Wrapped `SafeCrosstermBackend`'s stdout in a 64 KiB `BufWriter`, coalescing an entire frame's ANSI cell updates and DEC 2026 synchronized update sequences into a single `write(2)` syscall per frame.
+- **No-Op Redraw & Idle Wakeup Elimination**: Updated `App::handle_message` to return whether visible UI state changed (skipping redundant terminal redraws on background format pre-warms, off-screen thumbnail prefetch completions, stale search messages, and internal `yt-dlp` error lines) and stopped the 80ms animation timer immediately once the selected video's thumbnail finishes loading (`is_selected_thumb_loading`).
+- **O(1) Watch History & Fast Column Widths**: Added an internal `HashMap` index to `WatchHistory` for `O(1)` badge/resume lookups per frame, cached `filtered_max_channel_width` during list rebuilds, added an empty-filter fast path to `visible_history`, and added printable-ASCII fast paths to `display_width` and `truncate_width`.
+- **Modular Codebase Architecture**: Split `src/app.rs` (~5,196 lines) into `src/app/{mod,search,browse,messages,modals,tests}.rs` and `src/ui.rs` (~3,911 lines) into `src/ui/{mod,bars,search,browse,modals,text,tests}.rs` with zero behavioral changes, speeding up incremental `cargo clippy` checks by ~5×.
+- **Modernized CI/Release Pipeline**: Upgraded GitHub Actions workflows to `actions/checkout@v7`, `actions/upload-artifact@v7`, and `actions/download-artifact@v8` (eliminating Node.js 20 deprecation warnings), added `scripts/extract-changelog.sh` to automatically include the matching `CHANGELOG.md` entry in every new GitHub Release, and added `scripts/update-packaging.sh` to automatically update `Formula/yfyt.rb` and Arch `PKGBUILD`/`.SRCINFO` checksums on `main` for stable tags.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added

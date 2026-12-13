@@ -10,7 +10,7 @@ mod watch_history;
 mod youtube;
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
@@ -604,9 +604,9 @@ fn restore_terminal() {
     let _ = stdout.flush();
 }
 
-fn enter_tui() -> io::Result<Terminal<SafeCrosstermBackend<io::Stdout>>> {
+fn enter_tui() -> io::Result<Terminal<SafeCrosstermBackend<BufWriter<io::Stdout>>>> {
     enable_raw_mode()?;
-    let init = (|| -> io::Result<Terminal<SafeCrosstermBackend<io::Stdout>>> {
+    let init = (|| -> io::Result<Terminal<SafeCrosstermBackend<BufWriter<io::Stdout>>>> {
         let mut stdout = io::stdout();
         execute!(
             stdout,
@@ -614,7 +614,9 @@ fn enter_tui() -> io::Result<Terminal<SafeCrosstermBackend<io::Stdout>>> {
             EnableMouseCapture,
             EnableBracketedPaste
         )?;
-        let backend = SafeCrosstermBackend::new(stdout);
+        // Coalesce an entire frame's cell & synchronized-update escape sequences into a single
+        // lock-free 64 KiB userspace buffer flushed once per frame.
+        let backend = SafeCrosstermBackend::new(BufWriter::with_capacity(64 * 1024, stdout));
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
         Ok(terminal)
@@ -897,7 +899,7 @@ async fn main() {
             || app.is_loading_more
             || app.probe_task.is_some()
             || app.toast.is_some()
-            || !app.thumbs_in_flight.is_empty()
+            || app.is_selected_thumb_loading()
             || app.has_active_downloads()
             || matches!(app.modal, Some(Modal::Resolution { loading: true, .. }));
 
@@ -951,11 +953,15 @@ async fn main() {
                 }
             }
             Some(msg) = app_rx.recv() => {
-                app.handle_message(msg);
+                let mut changed = app.handle_message(msg);
                 while let Ok(more) = app_rx.try_recv() {
-                    app.handle_message(more);
+                    if app.handle_message(more) {
+                        changed = true;
+                    }
                 }
-                needs_redraw = true;
+                if changed {
+                    needs_redraw = true;
+                }
             }
             _ = tick_interval.tick(), if is_animating => {
                 if app.on_tick() {

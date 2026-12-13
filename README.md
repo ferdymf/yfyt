@@ -113,7 +113,7 @@ curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh
 Optional installer flags:
 ```bash
 # Install a specific version:
-curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.5.0
+curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.5.1
 
 # Install system-wide (e.g. /usr/local/bin):
 curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sudo sh -s -- --dir /usr/local/bin
@@ -147,8 +147,8 @@ Download the latest release archive (`linux`/`macos`, `x86_64`/`arm64`) from [**
 
 ```bash
 # Example (Linux x86_64 — adjust os & arch for your platform):
-tar -xzf yfyt-v0.5.0-linux-x86_64.tar.gz
-install -Dm755 yfyt-v0.5.0-linux-x86_64/yfyt ~/.local/bin/yfyt
+tar -xzf yfyt-v0.5.1-linux-x86_64.tar.gz
+install -Dm755 yfyt-v0.5.1-linux-x86_64/yfyt ~/.local/bin/yfyt
 ```
 
 ### Install directly with Cargo
@@ -331,8 +331,8 @@ mpv_args = ["--hwdec=vaapi", "--ao=pipewire"]
 | Module | Responsibility |
 |---|---|
 | [`src/main.rs`](src/main.rs) | CLI entrypoint, async event loop, signal handling (`SIGINT`/`SIGTERM`), terminal & `mpv` handoff |
-| [`src/app.rs`](src/app.rs) | Application state machine, fuzzy filtering (`nucleo`), sorting, history navigation, coalesced thumbnail prefetch |
-| [`src/ui.rs`](src/ui.rs) | Responsive monochrome `ratatui` renderer, horizontal input scrolling, Kitty/Sixel/Halfblock image pane, modals |
+| [`src/app/`](src/app) | Modular state machine (`search`, `browse`, `messages`, `modals`), fuzzy filtering (`nucleo`), sorting, history navigation, thumbnail & format prefetch |
+| [`src/ui/`](src/ui) | Modular monochrome `ratatui` renderer (`bars`, `search`, `browse`, `modals`, `text`), grapheme-safe layout, Kitty/Sixel/Halfblock image pane |
 | [`src/youtube.rs`](src/youtube.rs) | Native HTTP/2 YouTube InnerTube search, direct URL/playlist/channel fetching, `yt-dlp` fallback, `-F` format parser, cancellable downloader |
 | [`src/cache.rs`](src/cache.rs) | Atomic thumbnail disk cache, background size eviction (200 MB cap), stale `.part` cleanup |
 | [`src/history.rs`](src/history.rs) | Deduplicated MRU search history (`0600` atomic writes), prefix autosuggestion |

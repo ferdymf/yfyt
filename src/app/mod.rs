@@ -1,0 +1,903 @@
+mod browse;
+mod messages;
+mod modals;
+mod search;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use image::DynamicImage;
+use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
+use ratatui::layout::{Rect, Size};
+use ratatui_image::picker::Picker;
+use ratatui_image::protocol::StatefulProtocol;
+use ratatui_image::{Resize, ResizeEncodeRender};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::cache::load_or_fetch_thumbnail;
+use crate::clipboard::copy_to_clipboard;
+use crate::config::{AppConfig, LaunchMode};
+use crate::cookies::{
+    CookieSource, DetectedBrowser, clear_saved_cookie_source, detect_system_browsers,
+    is_auth_required_error, is_cookie_read_error, load_saved_cookie_source, save_cookie_source,
+    summarize_auth_error, summarize_cookie_read_error,
+};
+use crate::history::SearchHistory;
+use crate::models::{
+    DownloadStage, FormatOption, SortMode, Video, format_duration_secs, sanitize_text,
+};
+use crate::ui::RenderAreas;
+use crate::watch_history::{MIN_RESUME_SECS, WatchHistory};
+use crate::youtube::{
+    DownloadEvent, DownloadKind, FormatFetchResult, YouTubeTarget, fetch_browse_innertube_page,
+    fetch_channel_innertube_page, fetch_formats, fetch_playlist_innertube_page,
+    fetch_playlist_or_channel_ytdlp, fetch_single_video, parse_youtube_input, probe_auth_required,
+    run_download, search_innertube_page, search_ytdlp,
+};
+
+pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const DOUBLE_CLICK_MS: u64 = 400;
+const FORMAT_PREWARM_DEBOUNCE_MS: u64 = 350;
+const MAX_FORMAT_CACHE_ENTRIES: usize = 128;
+
+#[derive(Debug)]
+pub struct InFlightFormatPrewarm {
+    pub req_id: u64,
+    pub video_id: String,
+    pub cookie_source: Option<CookieSource>,
+    pub task: JoinHandle<()>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Search,
+    Browse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowseSource {
+    Search(String),
+    DirectVideo(String),
+    Playlist(String),
+    Channel(String),
+    WatchHistory,
+}
+
+#[derive(Debug, Clone)]
+pub enum Continuation {
+    Search {
+        query: String,
+        token: String,
+    },
+    Browse {
+        token: String,
+        default_channel: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionPurpose {
+    Play,
+    Download,
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingCookieAction {
+    Resolution {
+        video: Video,
+        purpose: ResolutionPurpose,
+    },
+    Play {
+        req: PlaybackRequest,
+    },
+    Download {
+        video: Video,
+        kind: DownloadKind,
+    },
+}
+
+#[derive(Debug)]
+pub struct DownloadJob {
+    pub id: u64,
+    pub video: Video,
+    pub kind: DownloadKind,
+    pub used_cookies: Option<CookieSource>,
+    pub stage: DownloadStage,
+    pub cancelling: bool,
+    pub finished_msg: Option<(ToastKind, String)>,
+    pub last_error: Option<String>,
+    pub cancel_tx: Option<oneshot::Sender<()>>,
+    pub task: Option<JoinHandle<()>>,
+}
+
+impl DownloadJob {
+    pub fn is_active(&self) -> bool {
+        self.finished_msg.is_none()
+    }
+
+    pub fn is_failed(&self) -> bool {
+        matches!(self.finished_msg, Some((ToastKind::Err, _)))
+    }
+
+    pub fn short_kind_label(&self) -> &str {
+        match &self.kind {
+            DownloadKind::AudioMp3 => "MP3",
+            DownloadKind::Video { label, .. } => label.split("  ·").next().unwrap_or(label),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Modal {
+    Resolution {
+        req_id: u64,
+        video: Video,
+        purpose: ResolutionPurpose,
+        loading: bool,
+        loading_msg: String,
+        used_cookies: Option<CookieSource>,
+        resume_secs: Option<f64>,
+        resume_enabled: bool,
+        from_url_timestamp: bool,
+        options: Vec<FormatOption>,
+        selected: usize,
+        task: Option<JoinHandle<()>>,
+    },
+    Download {
+        selected: usize,
+    },
+    CookieConsent {
+        action: PendingCookieAction,
+        reason: String,
+        error_note: Option<String>,
+        browsers: Vec<DetectedBrowser>,
+        selected: usize,
+        has_saved_pref: bool,
+    },
+    ConfirmClearHistory {
+        count: usize,
+    },
+    ConfirmClearWatchHistory {
+        count: usize,
+    },
+    ConfirmQuitDownloads {
+        active_count: usize,
+    },
+    Help {
+        scroll: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Ok,
+    Warn,
+    Err,
+}
+
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub kind: ToastKind,
+    pub message: String,
+    pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct FilteredEntry {
+    pub video_idx: usize,
+    /// Character indices in `video.title` that matched the fuzzy filter.
+    pub title_match_indices: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaybackRequest {
+    pub video: Video,
+    pub audio_only: bool,
+    pub format: Option<String>,
+    pub format_label: Option<String>,
+    pub cookie_source: Option<CookieSource>,
+    pub start_secs: Option<f64>,
+    pub from_url_timestamp: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlaybackOutcome {
+    pub exit_code: Option<i32>,
+    pub position_secs: Option<f64>,
+    pub duration_secs: Option<f64>,
+    pub eof: bool,
+    pub played: bool,
+}
+
+pub enum AppMessage {
+    SearchPageLoaded {
+        search_id: u64,
+        query: Option<String>,
+        videos: Vec<Video>,
+        continuation: Option<Continuation>,
+        is_first_page: bool,
+        more_auto_pages: bool,
+    },
+    DirectVideoLoaded {
+        search_id: u64,
+        video: Box<Video>,
+        start_secs: Option<u64>,
+    },
+    PlaylistLoaded {
+        search_id: u64,
+        source: BrowseSource,
+        videos: Vec<Video>,
+        continuation: Option<Continuation>,
+        focus_video_id: Option<String>,
+        start_secs: Option<u64>,
+    },
+    SearchFailed {
+        search_id: u64,
+        error: String,
+    },
+    SearchAutoDone {
+        search_id: u64,
+    },
+    LoadMoreEnded {
+        search_id: u64,
+        exhausted: bool,
+        error: Option<String>,
+        manual: bool,
+    },
+    ThumbnailReady {
+        video_id: String,
+        image: Option<Arc<DynamicImage>>,
+        protocol: Box<StatefulProtocol>,
+    },
+    ThumbnailFailed {
+        video_id: String,
+    },
+    FormatsLoaded {
+        req_id: u64,
+        video_id: String,
+        result: FormatFetchResult,
+        tried_cookies: Option<CookieSource>,
+    },
+    PlaybackAuthProbe {
+        req: Box<PlaybackRequest>,
+        reason: Option<String>,
+    },
+    Download {
+        download_id: u64,
+        event: DownloadEvent,
+    },
+    ClipboardDone(Result<&'static str, String>),
+}
+
+pub struct App {
+    pub config: AppConfig,
+    pub http_client: reqwest::Client,
+    pub picker: Arc<Picker>,
+    pub tx: mpsc::UnboundedSender<AppMessage>,
+
+    pub screen: Screen,
+    pub modal: Option<Modal>,
+    pub should_quit: bool,
+    pub pending_playback: Option<PlaybackRequest>,
+
+    // Search screen state
+    pub history: SearchHistory,
+    pub watch_history: WatchHistory,
+    pub search_input: String,
+    pub search_cursor: usize, // char index
+    pub hist_idx: Option<usize>,
+    pub hist_scroll_offset: usize,
+    pub hist_viewport_height: usize,
+    pub saved_draft: String,
+    pub is_searching: bool,
+    pub loading_label: String,
+    pub search_error: Option<String>,
+
+    // Browse state
+    pub browse_source: BrowseSource,
+    pub active_query: String,
+    pub search_id: u64,
+    pub download_id: u64,
+    pub format_req_id: u64,
+    pub search_task: Option<JoinHandle<()>>,
+    pub load_more_task: Option<JoinHandle<()>>,
+    pub is_loading_more: bool,
+    pub continuation: Option<Continuation>,
+    pub videos: Vec<Video>,
+    pub sort_mode: SortMode,
+    pub filter_input: String,
+    pub filtered: Vec<FilteredEntry>,
+    pub filtered_max_channel_width: usize,
+    pub selected: usize,
+    pub scroll_offset: usize,
+    pub list_viewport_height: usize,
+    pub preview_thumb_size: Size,
+    pub help_max_scroll: usize,
+    pub url_start_override: Option<(String, u64)>,
+    matcher: Matcher,
+
+    // Mouse double-click tracking
+    last_browse_click: Option<(usize, Instant)>,
+    last_history_click: Option<(usize, Instant)>,
+
+    // Caches
+    pub decoded_images: HashMap<String, Arc<DynamicImage>>,
+    pub thumb_protocols: HashMap<String, StatefulProtocol>,
+    pub thumbs_in_flight: HashSet<String>,
+    pub thumbs_failed: HashSet<String>,
+    pub thumbs_dirty: bool,
+    thumb_sem: Arc<Semaphore>,
+    pub format_cache: HashMap<String, Vec<FormatOption>>,
+    pub format_prewarm_deadline: Option<(String, Instant)>,
+    pub format_prewarm_in_flight: Option<InFlightFormatPrewarm>,
+    pub format_prewarm_attempted: HashSet<String>,
+
+    // On-demand browser cookie state (for age-restricted / sign-in-required videos)
+    pub saved_cookie_source: Option<CookieSource>,
+    pub session_cookie_source: Option<CookieSource>,
+    pub auth_required_videos: HashSet<String>,
+    pub probe_task: Option<JoinHandle<()>>,
+
+    // Background downloads manager (newest job first)
+    pub downloads: Vec<DownloadJob>,
+    pub downloads_unseen_done: bool,
+
+    // UI polish
+    pub spinner_tick: usize,
+    pub toast: Option<Toast>,
+    /// Suppresses leaked key-repeat events right after a modal closes or screen switches.
+    ignore_repeat_code: Option<KeyCode>,
+}
+
+impl App {
+    pub fn new(
+        config: AppConfig,
+        http_client: reqwest::Client,
+        picker: Picker,
+        tx: mpsc::UnboundedSender<AppMessage>,
+    ) -> Self {
+        let history = SearchHistory::load(config.history_file.clone());
+        let watch_history = WatchHistory::load(config.watch_history_file.clone());
+        let saved_cookie_source = if config.cookies_disabled {
+            None
+        } else {
+            load_saved_cookie_source(&config.cookie_pref_file)
+        };
+        let initial_toast = if config.warnings.is_empty() {
+            None
+        } else {
+            Some(Toast {
+                kind: ToastKind::Warn,
+                message: config.warnings.join(" · "),
+                expires_at: Instant::now() + Duration::from_secs(5),
+            })
+        };
+
+        let default_sort = config.default_sort;
+        let mut app = Self {
+            config,
+            http_client,
+            picker: Arc::new(picker),
+            tx,
+            screen: Screen::Search,
+            modal: None,
+            should_quit: false,
+            pending_playback: None,
+            history,
+            watch_history,
+            search_input: String::new(),
+            search_cursor: 0,
+            hist_idx: None,
+            hist_scroll_offset: 0,
+            hist_viewport_height: 12,
+            saved_draft: String::new(),
+            is_searching: false,
+            loading_label: String::new(),
+            search_error: None,
+            browse_source: BrowseSource::Search(String::new()),
+            active_query: String::new(),
+            search_id: 0,
+            download_id: 0,
+            format_req_id: 0,
+            search_task: None,
+            load_more_task: None,
+            is_loading_more: false,
+            continuation: None,
+            videos: Vec::new(),
+            sort_mode: default_sort,
+            filter_input: String::new(),
+            filtered: Vec::new(),
+            filtered_max_channel_width: 0,
+            selected: 0,
+            scroll_offset: 0,
+            list_viewport_height: 20,
+            preview_thumb_size: Size::new(40, 18),
+            help_max_scroll: 0,
+            url_start_override: None,
+            matcher: Matcher::new(NucleoConfig::DEFAULT),
+            last_browse_click: None,
+            last_history_click: None,
+            decoded_images: HashMap::new(),
+            thumb_protocols: HashMap::new(),
+            thumbs_in_flight: HashSet::new(),
+            thumbs_failed: HashSet::new(),
+            thumbs_dirty: false,
+            thumb_sem: Arc::new(Semaphore::new(6)),
+            format_cache: HashMap::new(),
+            format_prewarm_deadline: None,
+            format_prewarm_in_flight: None,
+            format_prewarm_attempted: HashSet::new(),
+            saved_cookie_source,
+            session_cookie_source: None,
+            auth_required_videos: HashSet::new(),
+            probe_task: None,
+            downloads: Vec::new(),
+            downloads_unseen_done: false,
+            spinner_tick: 0,
+            toast: initial_toast,
+            ignore_repeat_code: None,
+        };
+
+        if let Some(q) = app.config.initial_query.clone() {
+            app.search_input = q.clone();
+            app.search_cursor = q.chars().count();
+            app.start_search(q);
+        } else if app.config.start_in_history {
+            app.open_watch_history();
+        }
+
+        app
+    }
+
+    pub fn spinner_char(&self) -> &'static str {
+        SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()]
+    }
+
+    pub fn has_active_downloads(&self) -> bool {
+        self.downloads.iter().any(DownloadJob::is_active)
+    }
+
+    pub fn active_download_count(&self) -> usize {
+        self.downloads.iter().filter(|j| j.is_active()).count()
+    }
+
+    pub fn open_downloads_modal(&mut self) {
+        if self.downloads.is_empty() {
+            self.set_toast(
+                ToastKind::Info,
+                "No downloads yet — press Ctrl+D or Ctrl+A on a video.",
+                2,
+            );
+            return;
+        }
+        self.downloads_unseen_done = false;
+        self.modal = Some(Modal::Download { selected: 0 });
+    }
+
+    pub(super) fn request_quit(&mut self) {
+        let active_count = self.active_download_count();
+        if active_count > 0 {
+            self.modal = Some(Modal::ConfirmQuitDownloads { active_count });
+        } else {
+            self.should_quit = true;
+        }
+    }
+
+    pub fn on_tick(&mut self) -> bool {
+        let mut changed = false;
+        if self.is_searching
+            || self.is_loading_more
+            || self.probe_task.is_some()
+            || !self.thumbs_in_flight.is_empty()
+            || self.has_active_downloads()
+            || matches!(self.modal, Some(Modal::Resolution { loading: true, .. }))
+        {
+            self.spinner_tick = self.spinner_tick.wrapping_add(1);
+            changed = true;
+        }
+        if let Some(toast) = &self.toast
+            && Instant::now() >= toast.expires_at
+        {
+            self.toast = None;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn effective_smart_cookie(&self) -> Option<CookieSource> {
+        if self.config.cookies_disabled {
+            return None;
+        }
+        // In-session browser selection takes precedence over a broken explicit CLI/config browser
+        self.session_cookie_source
+            .clone()
+            .or_else(|| self.config.explicit_cookies.clone())
+            .or_else(|| self.saved_cookie_source.clone())
+    }
+
+    pub fn cookie_for_video(&self, video_id: &str) -> Option<CookieSource> {
+        if self.config.cookies_disabled {
+            return None;
+        }
+        if self.config.explicit_cookies.is_some() {
+            return self
+                .session_cookie_source
+                .clone()
+                .or_else(|| self.config.explicit_cookies.clone());
+        }
+        if self.auth_required_videos.contains(video_id) {
+            return self
+                .session_cookie_source
+                .clone()
+                .or_else(|| self.saved_cookie_source.clone());
+        }
+        None
+    }
+
+    /// Resolve start position (in seconds) for a video playback.
+    /// Priority: explicit URL `&t=` timestamp > saved Watch History resume position (if enabled).
+    /// Returns `(start_secs, from_url_timestamp)`.
+    pub fn resolve_start_secs(
+        &mut self,
+        video: &Video,
+        consume_override: bool,
+    ) -> (Option<f64>, bool) {
+        if video.is_live {
+            if consume_override
+                && self
+                    .url_start_override
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &video.id)
+            {
+                self.url_start_override = None;
+            }
+            return (None, false);
+        }
+        if let Some((ref id, secs)) = self.url_start_override
+            && id == &video.id
+        {
+            if consume_override {
+                self.url_start_override = None;
+            }
+            return (Some(secs as f64), true);
+        }
+        if self.config.resume {
+            return (self.watch_history.resume_position(&video.id), false);
+        }
+        (None, false)
+    }
+
+    pub fn open_watch_history(&mut self) {
+        if self.watch_history.is_empty() {
+            self.set_toast(
+                ToastKind::Info,
+                "Watch history is empty — play a video first.",
+                3,
+            );
+            return;
+        }
+
+        if let Some(handle) = self.search_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.load_more_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.probe_task.take() {
+            handle.abort();
+        }
+        self.abort_format_prewarm();
+        // Invalidate any in-flight search/pagination messages already queued in `app_rx`
+        self.search_id = self.search_id.wrapping_add(1);
+        self.is_searching = false;
+        self.is_loading_more = false;
+        self.continuation = None;
+        self.search_error = None;
+        self.url_start_override = None;
+
+        self.browse_source = BrowseSource::WatchHistory;
+        self.active_query = "Watch History".to_string();
+        self.sort_mode = SortMode::Relevance; // Preserves MRU watch order
+        self.filter_input.clear();
+        self.hist_idx = None;
+        self.hist_scroll_offset = 0;
+        self.saved_draft.clear();
+        self.videos = self.watch_history.to_videos();
+        self.selected = 0;
+        self.scroll_offset = 0;
+        self.screen = Screen::Browse;
+        self.rebuild_filtered(None);
+        self.thumbs_dirty = true;
+    }
+
+    pub(super) fn delete_selected_watch_history(&mut self) {
+        if self.browse_source != BrowseSource::WatchHistory {
+            return;
+        }
+        let Some(video) = self.selected_video().cloned() else {
+            return;
+        };
+        let prev_sel = self.selected;
+        if self.watch_history.remove(&video.id) {
+            self.videos = self.watch_history.to_videos();
+            if self.videos.is_empty() {
+                self.filtered.clear();
+                self.filtered_max_channel_width = 0;
+                self.selected = 0;
+                self.scroll_offset = 0;
+                self.browse_source = BrowseSource::Search(String::new());
+                self.open_search_screen();
+                self.set_toast(ToastKind::Ok, "Removed last watch history entry.", 2);
+            } else {
+                self.rebuild_filtered(None);
+                self.selected = prev_sel.min(self.filtered.len().saturating_sub(1));
+                self.adjust_scroll();
+                self.thumbs_dirty = true;
+                self.set_toast(
+                    ToastKind::Ok,
+                    format!("Removed \"{}\" from watch history.", video.title),
+                    2,
+                );
+            }
+        }
+    }
+
+    /// Called right after `mpv` exits. Records Watch History & resume progress whenever playback
+    /// actually occurred, probes for YouTube age-restriction / sign-in requirements on exit code 2,
+    /// and surfaces unexpected mpv exit failures cleanly as a toast.
+    pub fn on_mpv_exit(&mut self, req: PlaybackRequest, outcome: PlaybackOutcome) {
+        if outcome.played || outcome.eof {
+            self.watch_history.record_playback(
+                &req.video,
+                outcome.position_secs,
+                outcome.duration_secs,
+                outcome.eof,
+            );
+            if self.browse_source == BrowseSource::WatchHistory {
+                self.videos = self.watch_history.to_videos();
+                self.rebuild_filtered(Some(&req.video.id));
+                self.thumbs_dirty = true;
+            }
+            if outcome.position_secs.is_some_and(|p| p >= MIN_RESUME_SECS)
+                && let Some(pos) = self.watch_history.resume_position(&req.video.id)
+            {
+                self.set_toast(
+                    ToastKind::Info,
+                    format!("Saved progress at {}", format_duration_secs(pos)),
+                    2,
+                );
+            } else if outcome.eof && !req.video.is_live {
+                self.set_toast(ToastKind::Ok, "Marked as watched.", 2);
+            }
+        }
+
+        if outcome.played {
+            return;
+        }
+
+        match outcome.exit_code {
+            Some(0) => {}
+            Some(2) => {
+                if let Some(tried) = req.cookie_source.clone() {
+                    if self.config.cookies_disabled {
+                        self.set_toast(
+                            ToastKind::Warn,
+                            "Playback failed (mpv exit 2; --no-cookies is active).",
+                            4,
+                        );
+                    } else {
+                        let note = format!(
+                            "{} cookies failed (mpv exit 2). Pick another browser or press X to forget.",
+                            tried.display_label()
+                        );
+                        self.open_cookie_consent_modal(
+                            PendingCookieAction::Play { req },
+                            "Playback failed with the selected browser cookies.".to_string(),
+                            Some(note),
+                        );
+                    }
+                    return;
+                }
+                if self.config.cookies_disabled {
+                    self.set_toast(
+                        ToastKind::Err,
+                        "Playback failed (mpv exit 2; --no-cookies is active).",
+                        4,
+                    );
+                    return;
+                }
+                if let Some(h) = self.probe_task.take() {
+                    h.abort();
+                }
+                self.set_toast(
+                    ToastKind::Info,
+                    "Playback failed — checking if video requires sign-in...",
+                    4,
+                );
+                let url = req.video.url.clone();
+                let js_args = self.config.ytdlp_js_args.clone();
+                let tx = self.tx.clone();
+                self.probe_task = Some(tokio::spawn(async move {
+                    let reason = probe_auth_required(&url, &js_args).await;
+                    let _ = tx.send(AppMessage::PlaybackAuthProbe {
+                        req: Box::new(req),
+                        reason,
+                    });
+                }));
+            }
+            Some(code) => {
+                self.set_toast(
+                    ToastKind::Err,
+                    format!("Playback failed (mpv exit {code}) — check mpv_args or connection."),
+                    4,
+                );
+            }
+            None => {
+                self.set_toast(
+                    ToastKind::Err,
+                    "Failed to start mpv — verify that mpv is installed and executable.",
+                    4,
+                );
+            }
+        }
+    }
+
+    pub(super) fn open_cookie_consent_modal(
+        &mut self,
+        action: PendingCookieAction,
+        reason: String,
+        error_note: Option<String>,
+    ) {
+        let browsers = detect_system_browsers();
+        let selected = self
+            .effective_smart_cookie()
+            .and_then(|cur| match cur {
+                CookieSource::Browser { spec, .. } => browsers.iter().position(|b| b.spec == spec),
+                CookieSource::File(_) => None,
+            })
+            .unwrap_or(0);
+        self.modal = Some(Modal::CookieConsent {
+            action,
+            reason,
+            error_note,
+            browsers,
+            selected,
+            has_saved_pref: self.saved_cookie_source.is_some(),
+        });
+    }
+
+    pub fn set_toast(&mut self, kind: ToastKind, msg: impl Into<String>, secs: u64) {
+        self.toast = Some(Toast {
+            kind,
+            message: msg.into(),
+            expires_at: Instant::now() + Duration::from_secs(secs),
+        });
+    }
+
+    pub fn selected_video(&self) -> Option<&Video> {
+        let entry = self.filtered.get(self.selected)?;
+        self.videos.get(entry.video_idx)
+    }
+
+    pub fn is_selected_thumb_loading(&self) -> bool {
+        self.selected_video()
+            .is_some_and(|v| self.thumbs_in_flight.contains(&v.id))
+    }
+
+    pub fn current_thumbnail_protocol_mut(&mut self) -> Option<&mut StatefulProtocol> {
+        let id = self.selected_video()?.id.clone();
+        self.thumb_protocols.get_mut(&id)
+    }
+
+    /// Called after returning from `mpv`: Kitty's graphics memory was cleared via `a=d,d=A`,
+    /// so we rebuild `StatefulProtocol`s cleanly from our in-RAM `DynamicImage` cache.
+    pub fn reset_protocols_after_mpv(&mut self) {
+        self.thumb_protocols.clear();
+        self.thumbs_dirty = true;
+        self.flush_thumbnail_prefetch();
+    }
+
+    pub(super) fn reset_browse_session_cache(&mut self) {
+        self.abort_format_prewarm();
+        self.format_prewarm_attempted.clear();
+        self.filter_input.clear();
+        self.url_start_override = None;
+        self.last_browse_click = None;
+        self.decoded_images.clear();
+        self.thumb_protocols.clear();
+        self.thumbs_in_flight.clear();
+        self.thumbs_failed.clear();
+        self.thumbs_dirty = false;
+    }
+
+    pub async fn cancel_active_tasks(&mut self) {
+        if let Some(h) = self.search_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.load_more_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.probe_task.take() {
+            h.abort();
+        }
+        self.abort_format_prewarm();
+        if let Some(Modal::Resolution { task, .. }) = &mut self.modal
+            && let Some(h) = task.take()
+        {
+            h.abort();
+        }
+
+        // Cleanly terminate ALL active background downloads and wait for partial staging dir cleanup
+        let mut handles: Vec<JoinHandle<()>> = Vec::new();
+        for job in &mut self.downloads {
+            if let Some(tx) = job.cancel_tx.take() {
+                job.cancelling = true;
+                let _ = tx.send(());
+            }
+            if let Some(h) = job.task.take() {
+                handles.push(h);
+            }
+        }
+        if !handles.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), async move {
+                for h in handles {
+                    let _ = h.await;
+                }
+            })
+            .await;
+        }
+    }
+}
+
+pub(super) fn same_download_kind(a: &DownloadKind, b: &DownloadKind) -> bool {
+    match (a, b) {
+        (DownloadKind::AudioMp3, DownloadKind::AudioMp3) => true,
+        (DownloadKind::Video { format: fa, .. }, DownloadKind::Video { format: fb, .. }) => {
+            fa == fb
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.x + rect.width
+        && row >= rect.y
+        && row < rect.y + rect.height
+}
+
+pub(super) fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+pub(super) fn delete_prev_word(buf: &mut String, cursor: &mut usize) {
+    if *cursor == 0 {
+        return;
+    }
+    let chars: Vec<char> = buf.chars().collect();
+    let mut new_cur = *cursor;
+    while new_cur > 0 && chars[new_cur - 1].is_whitespace() {
+        new_cur -= 1;
+    }
+    while new_cur > 0 && !chars[new_cur - 1].is_whitespace() {
+        new_cur -= 1;
+    }
+    let start = char_to_byte_idx(buf, new_cur);
+    let end = char_to_byte_idx(buf, *cursor);
+    buf.replace_range(start..end, "");
+    *cursor = new_cur;
+}

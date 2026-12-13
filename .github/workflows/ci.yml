@@ -18,7 +18,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -41,12 +41,14 @@ jobs:
       - name: Validate installer & packaging scripts
         run: |
           sh -n install.sh
+          sh -n scripts/extract-changelog.sh
+          sh -n scripts/update-packaging.sh
           bash -n packaging/aur/PKGBUILD
           pkgver_pkgbuild=$(awk -F= '/^pkgver=/ {print $2}' packaging/aur/PKGBUILD)
           pkgver_srcinfo=$(awk -F' = ' '/^[[:space:]]*pkgver = / {print $2}' packaging/aur/.SRCINFO)
           test -n "$pkgver_pkgbuild" && test "$pkgver_pkgbuild" = "$pkgver_srcinfo"
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -s sh install.sh
+            shellcheck -s sh install.sh scripts/extract-changelog.sh scripts/update-packaging.sh
           fi
           if command -v ruby >/dev/null 2>&1; then
             ruby -c Formula/yfyt.rb

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -153,6 +153,7 @@ pub enum WatchStatus {
 pub struct WatchHistory {
     path: PathBuf,
     entries: Vec<WatchEntry>,
+    index: HashMap<String, usize>,
 }
 
 impl WatchHistory {
@@ -201,7 +202,28 @@ impl WatchHistory {
                 Err(_) => Vec::new(),
             },
         );
-        Self { path, entries }
+        let index = Self::build_index(&entries);
+        Self {
+            path,
+            entries,
+            index,
+        }
+    }
+
+    fn build_index(entries: &[WatchEntry]) -> HashMap<String, usize> {
+        let mut map = HashMap::with_capacity(entries.len());
+        for (i, e) in entries.iter().enumerate() {
+            map.insert(e.id.clone(), i);
+        }
+        map
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        self.index.reserve(self.entries.len());
+        for (i, e) in self.entries.iter().enumerate() {
+            self.index.insert(e.id.clone(), i);
+        }
     }
 
     pub fn entries(&self) -> &[WatchEntry] {
@@ -213,7 +235,9 @@ impl WatchHistory {
     }
 
     pub fn get(&self, video_id: &str) -> Option<&WatchEntry> {
-        self.entries.iter().find(|e| e.id == video_id)
+        self.index
+            .get(video_id)
+            .and_then(|&idx| self.entries.get(idx))
     }
 
     pub fn resume_position(&self, video_id: &str) -> Option<f64> {
@@ -244,7 +268,7 @@ impl WatchHistory {
             return;
         }
 
-        let prev = self.entries.iter().find(|e| e.id == video.id).cloned();
+        let prev = self.get(&video.id).cloned();
 
         let clean_pos = position_secs
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -341,6 +365,7 @@ impl WatchHistory {
         if self.entries.len() > WATCH_HISTORY_MAX {
             self.entries.truncate(WATCH_HISTORY_MAX);
         }
+        self.rebuild_index();
         let _ = self.save_atomic();
     }
 
@@ -348,6 +373,7 @@ impl WatchHistory {
         let before = self.entries.len();
         self.entries.retain(|e| e.id != video_id);
         if self.entries.len() != before {
+            self.rebuild_index();
             let _ = self.save_atomic();
             true
         } else {
@@ -359,6 +385,7 @@ impl WatchHistory {
         let count = self.entries.len();
         if count > 0 {
             self.entries.clear();
+            self.index.clear();
             let _ = self.save_atomic();
         }
         count

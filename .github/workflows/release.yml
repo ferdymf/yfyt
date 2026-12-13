@@ -33,7 +33,7 @@ jobs:
             os: macos-15-intel
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -66,7 +66,7 @@ jobs:
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
 
       - name: Upload archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: yfyt-${{ matrix.asset }}
           path: dist/yfyt-*.tar.gz
@@ -76,10 +76,10 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download all release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -96,7 +96,15 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           NOTES_FILE="$(mktemp)"
-          cat > "$NOTES_FILE" <<EOF
+          CHANGELOG_SECTION="$(sh ./scripts/extract-changelog.sh "$TAG" CHANGELOG.md || true)"
+          if [ -n "$CHANGELOG_SECTION" ]; then
+            {
+              printf '## Changelog\n\n'
+              printf '%s\n\n' "$CHANGELOG_SECTION"
+              printf -- '---\n\n'
+            } > "$NOTES_FILE"
+          fi
+          cat >> "$NOTES_FILE" <<EOF
           ## Quick Install (Linux & macOS)
 
           \`\`\`bash
@@ -122,3 +130,27 @@ jobs:
             --title "yfyt ${TAG}" \
             --notes "$(cat "$NOTES_FILE")" \
             --generate-notes
+
+      - name: Update Homebrew Formula & AUR PKGBUILD on main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          case "$TAG" in
+            v*[!0-9.]*)
+              echo "Pre-release tag ($TAG); skipping main Formula/PKGBUILD bump."
+              exit 0
+              ;;
+          esac
+          git fetch origin main
+          git checkout -B main origin/main
+          sh ./scripts/update-packaging.sh "$TAG" dist/SHA256SUMS.txt
+          if git diff --quiet Formula/yfyt.rb packaging/aur/PKGBUILD packaging/aur/.SRCINFO; then
+            echo "Packaging manifests already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/yfyt.rb packaging/aur/PKGBUILD packaging/aur/.SRCINFO
+          git commit -m "chore(packaging): update Formula and PKGBUILD to ${TAG}"
+          git push origin HEAD:main

@@ -1,0 +1,798 @@
+use super::*;
+
+impl App {
+    /// Returns the history list currently visible on the Search screen.
+    /// When navigating history with ↓/↑ (`hist_idx.is_some()`), stays filtered by `saved_draft`
+    /// so the list doesn't collapse while stepping through items.
+    pub fn visible_history(&self) -> Vec<String> {
+        let filter_src = if self.hist_idx.is_some() {
+            self.saved_draft.as_str()
+        } else {
+            self.search_input.as_str()
+        };
+        let trimmed = filter_src.trim();
+        if trimmed.is_empty() {
+            return self.history.entries().to_vec();
+        }
+        let filter_lower = trimmed.to_lowercase();
+        self.history
+            .entries()
+            .iter()
+            .filter(|e| e.to_lowercase().contains(&filter_lower))
+            .cloned()
+            .collect()
+    }
+
+    pub fn adjust_history_scroll(&mut self, total: usize) {
+        let vh = self.hist_viewport_height.max(1);
+        if let Some(sel) = self.hist_idx {
+            if sel < self.hist_scroll_offset {
+                self.hist_scroll_offset = sel;
+            } else if sel >= self.hist_scroll_offset + vh {
+                self.hist_scroll_offset = sel + 1 - vh;
+            }
+        }
+        if total <= vh {
+            self.hist_scroll_offset = 0;
+        } else {
+            let max_scroll = total - vh;
+            self.hist_scroll_offset = self.hist_scroll_offset.min(max_scroll);
+        }
+    }
+
+    pub fn ghost_suggestion(&self) -> Option<(String, String)> {
+        if self.hist_idx.is_some() {
+            return None;
+        }
+        let char_len = self.search_input.chars().count();
+        if self.search_cursor != char_len || self.search_input.is_empty() {
+            return None;
+        }
+        self.history.suggest(&self.search_input)
+    }
+
+    pub fn start_search(&mut self, query: String) {
+        let trimmed = query.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        if let Some(handle) = self.search_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.load_more_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.probe_task.take() {
+            handle.abort();
+        }
+        self.abort_format_prewarm();
+
+        self.history.add(&trimmed);
+        self.search_id = self.search_id.wrapping_add(1);
+        let sid = self.search_id;
+
+        self.is_searching = true;
+        self.is_loading_more = false;
+        self.search_error = None;
+        self.hist_idx = None;
+        self.hist_scroll_offset = 0;
+        self.saved_draft.clear();
+
+        let client = self.http_client.clone();
+        let tx = self.tx.clone();
+        let force_ytdlp = self.config.force_ytdlp_search;
+        let js_args = self.config.ytdlp_js_args.clone();
+        // Keep public URL/playlist/channel fetches cookie-free unless cookies were explicitly configured
+        let explicit_cookies = self.config.explicit_cookies.clone();
+
+        if let Some(target) = parse_youtube_input(&trimmed) {
+            match target {
+                YouTubeTarget::Video {
+                    video_id,
+                    start_secs,
+                } => {
+                    self.loading_label = "Loading video...".to_string();
+                    self.search_task = Some(tokio::spawn(async move {
+                        match fetch_single_video(
+                            &client,
+                            &video_id,
+                            force_ytdlp,
+                            &js_args,
+                            explicit_cookies.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(video) => {
+                                let _ = tx.send(AppMessage::DirectVideoLoaded {
+                                    search_id: sid,
+                                    video: Box::new(video),
+                                    start_secs,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppMessage::SearchFailed {
+                                    search_id: sid,
+                                    error: err,
+                                });
+                            }
+                        }
+                    }));
+                    return;
+                }
+                YouTubeTarget::Playlist {
+                    list_id,
+                    focus_video_id,
+                    start_secs,
+                } => {
+                    self.loading_label = "Loading playlist...".to_string();
+                    let playlist_url = format!("https://www.youtube.com/playlist?list={list_id}");
+                    self.search_task = Some(tokio::spawn(async move {
+                        if !force_ytdlp
+                            && let Ok(page) =
+                                fetch_playlist_innertube_page(&client, Some(&list_id), None, 0)
+                                    .await
+                            && !page.videos.is_empty()
+                        {
+                            let title = page.title.unwrap_or_else(|| list_id.clone());
+                            let cont = page.continuation.map(|token| Continuation::Browse {
+                                token,
+                                default_channel: None,
+                            });
+                            let _ = tx.send(AppMessage::PlaylistLoaded {
+                                search_id: sid,
+                                source: BrowseSource::Playlist(title),
+                                videos: page.videos,
+                                continuation: cont,
+                                focus_video_id,
+                                start_secs,
+                            });
+                            return;
+                        }
+
+                        match fetch_playlist_or_channel_ytdlp(
+                            &playlist_url,
+                            &js_args,
+                            explicit_cookies.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok((title, videos)) if !videos.is_empty() => {
+                                let _ = tx.send(AppMessage::PlaylistLoaded {
+                                    search_id: sid,
+                                    source: BrowseSource::Playlist(
+                                        title.unwrap_or_else(|| list_id.clone()),
+                                    ),
+                                    videos,
+                                    continuation: None,
+                                    focus_video_id,
+                                    start_secs,
+                                });
+                            }
+                            Ok(_) => {
+                                let _ = tx.send(AppMessage::SearchFailed {
+                                    search_id: sid,
+                                    error: "Playlist is empty or private.".into(),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppMessage::SearchFailed {
+                                    search_id: sid,
+                                    error: err,
+                                });
+                            }
+                        }
+                    }));
+                    return;
+                }
+                YouTubeTarget::Channel { url, label } => {
+                    self.loading_label = format!("Loading channel {label}...");
+                    let tab_suffix = if url.ends_with("/shorts") {
+                        " · Shorts"
+                    } else if url.ends_with("/streams") {
+                        " · Live"
+                    } else {
+                        ""
+                    };
+                    self.search_task = Some(tokio::spawn(async move {
+                        if !force_ytdlp
+                            && let Ok(page) =
+                                fetch_channel_innertube_page(&client, &url, &label, 0).await
+                            && !page.videos.is_empty()
+                        {
+                            let ch_name = page.title.unwrap_or_else(|| label.clone());
+                            let cont = page.continuation.map(|token| Continuation::Browse {
+                                token,
+                                default_channel: Some(ch_name.clone()),
+                            });
+                            let _ = tx.send(AppMessage::PlaylistLoaded {
+                                search_id: sid,
+                                source: BrowseSource::Channel(format!("{ch_name}{tab_suffix}")),
+                                videos: page.videos,
+                                continuation: cont,
+                                focus_video_id: None,
+                                start_secs: None,
+                            });
+                            return;
+                        }
+
+                        match fetch_playlist_or_channel_ytdlp(
+                            &url,
+                            &js_args,
+                            explicit_cookies.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok((title, videos)) if !videos.is_empty() => {
+                                let _ = tx.send(AppMessage::PlaylistLoaded {
+                                    search_id: sid,
+                                    source: BrowseSource::Channel(title.unwrap_or(label)),
+                                    videos,
+                                    continuation: None,
+                                    focus_video_id: None,
+                                    start_secs: None,
+                                });
+                            }
+                            Ok(_) => {
+                                let _ = tx.send(AppMessage::SearchFailed {
+                                    search_id: sid,
+                                    error: format!("No videos found for {label}."),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppMessage::SearchFailed {
+                                    search_id: sid,
+                                    error: err,
+                                });
+                            }
+                        }
+                    }));
+                    return;
+                }
+            }
+        }
+
+        self.loading_label = format!("Searching \"{trimmed}\"...");
+
+        self.search_task = Some(tokio::spawn(async move {
+            if !force_ytdlp {
+                match search_innertube_page(&client, &trimmed, None, 0).await {
+                    Ok(page1) if page1.videos.is_empty() => {
+                        let _ = tx.send(AppMessage::SearchFailed {
+                            search_id: sid,
+                            error: format!("No results for \"{trimmed}\"."),
+                        });
+                        return;
+                    }
+                    Ok(page1) => {
+                        let mut rank_offset = page1.videos.len();
+                        let mut next_tok = page1.continuation.clone();
+                        let has_more = next_tok.is_some();
+                        let cont1 = page1.continuation.map(|token| Continuation::Search {
+                            query: trimmed.clone(),
+                            token,
+                        });
+                        let _ = tx.send(AppMessage::SearchPageLoaded {
+                            search_id: sid,
+                            query: Some(trimmed.clone()),
+                            videos: page1.videos,
+                            continuation: cont1,
+                            is_first_page: true,
+                            more_auto_pages: has_more,
+                        });
+
+                        // Auto-stream up to 2 more pages (~50 results total) over the warm HTTP/2 connection
+                        for page_idx in 0..2 {
+                            let Some(tok) = next_tok.take() else {
+                                break;
+                            };
+                            match search_innertube_page(&client, &trimmed, Some(&tok), rank_offset)
+                                .await
+                            {
+                                Ok(page) if !page.videos.is_empty() => {
+                                    rank_offset += page.videos.len();
+                                    next_tok = page.continuation.clone();
+                                    let still_more = page_idx == 0 && next_tok.is_some();
+                                    let cont_next =
+                                        page.continuation.map(|token| Continuation::Search {
+                                            query: trimmed.clone(),
+                                            token,
+                                        });
+                                    let _ = tx.send(AppMessage::SearchPageLoaded {
+                                        search_id: sid,
+                                        query: None,
+                                        videos: page.videos,
+                                        continuation: cont_next,
+                                        is_first_page: false,
+                                        more_auto_pages: still_more,
+                                    });
+                                }
+                                _ => break,
+                            }
+                        }
+
+                        let _ = tx.send(AppMessage::SearchAutoDone { search_id: sid });
+                        return;
+                    }
+                    Err(_) => {
+                        // Transparent fallback to yt-dlp on network/schema error
+                    }
+                }
+            }
+
+            match search_ytdlp(&trimmed, &js_args).await {
+                Ok(videos) if !videos.is_empty() => {
+                    let _ = tx.send(AppMessage::SearchPageLoaded {
+                        search_id: sid,
+                        query: Some(trimmed),
+                        videos,
+                        continuation: None,
+                        is_first_page: true,
+                        more_auto_pages: false,
+                    });
+                    let _ = tx.send(AppMessage::SearchAutoDone { search_id: sid });
+                }
+                Ok(_) => {
+                    let _ = tx.send(AppMessage::SearchFailed {
+                        search_id: sid,
+                        error: format!("No results for \"{trimmed}\"."),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppMessage::SearchFailed {
+                        search_id: sid,
+                        error: err,
+                    });
+                }
+            }
+        }));
+    }
+
+    pub fn load_more_results(&mut self, manual: bool) {
+        if self.is_loading_more || self.is_searching {
+            return;
+        }
+        let Some(cont) = self.continuation.clone() else {
+            if manual {
+                self.set_toast(ToastKind::Info, "No more results to load.", 2);
+            }
+            return;
+        };
+
+        if let Some(handle) = self.load_more_task.take() {
+            handle.abort();
+        }
+
+        self.is_loading_more = true;
+        let sid = self.search_id;
+        let rank_offset = self.videos.len();
+        let client = self.http_client.clone();
+        let tx = self.tx.clone();
+
+        self.load_more_task = Some(tokio::spawn(async move {
+            match cont {
+                Continuation::Search { query, token } => {
+                    match search_innertube_page(&client, &query, Some(&token), rank_offset).await {
+                        Ok(page) if !page.videos.is_empty() => {
+                            let next = page
+                                .continuation
+                                .map(|tok| Continuation::Search { query, token: tok });
+                            let _ = tx.send(AppMessage::SearchPageLoaded {
+                                search_id: sid,
+                                query: None,
+                                videos: page.videos,
+                                continuation: next,
+                                is_first_page: false,
+                                more_auto_pages: false,
+                            });
+                        }
+                        Ok(_) => {
+                            let _ = tx.send(AppMessage::LoadMoreEnded {
+                                search_id: sid,
+                                exhausted: true,
+                                error: None,
+                                manual,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(AppMessage::LoadMoreEnded {
+                                search_id: sid,
+                                exhausted: false,
+                                error: Some(err),
+                                manual,
+                            });
+                        }
+                    }
+                }
+                Continuation::Browse {
+                    token,
+                    default_channel,
+                } => {
+                    match fetch_browse_innertube_page(
+                        &client,
+                        None,
+                        Some(&token),
+                        rank_offset,
+                        default_channel.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(page) if !page.videos.is_empty() => {
+                            let next = page.continuation.map(|tok| Continuation::Browse {
+                                token: tok,
+                                default_channel,
+                            });
+                            let _ = tx.send(AppMessage::SearchPageLoaded {
+                                search_id: sid,
+                                query: None,
+                                videos: page.videos,
+                                continuation: next,
+                                is_first_page: false,
+                                more_auto_pages: false,
+                            });
+                        }
+                        Ok(_) => {
+                            let _ = tx.send(AppMessage::LoadMoreEnded {
+                                search_id: sid,
+                                exhausted: true,
+                                error: None,
+                                manual,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(AppMessage::LoadMoreEnded {
+                                search_id: sid,
+                                exhausted: false,
+                                error: Some(err),
+                                manual,
+                            });
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    pub(super) fn handle_search_mouse(&mut self, mouse: MouseEvent, history_area: Rect) -> bool {
+        if self.is_searching {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                if rect_contains(history_area, mouse.column, mouse.row) {
+                    self.step_history_down()
+                } else {
+                    false
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if rect_contains(history_area, mouse.column, mouse.row) {
+                    self.step_history_up()
+                } else {
+                    false
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if rect_contains(history_area, mouse.column, mouse.row) {
+                    let vis = self.visible_history();
+                    let rel_row = (mouse.row - history_area.y) as usize;
+                    let idx = self.hist_scroll_offset + rel_row;
+                    if let Some(entry) = vis.get(idx).cloned() {
+                        let now = Instant::now();
+                        let is_double = self
+                            .last_history_click
+                            .map(|(prev_i, prev_t)| {
+                                prev_i == idx
+                                    && now.duration_since(prev_t)
+                                        <= Duration::from_millis(DOUBLE_CLICK_MS)
+                            })
+                            .unwrap_or(false);
+                        self.last_history_click = Some((idx, now));
+
+                        if self.hist_idx.is_none() {
+                            self.saved_draft = self.search_input.clone();
+                        }
+                        self.hist_idx = Some(idx);
+                        self.search_input = entry.clone();
+                        self.search_cursor = self.search_input.chars().count();
+                        self.adjust_history_scroll(vis.len());
+
+                        if is_double {
+                            self.last_history_click = None;
+                            self.start_search(entry);
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Move selection DOWN visually in the Recent history list below the search box.
+    pub(super) fn step_history_down(&mut self) -> bool {
+        let vis = self.visible_history();
+        if vis.is_empty() {
+            return false;
+        }
+        match self.hist_idx {
+            None => {
+                self.saved_draft = self.search_input.clone();
+                self.hist_idx = Some(0);
+                self.search_input = vis[0].clone();
+                self.search_cursor = self.search_input.chars().count();
+                self.adjust_history_scroll(vis.len());
+                true
+            }
+            Some(i) if i + 1 < vis.len() => {
+                let next = i + 1;
+                self.hist_idx = Some(next);
+                self.search_input = vis[next].clone();
+                self.search_cursor = self.search_input.chars().count();
+                self.adjust_history_scroll(vis.len());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Move selection UP visually in the Recent history list (and back to search draft past item 0).
+    pub(super) fn step_history_up(&mut self) -> bool {
+        let vis = self.visible_history();
+        match self.hist_idx {
+            Some(i) if i > 0 => {
+                let prev = i - 1;
+                self.hist_idx = Some(prev);
+                if let Some(item) = vis.get(prev) {
+                    self.search_input = item.clone();
+                }
+                self.search_cursor = self.search_input.chars().count();
+                self.adjust_history_scroll(vis.len());
+                true
+            }
+            Some(0) => {
+                self.hist_idx = None;
+                self.search_input = self.saved_draft.clone();
+                self.search_cursor = self.search_input.chars().count();
+                self.hist_scroll_offset = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn delete_selected_history(&mut self) {
+        let Some(idx) = self.hist_idx else {
+            if self.history.entries().is_empty() {
+                self.set_toast(ToastKind::Info, "Search history is already empty.", 2);
+            } else {
+                self.set_toast(
+                    ToastKind::Info,
+                    "Press ↓ to select a history item to delete, or Ctrl+K to clear all.",
+                    3,
+                );
+            }
+            return;
+        };
+
+        let vis = self.visible_history();
+        let Some(target) = vis.get(idx).cloned() else {
+            self.hist_idx = None;
+            return;
+        };
+
+        if self.history.remove(&target) {
+            let new_vis = self.visible_history();
+            if new_vis.is_empty() {
+                self.hist_idx = None;
+                self.hist_scroll_offset = 0;
+                self.search_input = self.saved_draft.clone();
+            } else {
+                let next_idx = idx.min(new_vis.len() - 1);
+                self.hist_idx = Some(next_idx);
+                self.search_input = new_vis[next_idx].clone();
+                self.adjust_history_scroll(new_vis.len());
+            }
+            self.search_cursor = self.search_input.chars().count();
+            self.set_toast(
+                ToastKind::Ok,
+                format!("Removed \"{target}\" from history."),
+                2,
+            );
+        }
+    }
+
+    pub(super) fn handle_search_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        if self.is_searching {
+            if matches!(key.code, KeyCode::Esc)
+                || (ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')))
+            {
+                if let Some(handle) = self.search_task.take() {
+                    handle.abort();
+                }
+                // Invalidate any result already pushed into `app_rx` just before abort
+                self.search_id = self.search_id.wrapping_add(1);
+                self.is_searching = false;
+                self.set_toast(ToastKind::Warn, "Search cancelled.", 2);
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::F(1) => {
+                self.modal = Some(Modal::Help { scroll: 0 });
+            }
+            KeyCode::Char('?')
+                if self.search_input.is_empty()
+                    && !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
+            {
+                self.modal = Some(Modal::Help { scroll: 0 });
+            }
+            KeyCode::Char('h') if ctrl => {
+                self.open_watch_history();
+            }
+            KeyCode::Char('t') if ctrl => {
+                self.open_downloads_modal();
+            }
+            KeyCode::Char('c') if ctrl => {
+                self.request_quit();
+            }
+            KeyCode::Char('d') if ctrl => {
+                if self.search_input.is_empty() {
+                    self.request_quit();
+                } else {
+                    self.search_input.clear();
+                    self.search_cursor = 0;
+                    self.hist_idx = None;
+                    self.hist_scroll_offset = 0;
+                    self.search_error = None;
+                }
+            }
+            KeyCode::Char('x') if ctrl => {
+                self.delete_selected_history();
+            }
+            KeyCode::Char('k') if ctrl => {
+                let count = self.history.entries().len();
+                if count == 0 {
+                    self.set_toast(ToastKind::Info, "Search history is already empty.", 2);
+                } else {
+                    self.modal = Some(Modal::ConfirmClearHistory { count });
+                }
+            }
+            KeyCode::Esc => {
+                if self.hist_idx.is_some() {
+                    // First Esc exits history selection back to draft
+                    self.hist_idx = None;
+                    self.hist_scroll_offset = 0;
+                    self.search_input = self.saved_draft.clone();
+                    self.search_cursor = self.search_input.chars().count();
+                } else if !self.videos.is_empty() {
+                    // Return cleanly to existing results
+                    self.screen = Screen::Browse;
+                    self.thumbs_dirty = true;
+                } else {
+                    self.request_quit();
+                }
+            }
+            KeyCode::Enter => {
+                let q = self.search_input.trim().to_string();
+                if q.is_empty() {
+                    self.request_quit();
+                } else {
+                    self.start_search(q);
+                }
+            }
+            // FIXED DIRECTION: Down moves DOWN visually into the Recent list; Up moves UP!
+            KeyCode::Down | KeyCode::Char('n') if key.code == KeyCode::Down || ctrl => {
+                self.step_history_down();
+            }
+            KeyCode::Up | KeyCode::Char('p') if key.code == KeyCode::Up || ctrl => {
+                self.step_history_up();
+            }
+            KeyCode::Right => {
+                let len = self.search_input.chars().count();
+                if self.search_cursor == len {
+                    if let Some((full, _)) = self.ghost_suggestion() {
+                        self.search_input = full;
+                        self.search_cursor = self.search_input.chars().count();
+                        self.hist_idx = None;
+                        self.hist_scroll_offset = 0;
+                    }
+                } else {
+                    self.search_cursor += 1;
+                }
+            }
+            KeyCode::Tab => {
+                if let Some((full, _)) = self.ghost_suggestion() {
+                    self.search_input = full;
+                    self.search_cursor = self.search_input.chars().count();
+                    self.hist_idx = None;
+                    self.hist_scroll_offset = 0;
+                }
+            }
+            KeyCode::Left => {
+                self.search_cursor = self.search_cursor.saturating_sub(1);
+            }
+            KeyCode::Home | KeyCode::Char('a') if key.code == KeyCode::Home || ctrl => {
+                self.search_cursor = 0;
+            }
+            KeyCode::End | KeyCode::Char('e') if key.code == KeyCode::End || ctrl => {
+                self.search_cursor = self.search_input.chars().count();
+            }
+            KeyCode::Char('u') if ctrl => {
+                let byte_idx = char_to_byte_idx(&self.search_input, self.search_cursor);
+                self.search_input.drain(..byte_idx);
+                self.search_cursor = 0;
+                self.hist_idx = None;
+                self.hist_scroll_offset = 0;
+                self.search_error = None;
+            }
+            KeyCode::Char('w') if ctrl => {
+                delete_prev_word(&mut self.search_input, &mut self.search_cursor);
+                self.hist_idx = None;
+                self.hist_scroll_offset = 0;
+                self.search_error = None;
+            }
+            KeyCode::Backspace => {
+                if self.search_cursor > 0 {
+                    let start = char_to_byte_idx(&self.search_input, self.search_cursor - 1);
+                    let end = char_to_byte_idx(&self.search_input, self.search_cursor);
+                    self.search_input.replace_range(start..end, "");
+                    self.search_cursor -= 1;
+                    self.hist_idx = None;
+                    self.hist_scroll_offset = 0;
+                    self.search_error = None;
+                }
+            }
+            KeyCode::Delete => {
+                let len = self.search_input.chars().count();
+                if self.search_cursor < len {
+                    let start = char_to_byte_idx(&self.search_input, self.search_cursor);
+                    let end = char_to_byte_idx(&self.search_input, self.search_cursor + 1);
+                    self.search_input.replace_range(start..end, "");
+                    self.hist_idx = None;
+                    self.hist_scroll_offset = 0;
+                    self.search_error = None;
+                } else if self.hist_idx.is_some() {
+                    // Delete at end of line while a history item is selected deletes that item!
+                    self.delete_selected_history();
+                }
+            }
+            KeyCode::Char(c)
+                if !c.is_control()
+                    && !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
+            {
+                let byte_idx = char_to_byte_idx(&self.search_input, self.search_cursor);
+                self.search_input.insert(byte_idx, c);
+                self.search_cursor += 1;
+                self.hist_idx = None;
+                self.hist_scroll_offset = 0;
+                self.search_error = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn open_search_screen(&mut self) {
+        if let Some(h) = self.probe_task.take() {
+            h.abort();
+        }
+        self.abort_format_prewarm();
+        self.search_input.clear();
+        self.search_cursor = 0;
+        self.hist_idx = None;
+        self.hist_scroll_offset = 0;
+        self.saved_draft.clear();
+        self.search_error = None;
+        self.last_history_click = None;
+        self.last_browse_click = None;
+        self.screen = Screen::Search;
+    }
+}
