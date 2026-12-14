@@ -4,6 +4,18 @@ All notable changes to `yfyt` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-14
+
+### Changed
+- **Thumbnail & Memory Efficiency**: Downscaled decoded thumbnails to max 640×360, avoided duplicate `DynamicImage` RAM copies on non-Kitty terminals (and capped Kitty rebuild buffers at 20), and gated off-screen/stale thumbnail tasks via generation & focus-distance cancellation.
+- **Smoother Rendering & Downloads**: Throttled high-frequency `yt-dlp` download progress events (~100ms) and skipped redundant background redraws, cached watch-history badge presence (`O(1)` per frame), removed per-frame `Video` cloning in preview rendering and `String` cloning in search history filtering, and removed the extra per-download forwarding task.
+- **Network & Cache Tuning**: Enabled HTTP/2 keepalive, idle pool timeout, and 1× fast retry on transient InnerTube connection / HTTP 5xx errors; upgraded `format_cache` to true LRU eviction; switched interactive history saves to non-stalling atomic renames.
+- **Codebase & Branding**: Modularized `src/youtube/` into focused submodules (`url`, `innertube`, `ytdlp`, `download`, `tests`), and added minimalist red-and-black SVG/PNG logo assets with an updated `README.md` header and `preview.png`.
+
+### Fixed
+- **Subprocess & Shutdown Reliability**: Wrapped `yt-dlp` subprocesses in RAII process-group guards (`SIGKILL -pgid` on drop), extended `cancel_active_tasks` shutdown handling to abort remaining tasks instead of detaching, and bounded `yt-dlp` stdout (16 MiB), stderr (512 KiB), and InnerTube JSON responses (16 MiB).
+- **Download Pipe & Playback Edge Cases**: Replaced UTF-8-strict line reading in downloads with a bounded (16 KiB/line), lossy-UTF-8 `\n`/`\r` reader to prevent `SIGPIPE` aborts on non-UTF-8 `ffmpeg`/`yt-dlp` output; upgraded `mpv` position tracking to atomic temp-file renames; avoided premature post-`mpv` thumbnail prefetch; and distinguished `mpv` spawn errors from OS signal termination.
+
 ## [0.7.0] - 2026-12-13
 
 ### Added
