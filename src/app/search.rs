@@ -1,43 +1,47 @@
 use super::*;
 
+pub fn clamp_history_scroll(
+    scroll_offset: &mut usize,
+    hist_idx: Option<usize>,
+    viewport_height: usize,
+    total: usize,
+) {
+    let vh = viewport_height.max(1);
+    if let Some(sel) = hist_idx {
+        if sel < *scroll_offset {
+            *scroll_offset = sel;
+        } else if sel >= *scroll_offset + vh {
+            *scroll_offset = sel + 1 - vh;
+        }
+    }
+    if total <= vh {
+        *scroll_offset = 0;
+    } else {
+        let max_scroll = total - vh;
+        *scroll_offset = (*scroll_offset).min(max_scroll);
+    }
+}
+
 impl App {
-    /// Returns the history list currently visible on the Search screen.
+    /// Returns the history list currently visible on the Search screen (zero string clones).
     /// When navigating history with ↓/↑ (`hist_idx.is_some()`), stays filtered by `saved_draft`
     /// so the list doesn't collapse while stepping through items.
-    pub fn visible_history(&self) -> Vec<String> {
+    pub fn visible_history(&self) -> Vec<&str> {
         let filter_src = if self.hist_idx.is_some() {
             self.saved_draft.as_str()
         } else {
             self.search_input.as_str()
         };
-        let trimmed = filter_src.trim();
-        if trimmed.is_empty() {
-            return self.history.entries().to_vec();
-        }
-        let filter_lower = trimmed.to_lowercase();
-        self.history
-            .entries()
-            .iter()
-            .filter(|e| e.to_lowercase().contains(&filter_lower))
-            .cloned()
-            .collect()
+        self.history.filtered(filter_src)
     }
 
     pub fn adjust_history_scroll(&mut self, total: usize) {
-        let vh = self.hist_viewport_height.max(1);
-        if let Some(sel) = self.hist_idx {
-            if sel < self.hist_scroll_offset {
-                self.hist_scroll_offset = sel;
-            } else if sel >= self.hist_scroll_offset + vh {
-                self.hist_scroll_offset = sel + 1 - vh;
-            }
-        }
-        if total <= vh {
-            self.hist_scroll_offset = 0;
-        } else {
-            let max_scroll = total - vh;
-            self.hist_scroll_offset = self.hist_scroll_offset.min(max_scroll);
-        }
+        clamp_history_scroll(
+            &mut self.hist_scroll_offset,
+            self.hist_idx,
+            self.hist_viewport_height,
+            total,
+        );
     }
 
     pub fn ghost_suggestion(&self) -> Option<(String, String)> {
@@ -480,10 +484,13 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if rect_contains(history_area, mouse.column, mouse.row) {
-                    let vis = self.visible_history();
                     let rel_row = (mouse.row - history_area.y) as usize;
                     let idx = self.hist_scroll_offset + rel_row;
-                    if let Some(entry) = vis.get(idx).cloned() {
+                    let (vis_len, entry) = {
+                        let vis = self.visible_history();
+                        (vis.len(), vis.get(idx).map(|s| (*s).to_string()))
+                    };
+                    if let Some(entry) = entry {
                         let now = Instant::now();
                         let is_double = self
                             .last_history_click
@@ -501,7 +508,7 @@ impl App {
                         self.hist_idx = Some(idx);
                         self.search_input = entry.clone();
                         self.search_cursor = self.search_input.chars().count();
-                        self.adjust_history_scroll(vis.len());
+                        self.adjust_history_scroll(vis_len);
 
                         if is_double {
                             self.last_history_click = None;
@@ -518,43 +525,42 @@ impl App {
 
     /// Move selection DOWN visually in the Recent history list below the search box.
     pub(super) fn step_history_down(&mut self) -> bool {
-        let vis = self.visible_history();
-        if vis.is_empty() {
-            return false;
-        }
-        match self.hist_idx {
-            None => {
-                self.saved_draft = self.search_input.clone();
-                self.hist_idx = Some(0);
-                self.search_input = vis[0].clone();
-                self.search_cursor = self.search_input.chars().count();
-                self.adjust_history_scroll(vis.len());
-                true
+        let (vis_len, next_idx, next_entry) = {
+            let vis = self.visible_history();
+            if vis.is_empty() {
+                return false;
             }
-            Some(i) if i + 1 < vis.len() => {
-                let next = i + 1;
-                self.hist_idx = Some(next);
-                self.search_input = vis[next].clone();
-                self.search_cursor = self.search_input.chars().count();
-                self.adjust_history_scroll(vis.len());
-                true
+            match self.hist_idx {
+                None => (vis.len(), 0, vis[0].to_string()),
+                Some(i) if i + 1 < vis.len() => (vis.len(), i + 1, vis[i + 1].to_string()),
+                _ => return false,
             }
-            _ => false,
+        };
+        if self.hist_idx.is_none() {
+            self.saved_draft = self.search_input.clone();
         }
+        self.hist_idx = Some(next_idx);
+        self.search_input = next_entry;
+        self.search_cursor = self.search_input.chars().count();
+        self.adjust_history_scroll(vis_len);
+        true
     }
 
     /// Move selection UP visually in the Recent history list (and back to search draft past item 0).
     pub(super) fn step_history_up(&mut self) -> bool {
-        let vis = self.visible_history();
         match self.hist_idx {
             Some(i) if i > 0 => {
                 let prev = i - 1;
+                let (vis_len, prev_entry) = {
+                    let vis = self.visible_history();
+                    (vis.len(), vis.get(prev).map(|s| (*s).to_string()))
+                };
                 self.hist_idx = Some(prev);
-                if let Some(item) = vis.get(prev) {
-                    self.search_input = item.clone();
+                if let Some(item) = prev_entry {
+                    self.search_input = item;
                 }
                 self.search_cursor = self.search_input.chars().count();
-                self.adjust_history_scroll(vis.len());
+                self.adjust_history_scroll(vis_len);
                 true
             }
             Some(0) => {
@@ -582,23 +588,30 @@ impl App {
             return;
         };
 
-        let vis = self.visible_history();
-        let Some(target) = vis.get(idx).cloned() else {
+        let target = self.visible_history().get(idx).map(|s| (*s).to_string());
+        let Some(target) = target else {
             self.hist_idx = None;
             return;
         };
 
         if self.history.remove(&target) {
-            let new_vis = self.visible_history();
-            if new_vis.is_empty() {
+            let next_state = {
+                let new_vis = self.visible_history();
+                if new_vis.is_empty() {
+                    None
+                } else {
+                    let next_idx = idx.min(new_vis.len() - 1);
+                    Some((new_vis.len(), next_idx, new_vis[next_idx].to_string()))
+                }
+            };
+            if let Some((new_len, next_idx, next_entry)) = next_state {
+                self.hist_idx = Some(next_idx);
+                self.search_input = next_entry;
+                self.adjust_history_scroll(new_len);
+            } else {
                 self.hist_idx = None;
                 self.hist_scroll_offset = 0;
                 self.search_input = self.saved_draft.clone();
-            } else {
-                let next_idx = idx.min(new_vis.len() - 1);
-                self.hist_idx = Some(next_idx);
-                self.search_input = new_vis[next_idx].clone();
-                self.adjust_history_scroll(new_vis.len());
             }
             self.search_cursor = self.search_input.chars().count();
             self.set_toast(

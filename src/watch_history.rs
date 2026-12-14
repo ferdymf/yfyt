@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{
     Video, format_age_from_ts, format_duration_secs, is_valid_video_id, now_unix_secs,
-    parse_duration_str_to_secs, sanitize_text, write_private_atomic,
+    parse_duration_str_to_secs, sanitize_text, write_private_atomic_fast,
 };
 use crate::youtube::normalize_channel_url;
 
@@ -406,7 +406,7 @@ impl WatchHistory {
     fn save_atomic(&self) -> std::io::Result<()> {
         let json = serde_json::to_string_pretty(&self.entries)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        write_private_atomic(&self.path, json.as_bytes())
+        write_private_atomic_fast(&self.path, json.as_bytes())
     }
 }
 

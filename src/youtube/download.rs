@@ -3,16 +3,21 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::cookies::{CookieSource, is_cookie_read_error};
 use crate::models::{DownloadStage, sanitize_text};
 
 use super::ytdlp::{ProcessGroupChild, terminate_child};
+
+/// Hard per-line RAM cap when draining `yt-dlp`/`ffmpeg` stdout/stderr pipes.
+const MAX_DOWNLOAD_LINE_BYTES: usize = 16 * 1024;
+/// Minimum interval between consecutive `Downloading` progress events per job (~10 Hz).
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub enum DownloadKind {
@@ -223,36 +228,38 @@ pub(super) fn finalize_staged_downloads(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_download(
+pub async fn run_download<F>(
     url: String,
     kind: DownloadKind,
     download_dir: PathBuf,
     ytdlp_js_args: Vec<String>,
     cookie_source: Option<CookieSource>,
     download_sem: Arc<Semaphore>,
-    tx: mpsc::UnboundedSender<DownloadEvent>,
+    emit: F,
     mut cancel_rx: oneshot::Receiver<()>,
-) {
+) where
+    F: Fn(DownloadEvent),
+{
     let _permit = match download_sem.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            let _ = tx.send(DownloadEvent::Progress(DownloadStage::Queued));
+            emit(DownloadEvent::Progress(DownloadStage::Queued));
             tokio::select! {
                 res = download_sem.acquire_owned() => match res {
                     Ok(permit) => permit,
                     Err(_) => {
-                        let _ = tx.send(DownloadEvent::Cancelled);
+                        emit(DownloadEvent::Cancelled);
                         return;
                     }
                 },
                 _ = &mut cancel_rx => {
-                    let _ = tx.send(DownloadEvent::Cancelled);
+                    emit(DownloadEvent::Cancelled);
                     return;
                 }
             }
         }
     };
-    let _ = tx.send(DownloadEvent::Progress(DownloadStage::Starting));
+    emit(DownloadEvent::Progress(DownloadStage::Starting));
 
     let dir_init = download_dir.clone();
     let prep = tokio::task::spawn_blocking(move || create_staging_dir(&dir_init)).await;
@@ -260,13 +267,13 @@ pub async fn run_download(
     let staging_guard = match prep {
         Ok(Ok(guard)) => guard,
         Ok(Err(e)) => {
-            let _ = tx.send(DownloadEvent::SpawnFailed(format!(
+            emit(DownloadEvent::SpawnFailed(format!(
                 "Cannot create download directory: {e}"
             )));
             return;
         }
         Err(e) => {
-            let _ = tx.send(DownloadEvent::SpawnFailed(format!(
+            emit(DownloadEvent::SpawnFailed(format!(
                 "Failed to prepare download directory: {e}"
             )));
             return;
@@ -337,14 +344,14 @@ pub async fn run_download(
         Ok(c) => ProcessGroupChild::new(c),
         Err(e) => {
             let _ = tokio::task::spawn_blocking(move || drop(staging_guard)).await;
-            let _ = tx.send(DownloadEvent::SpawnFailed(format!(
+            emit(DownloadEvent::SpawnFailed(format!(
                 "Failed to start yt-dlp: {e}"
             )));
             return;
         }
     };
 
-    let _ = tx.send(DownloadEvent::Progress(DownloadStage::Starting));
+    emit(DownloadEvent::Progress(DownloadStage::Starting));
 
     let stdout = child.inner_mut().stdout.take();
     let stderr = child.inner_mut().stderr.take();
@@ -353,8 +360,8 @@ pub async fn run_download(
         res = async {
             let (status_res, (), ()) = tokio::join!(
                 child.inner_mut().wait(),
-                read_download_lines(stdout, &tx),
-                read_download_lines(stderr, &tx),
+                read_download_lines(stdout, &emit),
+                read_download_lines(stderr, &emit),
             );
             status_res
         } => Some(res),
@@ -379,34 +386,34 @@ pub async fn run_download(
                             .and_then(|p| p.file_name())
                             .map(|n| sanitize_text(&n.to_string_lossy()))
                             .filter(|s| !s.is_empty());
-                        let _ = tx.send(DownloadEvent::Finished {
+                        emit(DownloadEvent::Finished {
                             exit_code: 0,
                             saved_name,
                         });
                     }
                     Ok(Ok(_)) => {
-                        let _ = tx.send(DownloadEvent::ErrorLine(
+                        emit(DownloadEvent::ErrorLine(
                             "yt-dlp finished without writing an output file.".to_string(),
                         ));
-                        let _ = tx.send(DownloadEvent::Finished {
+                        emit(DownloadEvent::Finished {
                             exit_code: 1,
                             saved_name: None,
                         });
                     }
                     Ok(Err(e)) => {
-                        let _ = tx.send(DownloadEvent::ErrorLine(format!(
+                        emit(DownloadEvent::ErrorLine(format!(
                             "Failed to save downloaded file: {e}"
                         )));
-                        let _ = tx.send(DownloadEvent::Finished {
+                        emit(DownloadEvent::Finished {
                             exit_code: 1,
                             saved_name: None,
                         });
                     }
                     Err(e) => {
-                        let _ = tx.send(DownloadEvent::ErrorLine(format!(
+                        emit(DownloadEvent::ErrorLine(format!(
                             "Download finalization failed: {e}"
                         )));
-                        let _ = tx.send(DownloadEvent::Finished {
+                        emit(DownloadEvent::Finished {
                             exit_code: 1,
                             saved_name: None,
                         });
@@ -414,7 +421,7 @@ pub async fn run_download(
                 }
             } else {
                 let _ = tokio::task::spawn_blocking(move || drop(staging_guard)).await;
-                let _ = tx.send(DownloadEvent::Finished {
+                emit(DownloadEvent::Finished {
                     exit_code: code,
                     saved_name: None,
                 });
@@ -423,24 +430,158 @@ pub async fn run_download(
         None => {
             terminate_child(child.inner_mut()).await;
             let _ = tokio::task::spawn_blocking(move || drop(staging_guard)).await;
-            let _ = tx.send(DownloadEvent::Cancelled);
+            emit(DownloadEvent::Cancelled);
         }
     }
 }
 
-async fn read_download_lines<R: AsyncRead + Unpin>(
+async fn read_download_lines<R, F>(pipe: Option<R>, emit: &F)
+where
+    R: AsyncRead + Unpin,
+    F: Fn(DownloadEvent),
+{
+    read_download_lines_with_limits(pipe, emit, MAX_DOWNLOAD_LINE_BYTES, PROGRESS_EMIT_INTERVAL)
+        .await;
+}
+
+/// Drain a download child's stdout/stderr pipe safely:
+/// - Splits on both `\n` and `\r` (handling `ffmpeg` carriage-return progress frames)
+/// - Decodes lossily as UTF-8 so non-UTF-8 bytes never close the pipe or trigger `SIGPIPE`
+/// - Caps per-line memory at `max_line_bytes` while continuing to drain excess bytes
+/// - Coalesces rapid `Downloading` progress lines to at most once per `progress_interval`
+pub(super) async fn read_download_lines_with_limits<R, F>(
     pipe: Option<R>,
-    tx: &mpsc::UnboundedSender<DownloadEvent>,
-) {
-    if let Some(stream) = pipe {
-        let mut reader = BufReader::new(stream).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            parse_progress_line(&line, tx);
+    emit: &F,
+    max_line_bytes: usize,
+    progress_interval: Duration,
+) where
+    R: AsyncRead + Unpin,
+    F: Fn(DownloadEvent),
+{
+    let Some(mut stream) = pipe else {
+        return;
+    };
+    let mut chunk = [0u8; 4096];
+    let mut line_buf: Vec<u8> = Vec::with_capacity(256.min(max_line_bytes));
+    let mut truncated = false;
+    let mut last_dl_progress: Option<Instant> = None;
+    let mut pending_dl_progress: Option<DownloadEvent> = None;
+
+    loop {
+        let read_res = if let Some(last) = last_dl_progress
+            && pending_dl_progress.is_some()
+        {
+            let flush_at = tokio::time::Instant::from_std(last + progress_interval);
+            tokio::select! {
+                res = stream.read(&mut chunk) => Some(res),
+                _ = tokio::time::sleep_until(flush_at) => {
+                    if let Some(ev) = pending_dl_progress.take() {
+                        last_dl_progress = Some(Instant::now());
+                        emit(ev);
+                    }
+                    None
+                }
+            }
+        } else {
+            Some(stream.read(&mut chunk).await)
+        };
+
+        let Some(res) = read_res else {
+            continue;
+        };
+
+        match res {
+            Ok(0) => {
+                if !line_buf.is_empty() {
+                    let line = String::from_utf8_lossy(&line_buf);
+                    dispatch_download_line(
+                        &line,
+                        emit,
+                        &mut last_dl_progress,
+                        &mut pending_dl_progress,
+                        progress_interval,
+                    );
+                    line_buf.clear();
+                }
+                if let Some(ev) = pending_dl_progress.take() {
+                    emit(ev);
+                }
+                break;
+            }
+            Ok(n) => {
+                for &b in &chunk[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        if !line_buf.is_empty() {
+                            let line = String::from_utf8_lossy(&line_buf);
+                            dispatch_download_line(
+                                &line,
+                                emit,
+                                &mut last_dl_progress,
+                                &mut pending_dl_progress,
+                                progress_interval,
+                            );
+                            line_buf.clear();
+                        }
+                        truncated = false;
+                    } else if !truncated {
+                        if line_buf.len() < max_line_bytes {
+                            line_buf.push(b);
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
 }
 
-pub(super) fn parse_progress_line(line: &str, tx: &mpsc::UnboundedSender<DownloadEvent>) {
+fn dispatch_download_line<F: Fn(DownloadEvent)>(
+    line: &str,
+    emit: &F,
+    last_dl_progress: &mut Option<Instant>,
+    pending_dl_progress: &mut Option<DownloadEvent>,
+    progress_interval: Duration,
+) {
+    let Some(ev) = parse_download_line(line) else {
+        return;
+    };
+    match ev {
+        DownloadEvent::Progress(DownloadStage::Downloading { percent, .. }) => {
+            let due = progress_interval.is_zero()
+                || percent >= 100.0
+                || last_dl_progress.is_none_or(|t| t.elapsed() >= progress_interval);
+            if due {
+                *pending_dl_progress = None;
+                *last_dl_progress = Some(Instant::now());
+                emit(ev);
+            } else {
+                *pending_dl_progress = Some(ev);
+            }
+        }
+        DownloadEvent::Progress(DownloadStage::PostProcessing) => {
+            *pending_dl_progress = None;
+            emit(ev);
+        }
+        other => {
+            emit(other);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn parse_progress_line(
+    line: &str,
+    tx: &tokio::sync::mpsc::UnboundedSender<DownloadEvent>,
+) {
+    if let Some(ev) = parse_download_line(line) {
+        let _ = tx.send(ev);
+    }
+}
+
+fn parse_download_line(line: &str) -> Option<DownloadEvent> {
     let trimmed = line.trim();
     if let Some(rest) = trimmed.strip_prefix("PROG:dl|") {
         let mut parts = rest.split('|');
@@ -478,16 +619,18 @@ pub(super) fn parse_progress_line(line: &str, tx: &mpsc::UnboundedSender<Downloa
             eta_clean
         };
 
-        let _ = tx.send(DownloadEvent::Progress(DownloadStage::Downloading {
+        Some(DownloadEvent::Progress(DownloadStage::Downloading {
             percent,
             speed,
             eta,
-        }));
+        }))
     } else if trimmed.starts_with("PROG:post") {
-        let _ = tx.send(DownloadEvent::Progress(DownloadStage::PostProcessing));
+        Some(DownloadEvent::Progress(DownloadStage::PostProcessing))
     } else if trimmed.starts_with("ERROR:")
         || (trimmed.starts_with("WARNING:") && is_cookie_read_error(trimmed))
     {
-        let _ = tx.send(DownloadEvent::ErrorLine(sanitize_text(trimmed)));
+        Some(DownloadEvent::ErrorLine(sanitize_text(trimmed)))
+    } else {
+        None
     }
 }

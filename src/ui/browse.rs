@@ -144,16 +144,9 @@ pub(super) fn render_video_list(frame: &mut Frame, app: &App, area: Rect) {
     let start = app.scroll_offset;
     let end = (start + vh).min(app.filtered.len());
 
-    // Check across the entire filtered list (not just the visible viewport) so the title
-    // column never shifts left/right while scrolling past watched items.
-    let has_watch_badges = !app.watch_history.is_empty()
-        && app.filtered.iter().any(|entry| {
-            let vid = &app.videos[entry.video_idx].id;
-            matches!(
-                app.watch_history.status(vid),
-                Some(WatchStatus::InProgress { .. } | WatchStatus::Completed { .. })
-            )
-        });
+    // Precomputed across the entire filtered list on rebuild/watch updates so the title
+    // column never shifts left/right while scrolling and per-frame lookup stays O(1).
+    let has_watch_badges = app.filtered_has_watch_badges;
     let badge_w: usize = if has_watch_badges { 2 } else { 0 };
 
     let list_w = area.width.saturating_sub(2) as usize;
@@ -488,7 +481,10 @@ pub(super) fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) 
         return;
     }
 
-    let Some(video) = app.selected_video().cloned() else {
+    let Some(entry) = app.filtered.get(app.selected) else {
+        return;
+    };
+    let Some(video) = app.videos.get(entry.video_idx) else {
         return;
     };
     let watch_status = app.watch_history.status(&video.id);
@@ -659,10 +655,11 @@ pub(super) fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) 
         app.preview_thumb_size = Size::new(fit_rect.width, fit_rect.height);
 
         let is_loading = app.thumbs_in_flight.contains(&video.id);
-        let spinner = app.spinner_char();
+        let spinner =
+            crate::app::SPINNER_FRAMES[app.spinner_tick % crate::app::SPINNER_FRAMES.len()];
 
         if app.modal.is_none() {
-            if let Some(proto) = app.current_thumbnail_protocol_mut() {
+            if let Some(proto) = app.thumb_protocols.get_mut(&video.id) {
                 let widget = StatefulImage::new().resize(Resize::Fit(None));
                 frame.render_stateful_widget(widget, fit_rect, proto);
             } else if is_loading {

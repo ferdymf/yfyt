@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::config::HISTORY_MAX;
-use crate::models::{sanitize_text, write_private_atomic};
+use crate::models::{sanitize_text, write_private_atomic_fast};
 
 #[derive(Debug, Clone)]
 pub struct SearchHistory {
@@ -35,6 +35,46 @@ impl SearchHistory {
 
     pub fn entries(&self) -> &[String] {
         &self.entries
+    }
+
+    /// Return references to entries matching `filter` case-insensitively without cloning strings.
+    /// Uses a zero-allocation ASCII fast path and falls back to full Unicode case folding only
+    /// when either `filter` or an entry contains non-ASCII characters.
+    pub fn filtered(&self, filter: &str) -> Vec<&str> {
+        let trimmed = filter.trim();
+        if trimmed.is_empty() {
+            return self.entries.iter().map(String::as_str).collect();
+        }
+        if trimmed.is_ascii() {
+            let needle_bytes = trimmed.as_bytes();
+            let mut needle_lower_unicode: Option<String> = None;
+            return self
+                .entries
+                .iter()
+                .filter_map(|e| {
+                    if e.is_ascii() {
+                        let hay = e.as_bytes();
+                        (hay.len() >= needle_bytes.len()
+                            && hay
+                                .windows(needle_bytes.len())
+                                .any(|w| w.eq_ignore_ascii_case(needle_bytes)))
+                        .then_some(e.as_str())
+                    } else {
+                        let lower =
+                            needle_lower_unicode.get_or_insert_with(|| trimmed.to_lowercase());
+                        e.to_lowercase()
+                            .contains(lower.as_str())
+                            .then_some(e.as_str())
+                    }
+                })
+                .collect();
+        }
+        let filter_lower = trimmed.to_lowercase();
+        self.entries
+            .iter()
+            .filter(|e| e.to_lowercase().contains(&filter_lower))
+            .map(String::as_str)
+            .collect()
     }
 
     /// Add entry at front (MRU), deduplicating exact matches and capping at HISTORY_MAX.
@@ -80,9 +120,20 @@ impl SearchHistory {
         if input.is_empty() {
             return None;
         }
-        let input_lower = input.to_lowercase();
+        let input_ascii = input.is_ascii();
+        let mut input_lower_cache: Option<String> = None;
 
         for candidate in &self.entries {
+            if input_ascii && candidate.is_ascii() {
+                if candidate.len() > input.len()
+                    && candidate.as_bytes()[..input.len()].eq_ignore_ascii_case(input.as_bytes())
+                {
+                    return Some((candidate.clone(), candidate[input.len()..].to_string()));
+                }
+                continue;
+            }
+
+            let input_lower = input_lower_cache.get_or_insert_with(|| input.to_lowercase());
             let mut cand_chars = candidate.chars();
             let mut lower_prefix = String::with_capacity(input_lower.len() + 4);
             let mut matched = false;
@@ -116,7 +167,7 @@ impl SearchHistory {
             buf.push_str(entry);
             buf.push('\n');
         }
-        write_private_atomic(&self.path, buf.as_bytes())
+        write_private_atomic_fast(&self.path, buf.as_bytes())
     }
 }
 
@@ -191,5 +242,29 @@ mod tests {
         assert_eq!(reloaded.entries().len(), 1);
         assert_eq!(reloaded.entries()[0], "rust async  tutorial");
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_filtered_ascii_and_unicode_case_insensitive() {
+        let hist = SearchHistory {
+            path: PathBuf::from("/dev/null"),
+            entries: vec![
+                "Rust Programming Tutorial".into(),
+                "İstanbul Travel Guide".into(),
+                "lofi hip hop".into(),
+            ],
+        };
+        assert_eq!(hist.filtered("").len(), 3);
+        assert_eq!(hist.filtered("RUST"), vec!["Rust Programming Tutorial"]);
+        assert_eq!(hist.filtered("LOFI"), vec!["lofi hip hop"]);
+        assert_eq!(hist.filtered("İSTAN"), vec!["İstanbul Travel Guide"]);
+        assert_eq!(
+            hist.filtered("i"),
+            vec![
+                "Rust Programming Tutorial",
+                "İstanbul Travel Guide",
+                "lofi hip hop"
+            ]
+        );
     }
 }

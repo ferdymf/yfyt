@@ -190,6 +190,8 @@ pub(super) async fn post_innertube_json_with_limit(
         }
         if let Some(e) = stream_err {
             if attempt == 0 && is_retryable_reqwest_error(&e) {
+                drop(resp);
+                drop(raw);
                 attempt += 1;
                 tokio::time::sleep(INNERTUBE_RETRY_DELAY).await;
                 continue;

@@ -422,12 +422,21 @@ impl App {
                 let cookies_disabled = self.config.cookies_disabled;
                 let smart_cookie = self.effective_smart_cookie();
 
+                let mut changed = false;
                 if let Some(pos) = self.downloads.iter().position(|j| j.id == download_id) {
                     let job = &mut self.downloads[pos];
                     let is_audio = matches!(job.kind, DownloadKind::AudioMp3);
                     match event {
                         DownloadEvent::Progress(s) => {
+                            let stage_changed =
+                                std::mem::discriminant(&job.stage) != std::mem::discriminant(&s);
                             job.stage = s;
+                            // When the Downloads modal is hidden, the 80ms animation tick already
+                            // updates the top-bar Progress Pill; only force immediate redraws on
+                            // stage transitions or when the modal is open.
+                            if modal_open || stage_changed {
+                                changed = true;
+                            }
                         }
                         DownloadEvent::ErrorLine(_) => {
                             unreachable!("DownloadEvent::ErrorLine handled before main match")
@@ -436,6 +445,7 @@ impl App {
                             exit_code,
                             saved_name,
                         } => {
+                            changed = true;
                             job.cancel_tx = None;
                             job.task = None;
                             job.cancelling = false;
@@ -513,6 +523,7 @@ impl App {
                             }
                         }
                         DownloadEvent::Cancelled => {
+                            changed = true;
                             job.cancel_tx = None;
                             job.task = None;
                             job.cancelling = false;
@@ -527,6 +538,7 @@ impl App {
                             }
                         }
                         DownloadEvent::SpawnFailed(e) => {
+                            changed = true;
                             job.cancel_tx = None;
                             job.task = None;
                             job.cancelling = false;
@@ -582,13 +594,16 @@ impl App {
                     let live = self.active_download_count();
                     if live == 0 {
                         self.modal = None;
+                        changed = true;
                     } else if let Some(Modal::ConfirmQuitDownloads { active_count }) =
                         &mut self.modal
+                        && *active_count != live
                     {
                         *active_count = live;
+                        changed = true;
                     }
                 }
-                true
+                changed
             }
             AppMessage::ClipboardDone(res) => {
                 match res {

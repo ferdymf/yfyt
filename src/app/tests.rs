@@ -554,6 +554,7 @@ fn test_watch_history_resume_direct_url_playlist_and_help_modal() {
             duration_secs: Some(900.0),
             eof: false,
             played: true,
+            ..PlaybackOutcome::default()
         },
     );
     assert_eq!(
@@ -728,10 +729,7 @@ fn test_bugfix_regressions_races_cookies_paste_audio_and_modals() {
         base_req.clone(),
         PlaybackOutcome {
             exit_code: Some(0),
-            position_secs: None,
-            duration_secs: None,
-            eof: false,
-            played: false,
+            ..PlaybackOutcome::default()
         },
     );
     assert!(
@@ -743,10 +741,7 @@ fn test_bugfix_regressions_races_cookies_paste_audio_and_modals() {
         base_req.clone(),
         PlaybackOutcome {
             exit_code: Some(1),
-            position_secs: None,
-            duration_secs: None,
-            eof: false,
-            played: false,
+            ..PlaybackOutcome::default()
         },
     );
     assert!(
@@ -761,10 +756,7 @@ fn test_bugfix_regressions_races_cookies_paste_audio_and_modals() {
         req_with_cookie,
         PlaybackOutcome {
             exit_code: Some(2),
-            position_secs: None,
-            duration_secs: None,
-            eof: false,
-            played: false,
+            ..PlaybackOutcome::default()
         },
     );
     assert!(matches!(
@@ -1832,6 +1824,159 @@ async fn test_format_cache_lru_eviction_and_thumb_generation_cancellation() {
     }));
     assert!(!app.thumbs_in_flight.contains("11111111111"));
     assert!(!app.thumbs_failed.contains("11111111111"));
+    assert!(app.thumbs_dirty);
+
+    app.cancel_active_tasks().await;
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&wh_path);
+    let _ = std::fs::remove_file(&pref_path);
+}
+
+#[tokio::test]
+async fn test_cached_watch_badges_bg_progress_redraw_mpv_signal_and_protocol_eviction() {
+    let (mut app, tmp) = make_app_with_history(&[]);
+    let wh_path = app.config.watch_history_file.clone();
+    let pref_path = app.config.cookie_pref_file.clone();
+
+    app.screen = Screen::Browse;
+    app.videos = (0..60)
+        .map(|i| {
+            let id = format!("vid{i:08}");
+            Video {
+                id: id.clone(),
+                title: format!("Video {i}"),
+                channel: "Chan".into(),
+                channel_url: None,
+                duration: "5:00".into(),
+                is_live: false,
+                view_count: Some(100),
+                views_display: "100".into(),
+                age_display: "1d ago".into(),
+                upload_ts: Some(1_700_000_000),
+                thumb_url: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
+                url: format!("https://www.youtube.com/watch?v={id}"),
+                relevance_rank: i,
+            }
+        })
+        .collect();
+    app.rebuild_filtered(None);
+    assert!(!app.filtered_has_watch_badges);
+
+    // 1. Recording playback on Search Browse updates cached `filtered_has_watch_badges` immediately
+    let v0 = app.videos[0].clone();
+    let req = PlaybackRequest {
+        video: v0,
+        audio_only: false,
+        format: None,
+        format_label: None,
+        cookie_source: None,
+        start_secs: None,
+        from_url_timestamp: false,
+    };
+    app.on_mpv_exit(
+        req.clone(),
+        PlaybackOutcome {
+            exit_code: Some(0),
+            position_secs: Some(60.0),
+            duration_secs: Some(300.0),
+            played: true,
+            ..PlaybackOutcome::default()
+        },
+    );
+    assert!(app.filtered_has_watch_badges);
+
+    // 2. Distinguish mpv spawn failure vs OS signal termination cleanly
+    app.on_mpv_exit(
+        req.clone(),
+        PlaybackOutcome {
+            exit_code: None,
+            spawn_failed: true,
+            ..PlaybackOutcome::default()
+        },
+    );
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|t| t.kind == ToastKind::Err && t.message.contains("Failed to start mpv"))
+    );
+
+    app.on_mpv_exit(
+        req,
+        PlaybackOutcome {
+            exit_code: None,
+            spawn_failed: false,
+            ..PlaybackOutcome::default()
+        },
+    );
+    assert!(
+        app.toast.as_ref().is_some_and(
+            |t| t.kind == ToastKind::Warn && t.message.contains("terminated by signal")
+        )
+    );
+
+    // 3. Background Downloading progress does NOT trigger extra redraws when Downloads modal is closed,
+    //    but stage transitions and open modal DO trigger redraws.
+    let (cancel_tx, _cancel_rx) = oneshot::channel();
+    app.downloads.push(DownloadJob {
+        id: 42,
+        video: app.videos[0].clone(),
+        kind: DownloadKind::AudioMp3,
+        used_cookies: None,
+        stage: DownloadStage::Starting,
+        cancelling: false,
+        finished_msg: None,
+        last_error: None,
+        cancel_tx: Some(cancel_tx),
+        task: None,
+    });
+    app.modal = None;
+    assert!(app.handle_message(AppMessage::Download {
+        download_id: 42,
+        event: DownloadEvent::Progress(DownloadStage::Downloading {
+            percent: 10.0,
+            speed: "2MiB/s".into(),
+            eta: "00:30".into(),
+        }),
+    }));
+    assert!(!app.handle_message(AppMessage::Download {
+        download_id: 42,
+        event: DownloadEvent::Progress(DownloadStage::Downloading {
+            percent: 15.0,
+            speed: "3MiB/s".into(),
+            eta: "00:25".into(),
+        }),
+    }));
+    app.modal = Some(Modal::Download { selected: 0 });
+    assert!(app.handle_message(AppMessage::Download {
+        download_id: 42,
+        event: DownloadEvent::Progress(DownloadStage::Downloading {
+            percent: 20.0,
+            speed: "4MiB/s".into(),
+            eta: "00:20".into(),
+        }),
+    }));
+    app.modal = None;
+
+    // 4. Protocol cache eviction enforces the 48-entry cap even when `decoded_images` is empty (non-Kitty)
+    assert!(app.decoded_images.is_empty());
+    let tiny_img = image::DynamicImage::new_rgba8(2, 2);
+    for v in &app.videos {
+        app.thumb_protocols.insert(
+            v.id.clone(),
+            app.picker.new_resize_protocol(tiny_img.clone()),
+        );
+    }
+    assert_eq!(app.thumb_protocols.len(), 60);
+    app.evict_distant_thumbs();
+    assert!(app.thumb_protocols.len() <= 36);
+
+    // 5. `reset_protocols_after_mpv` invalidates protocols & generation without premature prefetch
+    app.thumbs_in_flight.insert("vid00000000".into());
+    let before_gen = app.current_thumb_generation();
+    app.reset_protocols_after_mpv();
+    assert_ne!(app.current_thumb_generation(), before_gen);
+    assert!(app.thumb_protocols.is_empty());
+    assert!(app.thumbs_in_flight.is_empty());
     assert!(app.thumbs_dirty);
 
     app.cancel_active_tasks().await;

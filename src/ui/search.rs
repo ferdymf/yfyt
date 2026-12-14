@@ -142,7 +142,12 @@ pub(super) fn render_search_body(frame: &mut Frame, app: &mut App, area: Rect) -
         return Rect::default();
     }
 
-    let visible = app.visible_history();
+    let filter_src = if app.hist_idx.is_some() {
+        app.saved_draft.as_str()
+    } else {
+        app.search_input.as_str()
+    };
+    let visible = app.history.filtered(filter_src);
     let total_all = app.history.entries().len();
 
     let h_chunks = Layout::default()
@@ -212,7 +217,12 @@ pub(super) fn render_search_body(frame: &mut Frame, app: &mut App, area: Rect) -
 
     let rows_area = h_chunks[2];
     app.hist_viewport_height = rows_area.height.max(1) as usize;
-    app.adjust_history_scroll(visible.len());
+    crate::app::clamp_history_scroll(
+        &mut app.hist_scroll_offset,
+        app.hist_idx,
+        app.hist_viewport_height,
+        visible.len(),
+    );
 
     if visible.is_empty() {
         let empty_msg = if total_all == 0 {

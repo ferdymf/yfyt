@@ -606,6 +606,7 @@ impl App {
         }
         if confirm_clear_watch_history {
             let removed = self.watch_history.clear();
+            self.filtered_has_watch_badges = false;
             if self.browse_source == BrowseSource::WatchHistory {
                 self.reset_browse_session_cache();
                 self.videos.clear();

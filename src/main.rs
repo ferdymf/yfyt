@@ -216,9 +216,14 @@ fn prepare_mpv_tracker() -> Option<MpvTrackerGuard> {
     Some(guard)
 }
 
-fn parse_mpv_tracker_output(path: &Path, exit_code: Option<i32>) -> PlaybackOutcome {
+fn parse_mpv_tracker_output(
+    path: &Path,
+    exit_code: Option<i32>,
+    spawn_failed: bool,
+) -> PlaybackOutcome {
     let mut outcome = PlaybackOutcome {
         exit_code,
+        spawn_failed,
         ..PlaybackOutcome::default()
     };
     let Ok(content) = fs::read_to_string(path) else {
@@ -885,18 +890,21 @@ fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) -> PlaybackOutcom
             .arg(url);
     }
 
-    let exit_code = cmd
+    let (exit_code, spawn_failed) = match cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
-        .ok()
-        .and_then(|s| s.code());
+    {
+        Ok(status) => (status.code(), false),
+        Err(_) => (None, true),
+    };
 
     match tracker {
-        Some(guard) => parse_mpv_tracker_output(&guard.pos_path, exit_code),
+        Some(guard) => parse_mpv_tracker_output(&guard.pos_path, exit_code, spawn_failed),
         None => PlaybackOutcome {
             exit_code,
+            spawn_failed,
             ..PlaybackOutcome::default()
         },
     }
@@ -1258,7 +1266,7 @@ mod tests {
 
         fs::write(&pos_path, "pos=123.450\ndur=600.000\neof=0\nplayed=1\n").unwrap();
         fs::write(&tmp_path, "partial-temp-file").unwrap();
-        let out = parse_mpv_tracker_output(&pos_path, Some(0));
+        let out = parse_mpv_tracker_output(&pos_path, Some(0), false);
         assert_eq!(out.exit_code, Some(0));
         assert!((out.position_secs.unwrap() - 123.45).abs() < 1e-3);
         assert!((out.duration_secs.unwrap() - 600.0).abs() < 1e-3);

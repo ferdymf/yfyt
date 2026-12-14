@@ -103,6 +103,7 @@ impl App {
             .map(|e| crate::ui::display_width(self.videos[e.video_idx].channel.as_str()))
             .max()
             .unwrap_or(0);
+        self.refresh_filtered_watch_badges();
         self.last_browse_click = None;
 
         // 3. Restore selection cleanly (reset to top match when user edits fuzzy filter)
@@ -122,23 +123,42 @@ impl App {
         self.adjust_scroll();
     }
 
-    /// Cap in-RAM decoded thumbnail buffers (~48 entries) while keeping entries near `selected`
-    /// hot for zero-flicker scrolling and instant rebuild after returning from `mpv`.
+    /// Cap in-RAM encoded thumbnail protocols (48 entries) and Kitty decoded rebuild buffers
+    /// (20 entries) while keeping entries near `selected` hot for zero-flicker scrolling.
     pub(super) fn evict_distant_thumbs(&mut self) {
-        const MAX_RAM_THUMBS: usize = 48;
-        if self.decoded_images.len() <= MAX_RAM_THUMBS {
+        const MAX_RAM_PROTOCOLS: usize = 48;
+        const MAX_RAM_DECODED: usize = 20;
+        if self.thumb_protocols.len() <= MAX_RAM_PROTOCOLS
+            && self.decoded_images.len() <= MAX_RAM_DECODED
+        {
             return;
         }
-        let keep_lo = self.selected.saturating_sub(12);
-        let keep_hi = (self.selected + 24).min(self.filtered.len());
-        let mut keep_ids: HashSet<String> = HashSet::with_capacity(keep_hi.saturating_sub(keep_lo));
-        for entry in self.filtered.get(keep_lo..keep_hi).unwrap_or(&[]) {
-            if let Some(v) = self.videos.get(entry.video_idx) {
-                keep_ids.insert(v.id.clone());
+        if self.thumb_protocols.len() > MAX_RAM_PROTOCOLS {
+            let keep_lo = self.selected.saturating_sub(12);
+            let keep_hi = (self.selected + 24).min(self.filtered.len());
+            let mut keep_ids: HashSet<&str> =
+                HashSet::with_capacity(keep_hi.saturating_sub(keep_lo));
+            for entry in self.filtered.get(keep_lo..keep_hi).unwrap_or(&[]) {
+                if let Some(v) = self.videos.get(entry.video_idx) {
+                    keep_ids.insert(v.id.as_str());
+                }
             }
+            self.thumb_protocols
+                .retain(|id, _| keep_ids.contains(id.as_str()));
         }
-        self.decoded_images.retain(|id, _| keep_ids.contains(id));
-        self.thumb_protocols.retain(|id, _| keep_ids.contains(id));
+        if self.decoded_images.len() > MAX_RAM_DECODED {
+            let keep_lo = self.selected.saturating_sub(6);
+            let keep_hi = (self.selected + 14).min(self.filtered.len());
+            let mut keep_ids: HashSet<&str> =
+                HashSet::with_capacity(keep_hi.saturating_sub(keep_lo));
+            for entry in self.filtered.get(keep_lo..keep_hi).unwrap_or(&[]) {
+                if let Some(v) = self.videos.get(entry.video_idx) {
+                    keep_ids.insert(v.id.as_str());
+                }
+            }
+            self.decoded_images
+                .retain(|id, _| keep_ids.contains(id.as_str()));
+        }
     }
 
     pub fn adjust_scroll(&mut self) {
@@ -285,8 +305,13 @@ impl App {
                             return;
                         }
                         let vid_encode = vid.clone();
+                        // Only keep a separate `DynamicImage` copy for Kitty (whose GPU memory is
+                        // cleared via `a=d,d=A` during mpv playback); other protocols avoid the
+                        // duplicate pixel buffer entirely and decode from OS-cached disk files if needed.
+                        let keep_decoded = picker.protocol_type() == ProtocolType::Kitty;
                         let encoded = tokio::task::spawn_blocking(move || {
-                            let mut proto = picker.new_resize_protocol(img.clone());
+                            let cached_img = keep_decoded.then(|| Arc::new(img.clone()));
+                            let mut proto = picker.new_resize_protocol(img);
                             if target_size.width >= 4
                                 && target_size.height >= 2
                                 && let Some(sz) =
@@ -294,7 +319,7 @@ impl App {
                             {
                                 proto.resize_encode(&Resize::Fit(None), sz);
                             }
-                            (Arc::new(img), proto)
+                            (cached_img, proto)
                         })
                         .await;
                         if gen_counter.load(Ordering::Acquire) != generation {
@@ -304,7 +329,7 @@ impl App {
                             let _ = tx.send(AppMessage::ThumbnailReady {
                                 video_id: vid_encode,
                                 generation,
-                                image: Some(image),
+                                image,
                                 protocol: Box::new(protocol),
                             });
                         } else {
@@ -1271,17 +1296,7 @@ impl App {
         self.download_id = self.download_id.wrapping_add(1);
         let dl_id = self.download_id;
         let (cancel_tx, cancel_rx) = oneshot::channel();
-        let (dl_tx, mut dl_rx) = mpsc::unbounded_channel();
         let app_tx = self.tx.clone();
-
-        tokio::spawn(async move {
-            while let Some(event) = dl_rx.recv().await {
-                let _ = app_tx.send(AppMessage::Download {
-                    download_id: dl_id,
-                    event,
-                });
-            }
-        });
 
         let url = video.url.clone();
         let download_dir = self.config.download_dir.clone();
@@ -1303,7 +1318,12 @@ impl App {
                 js_args,
                 cookie_clone,
                 download_sem,
-                dl_tx,
+                move |event| {
+                    let _ = app_tx.send(AppMessage::Download {
+                        download_id: dl_id,
+                        event,
+                    });
+                },
                 cancel_rx,
             )
             .await;

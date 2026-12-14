@@ -171,6 +171,18 @@ pub fn is_safe_cache_id(id: &str) -> bool {
 /// Atomically write `bytes` to `path` via an exclusive (`create_new`, `0600` on Unix) temporary
 /// sibling file + `fsync` + `rename`, cleaning up the temporary file on any intermediate error.
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_private_atomic_inner(path, bytes, true)
+}
+
+/// Atomically write `bytes` to `path` via an exclusive (`create_new`, `0600` on Unix) temporary
+/// sibling file + `rename` without a synchronous `fsync` barrier. Ideal for frequent interactive
+/// state updates (search/watch history) so key-repeat edits never stall when concurrent downloads
+/// saturate disk I/O.
+pub fn write_private_atomic_fast(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_private_atomic_inner(path, bytes, false)
+}
+
+fn write_private_atomic_inner(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -214,7 +226,12 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
     };
 
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+    let write_res = if sync {
+        file.write_all(bytes).and_then(|()| file.sync_all())
+    } else {
+        file.write_all(bytes)
+    };
+    if let Err(err) = write_res {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(err);

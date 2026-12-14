@@ -11,7 +11,7 @@ use crate::models::DownloadStage;
 
 use super::download::{
     DOWNLOAD_STAGING_SEQ, cleanup_stale_download_staging_inner, create_staging_dir,
-    finalize_staged_downloads, parse_progress_line,
+    finalize_staged_downloads, parse_progress_line, read_download_lines_with_limits,
 };
 use super::innertube::{
     parse_innertube_browse_response, parse_innertube_player_video,
@@ -293,7 +293,9 @@ async fn test_live_ytdlp_fallback_formats_and_cancel_cleanup() {
             vec![],
             None,
             dl_sem,
-            tx,
+            move |ev| {
+                let _ = tx.send(ev);
+            },
             cancel_rx,
         )
         .await;
@@ -947,7 +949,9 @@ async fn test_run_download_queues_and_cancels_before_spawning() {
             vec![],
             None,
             sem,
-            tx,
+            move |ev| {
+                let _ = tx.send(ev);
+            },
             cancel_rx,
         )
         .await;
@@ -1142,4 +1146,72 @@ async fn test_innertube_post_retries_5xx_skips_4xx_and_enforces_size_limit() {
     );
     assert_eq!(hits3.load(Ordering::SeqCst), 1);
     t3.join().unwrap();
+}
+
+#[tokio::test]
+async fn test_read_download_lines_handles_non_utf8_cr_oversize_and_throttling() {
+    use std::io::Cursor;
+
+    let mut raw: Vec<u8> = Vec::new();
+    // 1. Invalid UTF-8 bytes must NOT abort reading or close the pipe
+    raw.extend_from_slice(b"ffmpeg metadata \xff\xfe\x80 garbage\n");
+    // 2. CR-only progress frames (like ffmpeg / yt-dlp without LF)
+    raw.extend_from_slice(b"PROG:dl| 10.0% | 2.0MiB/s | 00:40\r");
+    // 3. Burst within throttle interval -> intermediate 15%/25% coalesced
+    raw.extend_from_slice(b"PROG:dl| 15.0% | 2.5MiB/s | 00:35\r");
+    raw.extend_from_slice(b"PROG:dl| 25.0% | 3.0MiB/s | 00:30\r");
+    // 4. Oversized line (> 64 bytes limit) drained cleanly without losing the next line
+    raw.extend(std::iter::repeat_n(b'x', 512));
+    raw.push(b'\n');
+    raw.extend_from_slice(b"ERROR: non-fatal test diagnostic\n");
+    // 5. 100% and PostProcessing bypass throttle and flush immediately
+    raw.extend_from_slice(b"PROG:dl| 100.0% | 5.0MiB/s | 00:00\n");
+    raw.extend_from_slice(b"PROG:post|started\n");
+
+    let events = std::sync::Mutex::new(Vec::new());
+    read_download_lines_with_limits(
+        Some(Cursor::new(raw)),
+        &|ev| events.lock().unwrap().push(ev),
+        64,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let events = events.into_inner().unwrap();
+    // Expected: Downloading(10%), ErrorLine(...), Downloading(100%), PostProcessing
+    // (15% and 25% were coalesced and superseded by 100%)
+    assert_eq!(events.len(), 4, "unexpected events: {events:?}");
+    assert!(matches!(
+        &events[0],
+        DownloadEvent::Progress(DownloadStage::Downloading { percent, .. }) if (*percent - 10.0).abs() < 1e-6
+    ));
+    assert!(matches!(
+        &events[1],
+        DownloadEvent::ErrorLine(msg) if msg.contains("non-fatal test diagnostic")
+    ));
+    assert!(matches!(
+        &events[2],
+        DownloadEvent::Progress(DownloadStage::Downloading { percent, .. }) if (*percent - 100.0).abs() < 1e-6
+    ));
+    assert!(matches!(
+        &events[3],
+        DownloadEvent::Progress(DownloadStage::PostProcessing)
+    ));
+
+    // Coalesced pending progress flushes on EOF so the last update is never lost
+    let tail_raw = b"PROG:dl| 10.0% | 1MiB/s | 00:50\nPROG:dl| 42.0% | 4MiB/s | 00:10\n".to_vec();
+    let tail_events = std::sync::Mutex::new(Vec::new());
+    read_download_lines_with_limits(
+        Some(Cursor::new(tail_raw)),
+        &|ev| tail_events.lock().unwrap().push(ev),
+        256,
+        Duration::from_secs(5),
+    )
+    .await;
+    let tail_events = tail_events.into_inner().unwrap();
+    assert_eq!(tail_events.len(), 2);
+    assert!(matches!(
+        &tail_events[1],
+        DownloadEvent::Progress(DownloadStage::Downloading { percent, .. }) if (*percent - 42.0).abs() < 1e-6
+    ));
 }

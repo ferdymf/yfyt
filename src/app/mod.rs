@@ -5,6 +5,8 @@ mod search;
 #[cfg(test)]
 mod tests;
 
+pub use search::clamp_history_scroll;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -17,7 +19,7 @@ use image::DynamicImage;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
 use ratatui::layout::{Rect, Size};
-use ratatui_image::picker::Picker;
+use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::StatefulProtocol;
 use ratatui_image::{Resize, ResizeEncodeRender};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -241,6 +243,7 @@ pub struct PlaybackRequest {
 #[derive(Debug, Clone, Default)]
 pub struct PlaybackOutcome {
     pub exit_code: Option<i32>,
+    pub spawn_failed: bool,
     pub position_secs: Option<f64>,
     pub duration_secs: Option<f64>,
     pub eof: bool,
@@ -352,6 +355,7 @@ pub struct App {
     pub filter_input: String,
     pub filtered: Vec<FilteredEntry>,
     pub filtered_max_channel_width: usize,
+    pub filtered_has_watch_badges: bool,
     pub selected: usize,
     pub scroll_offset: usize,
     pub list_viewport_height: usize,
@@ -456,6 +460,7 @@ impl App {
             filter_input: String::new(),
             filtered: Vec::new(),
             filtered_max_channel_width: 0,
+            filtered_has_watch_badges: false,
             selected: 0,
             scroll_offset: 0,
             list_viewport_height: 20,
@@ -695,6 +700,7 @@ impl App {
                 self.reset_browse_session_cache();
                 self.filtered.clear();
                 self.filtered_max_channel_width = 0;
+                self.filtered_has_watch_badges = false;
                 self.selected = 0;
                 self.scroll_offset = 0;
                 self.browse_source = BrowseSource::Search(String::new());
@@ -729,6 +735,8 @@ impl App {
                 self.videos = self.watch_history.to_videos();
                 self.rebuild_filtered(Some(&req.video.id));
                 self.thumbs_dirty = true;
+            } else {
+                self.refresh_filtered_watch_badges();
             }
             if outcome.position_secs.is_some_and(|p| p >= MIN_RESUME_SECS)
                 && let Some(pos) = self.watch_history.resume_position(&req.video.id)
@@ -804,10 +812,17 @@ impl App {
                     4,
                 );
             }
-            None => {
+            None if outcome.spawn_failed => {
                 self.set_toast(
                     ToastKind::Err,
                     "Failed to start mpv — verify that mpv is installed and executable.",
+                    4,
+                );
+            }
+            None => {
+                self.set_toast(
+                    ToastKind::Warn,
+                    "Playback interrupted (mpv terminated by signal).",
                     4,
                 );
             }
@@ -856,17 +871,29 @@ impl App {
             .is_some_and(|v| self.thumbs_in_flight.contains(&v.id))
     }
 
-    pub fn current_thumbnail_protocol_mut(&mut self) -> Option<&mut StatefulProtocol> {
-        let id = self.selected_video()?.id.clone();
-        self.thumb_protocols.get_mut(&id)
+    pub(super) fn refresh_filtered_watch_badges(&mut self) {
+        self.filtered_has_watch_badges = !self.watch_history.is_empty()
+            && self.filtered.iter().any(|entry| {
+                self.videos.get(entry.video_idx).is_some_and(|v| {
+                    matches!(
+                        self.watch_history.status(&v.id),
+                        Some(
+                            crate::watch_history::WatchStatus::InProgress { .. }
+                                | crate::watch_history::WatchStatus::Completed { .. }
+                        )
+                    )
+                })
+            });
     }
 
     /// Called after returning from `mpv`: Kitty's graphics memory was cleared via `a=d,d=A`,
-    /// so we rebuild `StatefulProtocol`s cleanly from our in-RAM `DynamicImage` cache.
+    /// so invalidate cached/in-flight protocols and let the main loop's post-render prefetch
+    /// rebuild them once `on_mpv_exit()` and layout finalize selection and terminal size.
     pub fn reset_protocols_after_mpv(&mut self) {
+        self.thumb_generation.fetch_add(1, Ordering::AcqRel);
         self.thumb_protocols.clear();
+        self.thumbs_in_flight.clear();
         self.thumbs_dirty = true;
-        self.flush_thumbnail_prefetch();
     }
 
     pub(super) fn current_thumb_generation(&self) -> u64 {
@@ -972,12 +999,31 @@ impl App {
             }
         }
         if !handles.is_empty() {
-            let _ = tokio::time::timeout(Duration::from_millis(1500), async move {
-                for h in handles {
-                    let _ = h.await;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
+            for h in &mut handles {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
                 }
-            })
-            .await;
+                let _ = tokio::time::timeout(rem, &mut *h).await;
+            }
+            // Abort any remaining tasks rather than detaching them so RAII `ProcessGroupChild`
+            // kills the process group and `StagingDirGuard` removes partial staging files.
+            let mut aborted_any = false;
+            for h in &handles {
+                if !h.is_finished() {
+                    h.abort();
+                    aborted_any = true;
+                }
+            }
+            if aborted_any {
+                let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                    for h in handles {
+                        let _ = h.await;
+                    }
+                })
+                .await;
+            }
         }
     }
 }
