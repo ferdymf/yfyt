@@ -27,7 +27,7 @@ jobs:
             os: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
             asset: macos-arm64
-            os: macos-latest
+            os: macos-15-intel
           - target: x86_64-apple-darwin
             asset: macos-x86_64
             os: macos-15-intel
@@ -49,10 +49,16 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Smoke test binary
+        shell: bash
         run: |
           BIN="target/${{ matrix.target }}/release/yfyt"
-          "$BIN" --version
-          "$BIN" --help > /dev/null
+          if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" && "$(uname -m)" != "arm64" ]]; then
+            file "$BIN"
+            file "$BIN" | grep -qi "arm64"
+          else
+            "$BIN" --version
+            "$BIN" --help > /dev/null
+          fi
 
       - name: Package release archive
         shell: bash
