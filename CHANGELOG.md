@@ -4,6 +4,22 @@ All notable changes to `yfyt` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-15
+
+### Added
+- **Configurable Download Formats & Concurrent Fragments**: Added `download_fragments` (`1..=16`, default `4` via `--concurrent-fragments`), `video_format` (`"mkv" | "mp4" | "webm"`), and `audio_format` (`"mp3" | "m4a" | "opus" | "flac"`) in `config.toml`, plus live `Video` / `Audio` stream phase labels in the Downloads modal.
+- **Browse Navigation Back-Stack**: Pressing `Esc` after opening a channel (`Ctrl+G`) or Watch History (`Ctrl+H`) now steps back cleanly to the previous Browse results (up to 5 levels) with a dynamic `[Esc] Back` footer hint.
+- **Full Modal Mouse Support**: Added direct mouse click selection, resume toggling, and outside-click dismissal across the Resolution, Cookie Consent, Downloads, Help, and Confirmation modals.
+
+### Changed
+- **Async `mpv` Handoff & Single-Hop Thumbnails**: Switched `mpv` playback supervision to an async loop that keeps draining background download progress/queue events and handles `SIGTERM`/`SIGHUP` gracefully (saving watch progress before exiting); merged thumbnail decode and protocol encoding into a single blocking-pool hop with generation cancellation and parallel cache writes; tuned Tokio to 2 worker threads.
+- **Future-Proof InnerTube Search Parser**: Added `lockupViewModel` video parsing (with content-type filtering to ignore playlist/channel/podcast lockups) to search results and shelves.
+- **CI & Packaging Hardening**: Pinned `gitleaks` to `v8.30.1` in CI, hardened `.gitignore` for local state/keys/archives, documented `--hwdec=no` fallback in `README.md`, and added `gcc-libs` to AUR `PKGBUILD`/`.SRCINFO`.
+
+### Fixed
+- **Main-Thread Synchronized OSC 52 Clipboard**: Routed OSC 52 clipboard fallback sequences through the main TUI event loop between frames so they never race with buffered frame rendering or `mpv`.
+- **Long UTF-8 Download Filenames & Container Muxing**: Capped download output filenames to 180 UTF-8 bytes (`%(title).180B.%(ext)s` + `--trim-filenames 180`) to avoid POSIX `ENAMETOOLONG` errors, and added codec-aware format sorting (`-S`) plus `webm/mkv` fallback for `mp4`/`webm` muxing stability.
+
 ## [0.7.1] - 2026-12-14
 
 ### Changed
