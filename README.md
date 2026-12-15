@@ -30,14 +30,14 @@
 ## Features
 
 - **Fast Native Search**: Queries YouTube directly over HTTP/2 (~0.5s) with background pagination and automatic `yt-dlp` fallback.
-- **Videos, Playlists & Channels**: Open any YouTube video (`&t=` supported), playlist, or channel URL (`/@handle`, `/videos`, `/shorts`, `/streams`) via CLI or Search.
+- **Videos, Playlists & Channels**: Open any YouTube video (`&t=` supported), playlist, or channel URL (`/@handle`, `/videos`, `/shorts`, `/streams`) via CLI or Search, and step back from channels or Watch History with `Esc`.
 - **Thumbnail Previews**: Zero-flicker cached previews via Kitty, iTerm2, Sixel, or Unicode Halfblocks.
 - **Live Fuzzy Filter & Sorting**: Type to filter results instantly, and cycle `Newest` / `Relevance` / `Views` with `Ctrl+O`.
 - **Continue Watching**: Tracks `mpv` playback progress privately and resumes where you left off (`Ctrl+H` or `--history`).
-- **Resolution Picker & Background Downloads**: Pick video quality (with instant background pre-warming) or download video (`Ctrl+D`, MKV/MP4/WebM) and audio (`Ctrl+A`, MP3/M4A/Opus/FLAC) in the background with a live Progress Pill (`Ctrl+T`).
+- **Resolution Picker & Background Downloads**: Pick video quality (with instant background pre-warming) or download video (`Ctrl+D`, MKV/MP4/WebM) and audio (`Ctrl+A`, MP3/M4A/Opus/FLAC) in the background with multi-fragment acceleration, live `Video`/`Audio` phase progress, and a Progress Pill (`Ctrl+T`).
 - **Fish-Style Search History**: Ghost-text autosuggestions (`→` / `Tab`), recent history navigation, and quick delete.
 - **On-Demand Age-Restricted Support**: Cookie-free by default; prompts to forward your local browser cookies to `yt-dlp`/`mpv` only when required.
-- **Responsive & Mouse-Ready**: Adapts cleanly to wide, `80×24`, and narrow splits with click, double-click, and scroll support.
+- **Responsive & Mouse-Ready**: Adapts cleanly to wide, `80×24`, and narrow splits with click, double-click, scroll, and full modal mouse support.
 
 ---
 
@@ -169,10 +169,11 @@ yfyt --help                              # View all CLI flags & options
 | `Esc` / `Ctrl+C` | Return to previous results / quit |
 
 ### Modals
-| Key | Action |
+| Key / Mouse | Action |
 |---|---|
 | `↑` / `↓` / `j` / `k` | Navigate list or scroll Help |
-| `Enter` | Confirm *(skips loading straight to `Best (auto)` in picker)* |
+| `Enter` | Confirm *(skips loading straight to `Best (auto)` / `Audio only` in picker)* |
+| Click / outside click | Select option, toggle resume, or dismiss modal |
 | `0` / `R` | Toggle resume vs. start from `0:00` *(Resolution modal)* |
 | `B` / `Esc` | Send active downloads to background *(Downloads modal)* |
 | `R` / `X` / `C` | Retry failed/cancelled, cancel/remove, or clear finished downloads |
