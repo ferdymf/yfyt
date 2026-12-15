@@ -1,10 +1,15 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use image::DynamicImage;
+use ratatui::layout::Size;
+use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::StatefulProtocol;
+use ratatui_image::{Resize, ResizeEncodeRender};
 
 use crate::config::{CACHE_MAX_BYTES, CACHE_TARGET_BYTES};
 use crate::models::is_safe_cache_id;
@@ -168,34 +173,101 @@ fn find_existing_cached_thumb_with_hint(
     None
 }
 
-/// Fetch thumbnail (disk cache hit -> instant, otherwise HTTP/2 download -> atomic cache write)
-/// and decode into a `DynamicImage` on a blocking thread.
-pub async fn load_or_fetch_thumbnail(
+fn encode_thumbnail_protocol(
+    picker: &Picker,
+    img: DynamicImage,
+    target_size: Size,
+) -> (Option<Arc<DynamicImage>>, StatefulProtocol) {
+    // Only keep a separate `DynamicImage` copy for Kitty (whose GPU memory is cleared via
+    // `a=d,d=A` during mpv playback); other protocols avoid the duplicate pixel buffer entirely
+    // and decode from OS-cached disk files if needed.
+    let keep_decoded = picker.protocol_type() == ProtocolType::Kitty;
+    let cached_img = keep_decoded.then(|| Arc::new(img.clone()));
+    let mut proto = picker.new_resize_protocol(img);
+    if target_size.width >= 4
+        && target_size.height >= 2
+        && let Some(sz) = proto.needs_resize(&Resize::Fit(None), target_size)
+    {
+        proto.resize_encode(&Resize::Fit(None), sz);
+    }
+    (cached_img, proto)
+}
+
+fn write_cached_thumb_bytes(cache_dir: &Path, target_path: &Path, raw: &[u8]) {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut tmp = target_path.as_os_str().to_os_string();
+    tmp.push(format!(".{pid}.{seq}.part"));
+    let tmp_path = PathBuf::from(tmp);
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+    {
+        if file.write_all(raw).is_ok() {
+            drop(file);
+            if fs::rename(&tmp_path, target_path).is_ok() {
+                let writes = CACHE_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+                if writes.is_multiple_of(64) {
+                    let bg_dir = cache_dir.to_path_buf();
+                    tokio::task::spawn_blocking(move || cleanup_cache(&bg_dir));
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+            }
+        } else {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+/// Fetch thumbnail (disk cache hit -> single-hop decode+encode; cache miss -> HTTP/2 download ->
+/// single-hop decode+encode with parallel background disk cache write).
+#[allow(clippy::too_many_arguments)]
+pub async fn load_or_fetch_and_encode_thumbnail(
     client: reqwest::Client,
     cache_dir: PathBuf,
     video_id: String,
     thumb_url: String,
-) -> Option<DynamicImage> {
+    picker: Arc<Picker>,
+    target_size: Size,
+    gen_counter: Arc<AtomicU64>,
+    generation: u64,
+) -> Option<(Option<Arc<DynamicImage>>, StatefulProtocol)> {
     if !thumb_url.starts_with("https://") || !is_safe_cache_id(&video_id) {
         return None;
     }
 
-    // 1. Check existing disk cache (trying URL's expected extension first -> 1 stat syscall)
+    // 1. Check existing disk cache & encode protocol in a single blocking-pool hop
     let preferred_ext = thumb_ext_from_url(&thumb_url);
     let cache_dir_lookup = cache_dir.clone();
     let vid_lookup = video_id.clone();
-    if let Ok(Some(img)) = tokio::task::spawn_blocking(move || {
+    let picker_hit = picker.clone();
+    let gen_hit = gen_counter.clone();
+    if let Ok(Some(encoded)) = tokio::task::spawn_blocking(move || {
+        if gen_hit.load(Ordering::Acquire) != generation {
+            return None;
+        }
         let existing =
             find_existing_cached_thumb_with_hint(&cache_dir_lookup, &vid_lookup, preferred_ext)?;
         let bytes = fs::read(&existing).ok()?;
         if bytes.is_empty() {
             return None;
         }
-        decode_and_downscale_thumbnail(&bytes)
+        let img = decode_and_downscale_thumbnail(&bytes)?;
+        if gen_hit.load(Ordering::Acquire) != generation {
+            return None;
+        }
+        Some(encode_thumbnail_protocol(&picker_hit, img, target_size))
     })
     .await
     {
-        return Some(img);
+        return Some(encoded);
+    }
+
+    if gen_counter.load(Ordering::Acquire) != generation {
+        return None;
     }
 
     // 2. Download over pooled HTTP/2 client with strict 10 MiB body cap
@@ -224,44 +296,22 @@ pub async fn load_or_fetch_thumbnail(
         }
         raw.extend_from_slice(&chunk);
     }
-    if raw.is_empty() {
+    if raw.is_empty() || gen_counter.load(Ordering::Acquire) != generation {
         return None;
     }
 
-    // 3. Atomic write to disk cache (exclusive .part -> rename) + decode on blocking pool
+    // 3. Decode + encode in a single blocking hop; persist validated bytes to disk in parallel
     let target_path = thumb_cache_path(&cache_dir, &video_id, &thumb_url);
 
     tokio::task::spawn_blocking(move || {
         let img = decode_and_downscale_thumbnail(&raw)?;
         if let Some(path) = target_path {
-            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let pid = std::process::id();
-            let mut tmp = path.as_os_str().to_os_string();
-            tmp.push(format!(".{pid}.{seq}.part"));
-            let tmp_path = PathBuf::from(tmp);
-            if let Ok(mut file) = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-            {
-                if file.write_all(&raw).is_ok() {
-                    drop(file);
-                    if fs::rename(&tmp_path, &path).is_ok() {
-                        let writes = CACHE_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-                        if writes.is_multiple_of(64) {
-                            let bg_dir = cache_dir.clone();
-                            tokio::task::spawn_blocking(move || cleanup_cache(&bg_dir));
-                        }
-                    } else {
-                        let _ = fs::remove_file(&tmp_path);
-                    }
-                } else {
-                    drop(file);
-                    let _ = fs::remove_file(&tmp_path);
-                }
-            }
+            tokio::task::spawn_blocking(move || write_cached_thumb_bytes(&cache_dir, &path, &raw));
         }
-        Some(img)
+        if gen_counter.load(Ordering::Acquire) != generation {
+            return None;
+        }
+        Some(encode_thumbnail_protocol(&picker, img, target_size))
     })
     .await
     .ok()

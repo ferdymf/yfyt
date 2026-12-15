@@ -9,8 +9,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{Semaphore, oneshot};
 
+use crate::config::{AudioDownloadFormat, VideoDownloadFormat};
 use crate::cookies::{CookieSource, is_cookie_read_error};
-use crate::models::{DownloadStage, sanitize_text};
+use crate::models::{DownloadStage, DownloadStreamPhase, sanitize_text};
 
 use super::ytdlp::{ProcessGroupChild, terminate_child};
 
@@ -21,8 +22,14 @@ const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub enum DownloadKind {
-    Video { format: String, label: String },
-    AudioMp3,
+    Video {
+        format: String,
+        label: String,
+        container: VideoDownloadFormat,
+    },
+    Audio {
+        format: AudioDownloadFormat,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +239,7 @@ pub async fn run_download<F>(
     url: String,
     kind: DownloadKind,
     download_dir: PathBuf,
+    download_fragments: u8,
     ytdlp_js_args: Vec<String>,
     cookie_source: Option<CookieSource>,
     download_sem: Arc<Semaphore>,
@@ -280,9 +288,11 @@ pub async fn run_download<F>(
         }
     };
 
+    // Cap title at 180 UTF-8 bytes (`%(title).180B`) + `--trim-filenames 180` so long CJK/emoji
+    // titles never hit the 255-byte POSIX NAME_MAX limit once `.fXXX.ext.part` or ` (2)` is added.
     let output_tmpl = staging_guard
         .0
-        .join("%(title)s.%(ext)s")
+        .join("%(title).180B.%(ext)s")
         .to_string_lossy()
         .into_owned();
 
@@ -290,11 +300,17 @@ pub async fn run_download<F>(
     cmd.args([
         "--progress",
         "--newline",
+        "--trim-filenames",
+        "180",
         "--progress-template",
-        "download:PROG:dl|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+        "download:PROG:dl|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.vcodec)s|%(info.acodec)s",
         "--progress-template",
         "postprocess:PROG:post|%(progress.status)s",
     ]);
+    let fragments = download_fragments.clamp(1, 16);
+    if fragments > 1 {
+        cmd.args(["--concurrent-fragments", &fragments.to_string()]);
+    }
     if cookie_source.is_none() {
         cmd.arg("--no-warnings");
     }
@@ -304,12 +320,17 @@ pub async fn run_download<F>(
     }
 
     match &kind {
-        DownloadKind::Video { format, .. } => {
+        DownloadKind::Video {
+            format, container, ..
+        } => {
+            if let Some(sort_order) = container.ytdlp_format_sort() {
+                cmd.args(["-S", sort_order]);
+            }
             cmd.args([
                 "-f",
                 format,
                 "--merge-output-format",
-                "mkv",
+                container.merge_output_format(),
                 "--no-overwrites",
                 "-o",
                 &output_tmpl,
@@ -317,11 +338,11 @@ pub async fn run_download<F>(
                 &url,
             ]);
         }
-        DownloadKind::AudioMp3 => {
+        DownloadKind::Audio { format } => {
             cmd.args([
                 "-x",
                 "--audio-format",
-                "mp3",
+                format.as_ytdlp_ext(),
                 "--audio-quality",
                 "0",
                 "--no-overwrites",
@@ -465,6 +486,7 @@ pub(super) async fn read_download_lines_with_limits<R, F>(
     let mut line_buf: Vec<u8> = Vec::with_capacity(256.min(max_line_bytes));
     let mut truncated = false;
     let mut last_dl_progress: Option<Instant> = None;
+    let mut last_dl_phase: Option<DownloadStreamPhase> = None;
     let mut pending_dl_progress: Option<DownloadEvent> = None;
 
     loop {
@@ -476,6 +498,9 @@ pub(super) async fn read_download_lines_with_limits<R, F>(
                 res = stream.read(&mut chunk) => Some(res),
                 _ = tokio::time::sleep_until(flush_at) => {
                     if let Some(ev) = pending_dl_progress.take() {
+                        if let DownloadEvent::Progress(DownloadStage::Downloading { phase, .. }) = &ev {
+                            last_dl_phase = *phase;
+                        }
                         last_dl_progress = Some(Instant::now());
                         emit(ev);
                     }
@@ -498,6 +523,7 @@ pub(super) async fn read_download_lines_with_limits<R, F>(
                         &line,
                         emit,
                         &mut last_dl_progress,
+                        &mut last_dl_phase,
                         &mut pending_dl_progress,
                         progress_interval,
                     );
@@ -517,6 +543,7 @@ pub(super) async fn read_download_lines_with_limits<R, F>(
                                 &line,
                                 emit,
                                 &mut last_dl_progress,
+                                &mut last_dl_phase,
                                 &mut pending_dl_progress,
                                 progress_interval,
                             );
@@ -542,6 +569,7 @@ fn dispatch_download_line<F: Fn(DownloadEvent)>(
     line: &str,
     emit: &F,
     last_dl_progress: &mut Option<Instant>,
+    last_dl_phase: &mut Option<DownloadStreamPhase>,
     pending_dl_progress: &mut Option<DownloadEvent>,
     progress_interval: Duration,
 ) {
@@ -549,13 +577,16 @@ fn dispatch_download_line<F: Fn(DownloadEvent)>(
         return;
     };
     match ev {
-        DownloadEvent::Progress(DownloadStage::Downloading { percent, .. }) => {
+        DownloadEvent::Progress(DownloadStage::Downloading { percent, phase, .. }) => {
+            let phase_changed = phase != *last_dl_phase;
             let due = progress_interval.is_zero()
                 || percent >= 100.0
+                || phase_changed
                 || last_dl_progress.is_none_or(|t| t.elapsed() >= progress_interval);
             if due {
                 *pending_dl_progress = None;
                 *last_dl_progress = Some(Instant::now());
+                *last_dl_phase = phase;
                 emit(ev);
             } else {
                 *pending_dl_progress = Some(ev);
@@ -581,6 +612,22 @@ pub(super) fn parse_progress_line(
     }
 }
 
+fn is_present_codec(raw: Option<&str>) -> Option<bool> {
+    let s = raw?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("NA") || s.eq_ignore_ascii_case("N/A") {
+        return None;
+    }
+    Some(!s.eq_ignore_ascii_case("none"))
+}
+
+fn parse_stream_phase(vcodec: Option<&str>, acodec: Option<&str>) -> Option<DownloadStreamPhase> {
+    match (is_present_codec(vcodec), is_present_codec(acodec)) {
+        (Some(true), Some(false)) => Some(DownloadStreamPhase::Video),
+        (Some(false), Some(true)) => Some(DownloadStreamPhase::Audio),
+        _ => None,
+    }
+}
+
 fn parse_download_line(line: &str) -> Option<DownloadEvent> {
     let trimmed = line.trim();
     if let Some(rest) = trimmed.strip_prefix("PROG:dl|") {
@@ -588,6 +635,7 @@ fn parse_download_line(line: &str) -> Option<DownloadEvent> {
         let pct_raw = parts.next().unwrap_or("0");
         let speed_raw = parts.next().unwrap_or("").trim();
         let eta_raw = parts.next().unwrap_or("").trim();
+        let phase = parse_stream_phase(parts.next(), parts.next());
 
         let pct_clean = pct_raw.replace(['%', ' '], "");
         let percent = pct_clean
@@ -623,6 +671,7 @@ fn parse_download_line(line: &str) -> Option<DownloadEvent> {
             percent,
             speed,
             eta,
+            phase,
         }))
     } else if trimmed.starts_with("PROG:post") {
         Some(DownloadEvent::Progress(DownloadStage::PostProcessing))

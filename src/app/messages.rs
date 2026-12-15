@@ -19,6 +19,7 @@ impl App {
                 }
                 if is_first_page {
                     self.is_searching = false;
+                    self.browse_back_stack.clear();
                     self.reset_browse_session_cache();
                     if let Some(q) = query {
                         self.browse_source = BrowseSource::Search(q.clone());
@@ -68,6 +69,7 @@ impl App {
                 let video = *video;
                 self.is_searching = false;
                 self.is_loading_more = false;
+                self.browse_back_stack.clear();
                 self.reset_browse_session_cache();
                 self.continuation = None;
                 self.browse_source = BrowseSource::DirectVideo(video.title.clone());
@@ -97,6 +99,11 @@ impl App {
             } => {
                 if search_id != self.search_id {
                     return false;
+                }
+                if self.screen == Screen::Browse && !self.videos.is_empty() {
+                    self.push_browse_snapshot();
+                } else {
+                    self.browse_back_stack.clear();
                 }
                 self.is_searching = false;
                 self.is_loading_more = false;
@@ -425,16 +432,23 @@ impl App {
                 let mut changed = false;
                 if let Some(pos) = self.downloads.iter().position(|j| j.id == download_id) {
                     let job = &mut self.downloads[pos];
-                    let is_audio = matches!(job.kind, DownloadKind::AudioMp3);
+                    let is_audio = matches!(job.kind, DownloadKind::Audio { .. });
                     match event {
                         DownloadEvent::Progress(s) => {
                             let stage_changed =
                                 std::mem::discriminant(&job.stage) != std::mem::discriminant(&s);
+                            let phase_changed = matches!(
+                                (&job.stage, &s),
+                                (
+                                    DownloadStage::Downloading { phase: p1, .. },
+                                    DownloadStage::Downloading { phase: p2, .. }
+                                ) if p1 != p2
+                            );
                             job.stage = s;
                             // When the Downloads modal is hidden, the 80ms animation tick already
                             // updates the top-bar Progress Pill; only force immediate redraws on
-                            // stage transitions or when the modal is open.
-                            if modal_open || stage_changed {
+                            // stage/phase transitions or when the modal is open.
+                            if modal_open || stage_changed || phase_changed {
                                 changed = true;
                             }
                         }
@@ -607,10 +621,11 @@ impl App {
             }
             AppMessage::ClipboardDone(res) => {
                 match res {
-                    Ok("OSC 52") => {
+                    Ok(ClipboardOutcome::Osc52(seq)) => {
+                        self.pending_osc52 = Some(seq);
                         self.set_toast(ToastKind::Ok, "URL copied via OSC 52.", 2);
                     }
-                    Ok(_) => {
+                    Ok(ClipboardOutcome::Command(_)) => {
                         self.set_toast(ToastKind::Ok, "URL copied to clipboard.", 2);
                     }
                     Err(e) => {

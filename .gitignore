@@ -11,15 +11,22 @@
 *.key
 *.p12
 *.pfx
+id_rsa
+id_ed25519
+*.sqlite
+*.sqlite3
 
 # Local yfyt test/runtime files
 *cookies*.txt
 config.toml
+search_history
 watch_history.json
+cookie_browser
 .yfyt-dl-*
 
 # Release & AUR packaging artifacts
 /dist/
+SHA256SUMS.txt
 packaging/aur/pkg/
 packaging/aur/src/
 packaging/aur/*.tar.*

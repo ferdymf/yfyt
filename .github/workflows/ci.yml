@@ -63,7 +63,7 @@ jobs:
           fetch-depth: 0
 
       - name: Scan secrets (gitleaks)
-        run: docker run --rm -v "${{ github.workspace }}:/repo" ghcr.io/gitleaks/gitleaks:latest git /repo --redact --verbose
+        run: docker run --rm -v "${{ github.workspace }}:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --redact --verbose
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2

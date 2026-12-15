@@ -19,14 +19,14 @@ use image::DynamicImage;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
 use ratatui::layout::{Rect, Size};
-use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
 use ratatui_image::{Resize, ResizeEncodeRender};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::cache::load_or_fetch_thumbnail;
-use crate::clipboard::copy_to_clipboard;
+use crate::cache::load_or_fetch_and_encode_thumbnail;
+use crate::clipboard::{ClipboardOutcome, copy_to_clipboard};
 use crate::config::{AppConfig, DefaultQuality, LaunchMode};
 use crate::cookies::{
     CookieSource, DetectedBrowser, clear_saved_cookie_source, detect_system_browsers,
@@ -50,6 +50,7 @@ pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴"
 const DOUBLE_CLICK_MS: u64 = 400;
 const FORMAT_PREWARM_DEBOUNCE_MS: u64 = 350;
 const MAX_FORMAT_CACHE_ENTRIES: usize = 128;
+const MAX_BROWSE_BACK_STACK: usize = 5;
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 
 #[derive(Debug)]
@@ -73,6 +74,19 @@ pub enum BrowseSource {
     Playlist(String),
     Channel(String),
     WatchHistory,
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowseSnapshot {
+    pub browse_source: BrowseSource,
+    pub active_query: String,
+    pub videos: Vec<Video>,
+    pub continuation: Option<Continuation>,
+    pub sort_mode: SortMode,
+    pub filter_input: String,
+    pub selected_video_id: Option<String>,
+    pub selected: usize,
+    pub scroll_offset: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -153,7 +167,7 @@ impl DownloadJob {
 
     pub fn short_kind_label(&self) -> &str {
         match &self.kind {
-            DownloadKind::AudioMp3 => "MP3",
+            DownloadKind::Audio { format } => format.display_label(),
             DownloadKind::Video { label, .. } => label.split("  ·").next().unwrap_or(label),
         }
     }
@@ -313,7 +327,7 @@ pub enum AppMessage {
         download_id: u64,
         event: DownloadEvent,
     },
-    ClipboardDone(Result<&'static str, String>),
+    ClipboardDone(Result<ClipboardOutcome, String>),
 }
 
 pub struct App {
@@ -326,6 +340,8 @@ pub struct App {
     pub modal: Option<Modal>,
     pub should_quit: bool,
     pub pending_playback: Option<PlaybackRequest>,
+    /// Deferred OSC 52 escape sequence written on the main TUI thread strictly between frames.
+    pub pending_osc52: Option<String>,
 
     // Search screen state
     pub history: SearchHistory,
@@ -342,6 +358,7 @@ pub struct App {
 
     // Browse state
     pub browse_source: BrowseSource,
+    pub browse_back_stack: Vec<BrowseSnapshot>,
     pub active_query: String,
     pub search_id: u64,
     pub download_id: u64,
@@ -367,6 +384,7 @@ pub struct App {
     // Mouse double-click tracking
     last_browse_click: Option<(usize, Instant)>,
     last_history_click: Option<(usize, Instant)>,
+    last_cookie_click: Option<(usize, Instant)>,
 
     // Caches
     pub decoded_images: HashMap<String, Arc<DynamicImage>>,
@@ -435,6 +453,7 @@ impl App {
             modal: None,
             should_quit: false,
             pending_playback: None,
+            pending_osc52: None,
             history,
             watch_history,
             search_input: String::new(),
@@ -447,6 +466,7 @@ impl App {
             loading_label: String::new(),
             search_error: None,
             browse_source: BrowseSource::Search(String::new()),
+            browse_back_stack: Vec::new(),
             active_query: String::new(),
             search_id: 0,
             download_id: 0,
@@ -470,6 +490,7 @@ impl App {
             matcher: Matcher::new(NucleoConfig::DEFAULT),
             last_browse_click: None,
             last_history_click: None,
+            last_cookie_click: None,
             decoded_images: HashMap::new(),
             thumb_protocols: HashMap::new(),
             thumbs_in_flight: HashSet::new(),
@@ -635,6 +656,75 @@ impl App {
         (None, false)
     }
 
+    pub(super) fn push_browse_snapshot(&mut self) {
+        if self.screen != Screen::Browse || self.videos.is_empty() {
+            return;
+        }
+        let snap = BrowseSnapshot {
+            browse_source: self.browse_source.clone(),
+            active_query: self.active_query.clone(),
+            videos: self.videos.clone(),
+            continuation: self.continuation.clone(),
+            sort_mode: self.sort_mode,
+            filter_input: self.filter_input.clone(),
+            selected_video_id: self.selected_video().map(|v| v.id.clone()),
+            selected: self.selected,
+            scroll_offset: self.scroll_offset,
+        };
+        if self.browse_back_stack.len() >= MAX_BROWSE_BACK_STACK {
+            self.browse_back_stack.remove(0);
+        }
+        self.browse_back_stack.push(snap);
+    }
+
+    pub(super) fn pop_browse_snapshot(&mut self) -> bool {
+        while let Some(snap) = self.browse_back_stack.pop() {
+            let videos = if snap.browse_source == BrowseSource::WatchHistory {
+                self.watch_history.to_videos()
+            } else {
+                snap.videos
+            };
+            if videos.is_empty() {
+                continue;
+            }
+            if let Some(handle) = self.search_task.take() {
+                handle.abort();
+            }
+            if let Some(handle) = self.load_more_task.take() {
+                handle.abort();
+            }
+            if let Some(handle) = self.probe_task.take() {
+                handle.abort();
+            }
+            self.abort_format_prewarm();
+            self.search_id = self.search_id.wrapping_add(1);
+            self.is_searching = false;
+            self.is_loading_more = false;
+            self.search_error = None;
+            self.url_start_override = None;
+            self.last_browse_click = None;
+            self.browse_source = snap.browse_source;
+            self.active_query = snap.active_query;
+            self.videos = videos;
+            self.continuation = snap.continuation;
+            self.sort_mode = snap.sort_mode;
+            self.filter_input = snap.filter_input;
+            self.selected = snap.selected;
+            self.scroll_offset = snap.scroll_offset;
+            self.thumb_generation.fetch_add(1, Ordering::AcqRel);
+            self.thumbs_in_flight.clear();
+            self.thumbs_failed.clear();
+            self.screen = Screen::Browse;
+            self.rebuild_filtered(snap.selected_video_id.as_deref());
+            self.scroll_offset = snap.scroll_offset;
+            self.adjust_scroll();
+            self.evict_distant_thumbs();
+            self.thumbs_dirty = true;
+            return true;
+        }
+        false
+    }
+
     pub fn open_watch_history(&mut self) {
         if self.watch_history.is_empty() {
             self.set_toast(
@@ -643,6 +733,15 @@ impl App {
                 3,
             );
             return;
+        }
+
+        if self.screen == Screen::Browse
+            && !self.videos.is_empty()
+            && self.browse_source != BrowseSource::WatchHistory
+        {
+            self.push_browse_snapshot();
+        } else if self.screen != Screen::Browse {
+            self.browse_back_stack.clear();
         }
 
         if let Some(handle) = self.search_task.take() {
@@ -697,14 +796,16 @@ impl App {
         if self.watch_history.remove(video_id) {
             self.videos = self.watch_history.to_videos();
             if self.videos.is_empty() {
-                self.reset_browse_session_cache();
-                self.filtered.clear();
-                self.filtered_max_channel_width = 0;
-                self.filtered_has_watch_badges = false;
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.browse_source = BrowseSource::Search(String::new());
-                self.open_search_screen();
+                if !self.pop_browse_snapshot() {
+                    self.reset_browse_session_cache();
+                    self.filtered.clear();
+                    self.filtered_max_channel_width = 0;
+                    self.filtered_has_watch_badges = false;
+                    self.selected = 0;
+                    self.scroll_offset = 0;
+                    self.browse_source = BrowseSource::Search(String::new());
+                    self.open_search_screen();
+                }
                 self.set_toast(ToastKind::Ok, "Removed last watch history entry.", 2);
             } else {
                 self.rebuild_filtered(None);
@@ -1030,10 +1131,19 @@ impl App {
 
 pub(super) fn same_download_kind(a: &DownloadKind, b: &DownloadKind) -> bool {
     match (a, b) {
-        (DownloadKind::AudioMp3, DownloadKind::AudioMp3) => true,
-        (DownloadKind::Video { format: fa, .. }, DownloadKind::Video { format: fb, .. }) => {
-            fa == fb
-        }
+        (DownloadKind::Audio { format: fa }, DownloadKind::Audio { format: fb }) => fa == fb,
+        (
+            DownloadKind::Video {
+                format: fa,
+                container: ca,
+                ..
+            },
+            DownloadKind::Video {
+                format: fb,
+                container: cb,
+                ..
+            },
+        ) => fa == fb && ca == cb,
         _ => false,
     }
 }

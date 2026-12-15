@@ -7,14 +7,15 @@ use serde_json::json;
 use tokio::process::Command;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use crate::models::DownloadStage;
+use crate::config::{AudioDownloadFormat, VideoDownloadFormat};
+use crate::models::{DownloadStage, DownloadStreamPhase};
 
 use super::download::{
     DOWNLOAD_STAGING_SEQ, cleanup_stale_download_staging_inner, create_staging_dir,
     finalize_staged_downloads, parse_progress_line, read_download_lines_with_limits,
 };
 use super::innertube::{
-    parse_innertube_browse_response, parse_innertube_player_video,
+    collect_section_list_items, parse_innertube_browse_response, parse_innertube_player_video,
     parse_innertube_playlist_response, parse_video_renderer, post_innertube_json_with_limit,
 };
 use super::url::{normalize_thumb_url, parse_youtube_timestamp};
@@ -63,24 +64,47 @@ fn test_parse_progress_line_edge_cases() {
             percent,
             speed,
             eta,
+            phase,
         }) => {
             assert_eq!(percent, 0.0);
             assert_eq!(speed, "0B/s");
             assert_eq!(eta, "--:--");
+            assert_eq!(phase, None);
         }
         other => panic!("unexpected event: {other:?}"),
     }
 
-    parse_progress_line("PROG:dl| 42.5% | 5.2MiB/s | 00:12 ", &tx);
+    parse_progress_line("PROG:dl| 42.5% | 5.2MiB/s | 00:12 | vp9 | none ", &tx);
     match rx.try_recv().unwrap() {
         DownloadEvent::Progress(DownloadStage::Downloading {
             percent,
             speed,
             eta,
+            phase,
         }) => {
             assert!((percent - 42.5).abs() < 1e-6);
             assert_eq!(speed, "5.2MiB/s");
             assert_eq!(eta, "00:12");
+            assert_eq!(phase, Some(DownloadStreamPhase::Video));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    parse_progress_line("PROG:dl| 88.0% | 1.1MiB/s | 00:02 | none | opus ", &tx);
+    match rx.try_recv().unwrap() {
+        DownloadEvent::Progress(DownloadStage::Downloading { phase, .. }) => {
+            assert_eq!(phase, Some(DownloadStreamPhase::Audio));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    parse_progress_line("PROG:dl| 50.0% | 3.0MiB/s | 00:05 | avc1 | mp4a ", &tx);
+    match rx.try_recv().unwrap() {
+        DownloadEvent::Progress(DownloadStage::Downloading { phase, .. }) => {
+            assert_eq!(
+                phase, None,
+                "muxed stream must not show single-stream phase"
+            );
         }
         other => panic!("unexpected event: {other:?}"),
     }
@@ -288,8 +312,10 @@ async fn test_live_ytdlp_fallback_formats_and_cancel_cleanup() {
             DownloadKind::Video {
                 format: "bestvideo[vcodec!*=av01]+bestaudio/best".to_string(),
                 label: "Best (auto)".to_string(),
+                container: VideoDownloadFormat::Mkv,
             },
             dl_dir,
+            4,
             vec![],
             None,
             dl_sem,
@@ -944,8 +970,11 @@ async fn test_run_download_queues_and_cancels_before_spawning() {
     let handle = tokio::spawn(async move {
         run_download(
             "https://www.youtube.com/watch?v=5C_HPTJg5ek".to_string(),
-            DownloadKind::AudioMp3,
+            DownloadKind::Audio {
+                format: AudioDownloadFormat::Mp3,
+            },
             dl_dir,
+            4,
             vec![],
             None,
             sem,
@@ -1214,4 +1243,54 @@ async fn test_read_download_lines_handles_non_utf8_cr_oversize_and_throttling() 
         &tail_events[1],
         DownloadEvent::Progress(DownloadStage::Downloading { percent, .. }) if (*percent - 42.0).abs() < 1e-6
     ));
+}
+
+#[test]
+fn test_search_section_parses_video_lockup_and_ignores_playlist_lockup() {
+    let sections = vec![json!({
+        "itemSectionRenderer": {
+            "contents": [
+                {
+                    "lockupViewModel": {
+                        "contentId": "5C_HPTJg5ek",
+                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "Rust in 100 Seconds" },
+                                "metadata": {
+                                    "contentMetadataViewModel": {
+                                        "metadataRows": [
+                                            { "metadataParts": [{ "text": { "content": "Fireship" } }] },
+                                            { "metadataParts": [
+                                                { "text": { "content": "2.8M views" } },
+                                                { "text": { "content": "3 years ago" } }
+                                            ]}
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "lockupViewModel": {
+                        "contentId": "dQw4w9WgXcQ",
+                        "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "Playlist Lockup Must Skip" }
+                            }
+                        }
+                    }
+                }
+            ]
+        }
+    })];
+    let mut seen = std::collections::HashSet::new();
+    let mut videos = Vec::new();
+    let mut cont = None;
+    collect_section_list_items(&sections, 0, &mut seen, &mut videos, &mut cont);
+    assert_eq!(videos.len(), 1);
+    assert_eq!(videos[0].id, "5C_HPTJg5ek");
+    assert_eq!(videos[0].channel, "Fireship");
 }

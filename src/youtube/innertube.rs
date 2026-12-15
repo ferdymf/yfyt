@@ -286,7 +286,7 @@ pub async fn search_innertube_page(
     })
 }
 
-fn collect_section_list_items(
+pub(super) fn collect_section_list_items(
     sections: &[Value],
     rank_offset: usize,
     seen_ids: &mut HashSet<String>,
@@ -325,13 +325,26 @@ fn extract_item_videos(
         {
             videos.push(video);
         }
+    } else if let Some(lv) = item.get("lockupViewModel") {
+        if let Some(video) = parse_lockup_view_model(lv, rank_offset + videos.len(), None, None)
+            && seen_ids.insert(video.id.clone())
+        {
+            videos.push(video);
+        }
     } else if let Some(shelf_items) = item
         .pointer("/shelfRenderer/content/verticalListRenderer/items")
         .and_then(Value::as_array)
     {
         for sub in shelf_items {
-            if let Some(vr) = sub.get("videoRenderer")
-                && let Some(video) = parse_video_renderer(vr, rank_offset + videos.len())
+            if let Some(vr) = sub.get("videoRenderer") {
+                if let Some(video) = parse_video_renderer(vr, rank_offset + videos.len())
+                    && seen_ids.insert(video.id.clone())
+                {
+                    videos.push(video);
+                }
+            } else if let Some(lv) = sub.get("lockupViewModel")
+                && let Some(video) =
+                    parse_lockup_view_model(lv, rank_offset + videos.len(), None, None)
                 && seen_ids.insert(video.id.clone())
             {
                 videos.push(video);
@@ -1153,6 +1166,11 @@ fn parse_lockup_view_model(
     default_channel: Option<&str>,
     default_channel_url: Option<&str>,
 ) -> Option<Video> {
+    if let Some(ct) = lv.get("contentType").and_then(Value::as_str)
+        && !matches!(ct, "LOCKUP_CONTENT_TYPE_VIDEO" | "LOCKUP_CONTENT_TYPE_CLIP")
+    {
+        return None;
+    }
     let id = lv.get("contentId")?.as_str()?;
     if !is_valid_video_id(id) {
         return None;

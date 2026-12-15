@@ -11,6 +11,7 @@ use crate::models::{FormatOption, SortMode, sanitize_text};
 pub const HISTORY_MAX: usize = 500;
 pub const CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024; // 200 MB
 pub const CACHE_TARGET_BYTES: u64 = 180 * 1024 * 1024; // 180 MB target watermark after eviction
+pub const DEFAULT_DOWNLOAD_FRAGMENTS: u8 = 4;
 
 pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# yfyt configuration file
 # Precedence: CLI flags > Environment variables (YFYT_*) > config.toml > defaults
@@ -34,6 +35,11 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# yfyt configuration file
 
 # Force yt-dlp search backend instead of fast native InnerTube API
 # force_ytdlp_search = false
+
+# Download settings (concurrent DASH/HLS fragments: 1..=16; default 4)
+# download_fragments = 4
+# video_format = "mkv"    # "mkv" | "mp4" | "webm"
+# audio_format = "mp3"    # "mp3" | "m4a" | "opus" | "flac"
 
 # Override default directories (supports leading "~/")
 # cache_dir = "~/.cache/yfyt"
@@ -159,6 +165,91 @@ impl IconMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoDownloadFormat {
+    Mkv,
+    Mp4,
+    Webm,
+}
+
+impl VideoDownloadFormat {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mkv" => Ok(Self::Mkv),
+            "mp4" => Ok(Self::Mp4),
+            "webm" => Ok(Self::Webm),
+            other => Err(format!(
+                "Invalid video_format \"{other}\" (expected: mkv, mp4, webm)"
+            )),
+        }
+    }
+
+    pub fn merge_output_format(self) -> &'static str {
+        match self {
+            Self::Mkv => "mkv",
+            Self::Mp4 => "mp4",
+            // Fall back to MKV when a video lacks WebM-compatible codecs (VP8/VP9/AV1 + Opus/Vorbis)
+            Self::Webm => "webm/mkv",
+        }
+    }
+
+    pub fn ytdlp_format_sort(self) -> Option<&'static str> {
+        match self {
+            Self::Mkv => None,
+            Self::Mp4 => Some("res,fps,vcodec:h264,acodec:aac"),
+            Self::Webm => Some("res,fps,vcodec:vp9,acodec:opus"),
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Mkv => "MKV",
+            Self::Mp4 => "MP4",
+            Self::Webm => "WEBM",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioDownloadFormat {
+    Mp3,
+    M4a,
+    Opus,
+    Flac,
+}
+
+impl AudioDownloadFormat {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mp3" => Ok(Self::Mp3),
+            "m4a" => Ok(Self::M4a),
+            "opus" => Ok(Self::Opus),
+            "flac" => Ok(Self::Flac),
+            other => Err(format!(
+                "Invalid audio_format \"{other}\" (expected: mp3, m4a, opus, flac)"
+            )),
+        }
+    }
+
+    pub fn as_ytdlp_ext(self) -> &'static str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::M4a => "m4a",
+            Self::Opus => "opus",
+            Self::Flac => "flac",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Mp3 => "MP3",
+            Self::M4a => "M4A",
+            Self::Opus => "OPUS",
+            Self::Flac => "FLAC",
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -168,6 +259,9 @@ struct FileConfig {
     resume: Option<bool>,
     icons: Option<String>,
     force_ytdlp_search: Option<bool>,
+    download_fragments: Option<u8>,
+    video_format: Option<String>,
+    audio_format: Option<String>,
     cache_dir: Option<String>,
     state_dir: Option<String>,
     download_dir: Option<String>,
@@ -192,6 +286,9 @@ pub struct AppConfig {
     pub start_in_history: bool,
     pub initial_query: Option<String>,
     pub force_ytdlp_search: bool,
+    pub download_fragments: u8,
+    pub video_format: VideoDownloadFormat,
+    pub audio_format: AudioDownloadFormat,
     pub explicit_cookies: Option<CookieSource>,
     pub cookies_disabled: bool,
     pub ytdlp_js_args: Vec<String>,
@@ -436,6 +533,23 @@ impl AppConfig {
             Some(i) => Some(IconMode::parse(i)?),
             None => None,
         };
+        let download_fragments = match file_cfg.download_fragments {
+            Some(n) if (1..=16).contains(&n) => n,
+            Some(n) => {
+                return Err(format!(
+                    "Invalid download_fragments {n} (expected an integer between 1 and 16)"
+                ));
+            }
+            None => DEFAULT_DOWNLOAD_FRAGMENTS,
+        };
+        let video_format = match file_cfg.video_format.as_deref() {
+            Some(v) => VideoDownloadFormat::parse(v)?,
+            None => VideoDownloadFormat::Mkv,
+        };
+        let audio_format = match file_cfg.audio_format.as_deref() {
+            Some(a) => AudioDownloadFormat::parse(a)?,
+            None => AudioDownloadFormat::Mp3,
+        };
 
         let mode = cli_mode.or(file_mode).unwrap_or(LaunchMode::Default);
         let default_sort = cli_sort.or(file_sort).unwrap_or(SortMode::Newest);
@@ -519,6 +633,9 @@ impl AppConfig {
             start_in_history: cli_start_in_history,
             initial_query,
             force_ytdlp_search,
+            download_fragments,
+            video_format,
+            audio_format,
             explicit_cookies,
             cookies_disabled,
             ytdlp_js_args: Vec::new(),
@@ -574,7 +691,7 @@ impl AppConfig {
 
         if !command_exists("ffmpeg") {
             self.warnings.push(
-                "ffmpeg not found. Ctrl+D (video merge) and Ctrl+A (MP3) downloads will fail."
+                "ffmpeg not found. Ctrl+D (video merge) and Ctrl+A (audio) downloads will fail."
                     .into(),
             );
         }
@@ -984,7 +1101,7 @@ pub fn print_help(bin_name: &str) {
     println!(
         "  \x1b[90mCtrl+D\x1b[0m      Download video (select resolution; Esc/B runs in background)"
     );
-    println!("  \x1b[90mCtrl+A\x1b[0m      Download MP3 audio");
+    println!("  \x1b[90mCtrl+A\x1b[0m      Download audio (default: MP3; configurable)");
     println!("  \x1b[90mCtrl+T\x1b[0m      Open Downloads manager / background transfers");
     println!("  \x1b[90mCtrl+Y\x1b[0m      Copy video URL to clipboard");
     println!("  \x1b[90mCtrl+O\x1b[0m      Cycle sort (Newest / Relevance / Views)");
@@ -993,7 +1110,7 @@ pub fn print_help(bin_name: &str) {
     println!("  \x1b[90mCtrl+S\x1b[0m      New search or paste YouTube URL / playlist");
     println!("  \x1b[90mCtrl+L\x1b[0m      Load more results / playlist items");
     println!("  \x1b[90mF1 / ?\x1b[0m      Quick help overlay (? when filter/input is empty)");
-    println!("  \x1b[90mEsc\x1b[0m         Clear filter / Back to search");
+    println!("  \x1b[90mEsc\x1b[0m         Clear filter / Back / Search");
     println!("  \x1b[90mCtrl+C\x1b[0m      Quit");
     println!();
     println!("  \x1b[97mControls (Search):\x1b[0m");
@@ -1176,6 +1293,12 @@ mod tests {
         assert_eq!(default_loaded.default_sort, SortMode::Newest);
         assert_eq!(default_loaded.default_quality, DefaultQuality::Ask);
         assert!(default_loaded.resume);
+        assert_eq!(
+            default_loaded.download_fragments,
+            DEFAULT_DOWNLOAD_FRAGMENTS
+        );
+        assert_eq!(default_loaded.video_format, VideoDownloadFormat::Mkv);
+        assert_eq!(default_loaded.audio_format, AudioDownloadFormat::Mp3);
 
         // 2. Populated config.toml sets defaults; CLI flags override them cleanly
         fs::write(
@@ -1186,6 +1309,9 @@ sort = "relevance"
 quality = "1080p"
 resume = false
 force_ytdlp_search = true
+download_fragments = 8
+video_format = "mp4"
+audio_format = "opus"
 download_dir = "~/CustomVideos"
 mpv_args = ["--hwdec=vaapi", "--ao=pipewire"]
 cookies_from_browser = "firefox"
@@ -1201,6 +1327,21 @@ cookies_from_browser = "firefox"
         assert_eq!(from_file.default_quality, DefaultQuality::Height(1080));
         assert!(!from_file.resume);
         assert!(from_file.force_ytdlp_search);
+        assert_eq!(from_file.download_fragments, 8);
+        assert_eq!(from_file.video_format, VideoDownloadFormat::Mp4);
+        assert_eq!(from_file.audio_format, AudioDownloadFormat::Opus);
+        assert_eq!(VideoDownloadFormat::Mkv.merge_output_format(), "mkv");
+        assert_eq!(VideoDownloadFormat::Mkv.ytdlp_format_sort(), None);
+        assert_eq!(VideoDownloadFormat::Mp4.merge_output_format(), "mp4");
+        assert_eq!(
+            VideoDownloadFormat::Mp4.ytdlp_format_sort(),
+            Some("res,fps,vcodec:h264,acodec:aac")
+        );
+        assert_eq!(VideoDownloadFormat::Webm.merge_output_format(), "webm/mkv");
+        assert_eq!(
+            VideoDownloadFormat::Webm.ytdlp_format_sort(),
+            Some("res,fps,vcodec:vp9,acodec:opus")
+        );
         assert!(from_file.download_dir.ends_with("CustomVideos"));
         assert_eq!(
             from_file.mpv_extra_args,
@@ -1229,8 +1370,16 @@ cookies_from_browser = "firefox"
         assert!(overridden.cookies_disabled);
         assert_eq!(overridden.explicit_cookies, None);
 
-        // 3. Unknown key is rejected cleanly (catches user typos!)
+        // 3. Unknown key and out-of-range download settings are rejected cleanly
         fs::write(&cfg_path, "mpv_arg = \"--hwdec=no\"\n").unwrap();
+        assert!(parse(&["bin", "--config", &cfg_str]).is_err());
+        fs::write(&cfg_path, "download_fragments = 0\n").unwrap();
+        assert!(parse(&["bin", "--config", &cfg_str]).is_err());
+        fs::write(&cfg_path, "download_fragments = 32\n").unwrap();
+        assert!(parse(&["bin", "--config", &cfg_str]).is_err());
+        fs::write(&cfg_path, "video_format = \"avi\"\n").unwrap();
+        assert!(parse(&["bin", "--config", &cfg_str]).is_err());
+        fs::write(&cfg_path, "audio_format = \"wav\"\n").unwrap();
         assert!(parse(&["bin", "--config", &cfg_str]).is_err());
 
         // 4. String mpv_args is also accepted with shell quote splitting

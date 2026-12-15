@@ -109,6 +109,21 @@ impl FormatOption {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStreamPhase {
+    Video,
+    Audio,
+}
+
+impl DownloadStreamPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DownloadStage {
     Queued,
@@ -117,6 +132,7 @@ pub enum DownloadStage {
         percent: f64,
         speed: String,
         eta: String,
+        phase: Option<DownloadStreamPhase>,
     },
     PostProcessing,
 }

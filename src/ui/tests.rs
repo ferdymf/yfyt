@@ -5,8 +5,8 @@ use ratatui_image::picker::Picker;
 use tokio::sync::mpsc;
 
 use crate::app::{AppMessage, Modal, ResolutionPurpose, Screen};
-use crate::config::{AppConfig, CliOutcome};
-use crate::models::{DownloadStage, FormatOption, Video};
+use crate::config::{AppConfig, AudioDownloadFormat, CliOutcome, VideoDownloadFormat};
+use crate::models::{DownloadStage, DownloadStreamPhase, FormatOption, Video};
 use crate::youtube::{DownloadKind, build_http_client};
 
 fn make_test_app() -> App {
@@ -163,19 +163,21 @@ fn test_render_all_screens_modals_and_responsive_breakpoints() {
     assert!(s3.contains("Resumes at 1:30"));
     assert!(s3.contains("[0] From 0:00"));
 
-    // 5. Download progress modal with braille bar + top-bar Progress Pill
+    // 5. Download progress modal with braille bar + Video stream phase + top-bar Progress Pill
     app.downloads.push(DownloadJob {
         id: 1,
         video: vid.clone(),
         kind: DownloadKind::Video {
             format: "best".into(),
             label: "1080p  · Full HD".into(),
+            container: VideoDownloadFormat::Mkv,
         },
         used_cookies: None,
         stage: DownloadStage::Downloading {
             percent: 62.5,
             speed: "12.4MiB/s".into(),
             eta: "00:08".into(),
+            phase: Some(DownloadStreamPhase::Video),
         },
         cancelling: false,
         finished_msg: None,
@@ -185,6 +187,7 @@ fn test_render_all_screens_modals_and_responsive_breakpoints() {
     });
     app.modal = Some(Modal::Download { selected: 0 });
     let s4 = render_to_string(&mut app, 120, 32);
+    assert!(s4.contains("Video"));
     assert!(s4.contains("62.5%"));
     assert!(s4.contains("12.4MiB/s"));
     assert!(s4.contains('⣿'));
@@ -323,12 +326,15 @@ fn test_render_background_download_pill_and_multi_modal() {
     app.downloads.push(DownloadJob {
         id: 2,
         video: v2.clone(),
-        kind: DownloadKind::AudioMp3,
+        kind: DownloadKind::Audio {
+            format: AudioDownloadFormat::Mp3,
+        },
         used_cookies: None,
         stage: DownloadStage::Downloading {
             percent: 64.0,
             speed: "5.2MiB/s".into(),
             eta: "00:09".into(),
+            phase: Some(DownloadStreamPhase::Audio),
         },
         cancelling: false,
         finished_msg: None,
@@ -364,6 +370,7 @@ fn test_render_background_download_pill_and_multi_modal() {
         kind: DownloadKind::Video {
             format: "best".into(),
             label: "1080p  · Full HD".into(),
+            container: VideoDownloadFormat::Mkv,
         },
         used_cookies: None,
         stage: DownloadStage::PostProcessing,
@@ -593,7 +600,9 @@ fn test_queued_download_and_retry_hint_render() {
     app.downloads.push(DownloadJob {
         id: 1,
         video: v,
-        kind: DownloadKind::AudioMp3,
+        kind: DownloadKind::Audio {
+            format: AudioDownloadFormat::Mp3,
+        },
         used_cookies: None,
         stage: DownloadStage::Queued,
         cancelling: false,
@@ -730,6 +739,53 @@ fn test_actions_modal_and_streamlined_footers_render() {
         "minimum-width Actions modal must fit narrow footer cleanly: {narrow_36}"
     );
     let _tiny = render_to_string(&mut app, 24, 8);
+
+    // 4. Custom download formats reflect in Actions menu & Browse back-stack shows [Esc] Back
+    app.modal = None;
+    app.config.video_format = VideoDownloadFormat::Mp4;
+    app.config.audio_format = AudioDownloadFormat::Opus;
+    app.browse_back_stack.push(crate::app::BrowseSnapshot {
+        browse_source: BrowseSource::Search("prev".into()),
+        active_query: "prev".into(),
+        videos: app.videos.clone(),
+        continuation: None,
+        sort_mode: crate::models::SortMode::Newest,
+        filter_input: String::new(),
+        selected_video_id: None,
+        selected: 0,
+        scroll_offset: 0,
+    });
+    let browse_back = render_to_string(&mut app, 80, 24);
+    assert!(browse_back.contains("[Esc] Back"));
+
+    // 5. Quick Help reflects configured download formats & Esc back navigation
+    app.modal = Some(Modal::Help { scroll: 0 });
+    let help_str = render_to_string(&mut app, 110, 30);
+    assert!(help_str.contains("Download video (MP4)"));
+    assert!(help_str.contains("Download audio (OPUS)"));
+    assert!(help_str.contains("Clear filter / back / search"));
+
+    // 6. Resolution loading footer matches --audio mode's actual Enter action
+    app.config.mode = LaunchMode::Audio;
+    app.modal = Some(Modal::Resolution {
+        req_id: 1,
+        video: app.videos[0].clone(),
+        purpose: ResolutionPurpose::Play,
+        loading: true,
+        loading_msg: "Fetching available formats...".into(),
+        used_cookies: None,
+        resume_secs: None,
+        resume_enabled: false,
+        from_url_timestamp: false,
+        options: vec![
+            crate::models::FormatOption::audio_only(),
+            crate::models::FormatOption::best_auto(),
+        ],
+        selected: 0,
+        task: None,
+    });
+    let loading_audio = render_to_string(&mut app, 100, 28);
+    assert!(loading_audio.contains("[Enter] Audio only"));
 
     let _ = std::fs::remove_file(&app.config.history_file);
     let _ = std::fs::remove_file(&app.config.watch_history_file);

@@ -495,10 +495,12 @@ pub(super) fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
         Screen::Browse => {
             let esc_lbl = if app.is_searching {
                 "Cancel"
-            } else if app.filter_input.is_empty() {
-                "Search"
-            } else {
+            } else if !app.filter_input.is_empty() {
                 "Clear"
+            } else if !app.browse_back_stack.is_empty() {
+                "Back"
+            } else {
+                "Search"
             };
             let help_key = if app.filter_input.is_empty() {
                 "[?]"

@@ -109,10 +109,10 @@ pkgdesc="Minimalist, fast YouTube TUI & CLI written in Rust"
 arch=('x86_64' 'aarch64')
 url="https://github.com/ferdymf/yfyt"
 license=('MIT')
-depends=('glibc' 'yt-dlp' 'mpv')
+depends=('glibc' 'gcc-libs' 'yt-dlp' 'mpv')
 optdepends=(
   'deno: JavaScript runtime for full yt-dlp YouTube formats (recommended)'
-  'ffmpeg: video+audio merging (Ctrl+D) and MP3 conversion (Ctrl+A)'
+  'ffmpeg: video+audio merging (Ctrl+D) and audio conversion (Ctrl+A)'
   'wl-clipboard: Wayland clipboard support (Ctrl+Y)'
   'xclip: X11 clipboard support (Ctrl+Y)'
 )
@@ -153,10 +153,11 @@ ${tab}arch = x86_64
 ${tab}arch = aarch64
 ${tab}license = MIT
 ${tab}depends = glibc
+${tab}depends = gcc-libs
 ${tab}depends = yt-dlp
 ${tab}depends = mpv
 ${tab}optdepends = deno: JavaScript runtime for full yt-dlp YouTube formats (recommended)
-${tab}optdepends = ffmpeg: video+audio merging (Ctrl+D) and MP3 conversion (Ctrl+A)
+${tab}optdepends = ffmpeg: video+audio merging (Ctrl+D) and audio conversion (Ctrl+A)
 ${tab}optdepends = wl-clipboard: Wayland clipboard support (Ctrl+Y)
 ${tab}optdepends = xclip: X11 clipboard support (Ctrl+Y)
 ${tab}provides = yfyt

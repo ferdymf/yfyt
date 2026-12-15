@@ -23,6 +23,7 @@ impl App {
         let mut forget_saved_cookie = false;
         let help_max = self.help_max_scroll;
         let downloads_len = self.downloads.len();
+        let video_container = self.config.video_format;
         let has_active_dl = self.has_active_downloads();
         let selected_dl_active = match self.modal {
             Some(Modal::Download { selected }) => self
@@ -251,6 +252,7 @@ impl App {
                                     DownloadKind::Video {
                                         format: chosen.ytdl_format,
                                         label: chosen.label,
+                                        container: video_container,
                                     },
                                     cookie_src,
                                 ));
@@ -607,7 +609,7 @@ impl App {
         if confirm_clear_watch_history {
             let removed = self.watch_history.clear();
             self.filtered_has_watch_badges = false;
-            if self.browse_source == BrowseSource::WatchHistory {
+            if self.browse_source == BrowseSource::WatchHistory && !self.pop_browse_snapshot() {
                 self.reset_browse_session_cache();
                 self.videos.clear();
                 self.filtered.clear();
@@ -625,66 +627,147 @@ impl App {
             );
         }
         if let Some((action, src, save_pref)) = approve_cookie {
-            let lbl = src.display_label();
-            self.session_cookie_source = Some(src.clone());
-            self.format_prewarm_attempted.clear();
-            if save_pref {
-                if save_cookie_source(&self.config.cookie_pref_file, &src).is_ok() {
-                    self.saved_cookie_source = Some(src.clone());
-                    self.set_toast(
-                        ToastKind::Ok,
-                        format!("Saved {lbl} for age-restricted videos."),
-                        3,
-                    );
-                } else {
-                    self.set_toast(
-                        ToastKind::Warn,
-                        format!("Using {lbl} for this session (could not save preference)."),
-                        3,
-                    );
-                }
-            } else {
-                self.set_toast(
-                    ToastKind::Info,
-                    format!("Using {lbl} cookies for this session."),
-                    2,
-                );
-            }
-            match action {
-                PendingCookieAction::Resolution { video, purpose } => {
-                    self.open_resolution_modal_with_cookies(
-                        video,
-                        purpose,
-                        Some(src),
-                        Some(format!("Fetching formats with {lbl} cookies...")),
-                    );
-                }
-                PendingCookieAction::Play { mut req } => {
-                    req.cookie_source = Some(src);
-                    self.pending_playback = Some(req);
-                }
-                PendingCookieAction::Download { video, kind } => {
-                    self.start_download_with_cookies(video, kind, Some(src), true);
-                }
-            }
+            self.apply_cookie_approval(action, src, save_pref);
         }
-        if let Some(mut req) = launch_play {
-            if req.cookie_source.is_none() {
-                req.cookie_source = self.cookie_for_video(&req.video.id);
-            }
-            // Consume any one-shot URL timestamp override for this video
-            if self
-                .url_start_override
-                .as_ref()
-                .is_some_and(|(id, _)| id == &req.video.id)
-            {
-                self.url_start_override = None;
-            }
-            self.pending_playback = Some(req);
+        if let Some(req) = launch_play {
+            self.queue_resolution_playback(req);
         }
         if let Some((video, kind, cookie_src)) = launch_download {
             let effective = cookie_src.or_else(|| self.cookie_for_video(&video.id));
             self.start_download_with_cookies(video, kind, effective, true);
+        }
+    }
+
+    pub(super) fn queue_resolution_playback(&mut self, mut req: PlaybackRequest) {
+        if req.cookie_source.is_none() {
+            req.cookie_source = self.cookie_for_video(&req.video.id);
+        }
+        // Consume any one-shot URL timestamp override for this video
+        if self
+            .url_start_override
+            .as_ref()
+            .is_some_and(|(id, _)| id == &req.video.id)
+        {
+            self.url_start_override = None;
+        }
+        self.pending_playback = Some(req);
+    }
+
+    pub(super) fn confirm_resolution_at(&mut self, idx: usize) -> bool {
+        if !matches!(
+            &self.modal,
+            Some(Modal::Resolution {
+                loading: false,
+                options,
+                ..
+            }) if idx < options.len()
+        ) {
+            return false;
+        }
+        let Some(Modal::Resolution {
+            video,
+            purpose,
+            used_cookies,
+            resume_secs,
+            resume_enabled,
+            from_url_timestamp,
+            options,
+            mut task,
+            ..
+        }) = self.modal.take()
+        else {
+            return false;
+        };
+        if let Some(h) = task.take() {
+            h.abort();
+        }
+        let chosen = options[idx].clone();
+        match purpose {
+            ResolutionPurpose::Play => {
+                let start_secs = if resume_enabled { resume_secs } else { None };
+                self.queue_resolution_playback(PlaybackRequest {
+                    video,
+                    audio_only: chosen.audio_only,
+                    format: if chosen.audio_only {
+                        None
+                    } else {
+                        Some(chosen.ytdl_format)
+                    },
+                    format_label: if chosen.audio_only {
+                        None
+                    } else {
+                        Some(chosen.label)
+                    },
+                    cookie_source: used_cookies,
+                    start_secs,
+                    from_url_timestamp: from_url_timestamp && resume_enabled,
+                });
+            }
+            ResolutionPurpose::Download => {
+                let effective = used_cookies.or_else(|| self.cookie_for_video(&video.id));
+                let container = self.config.video_format;
+                self.start_download_with_cookies(
+                    video,
+                    DownloadKind::Video {
+                        format: chosen.ytdl_format,
+                        label: chosen.label,
+                        container,
+                    },
+                    effective,
+                    true,
+                );
+            }
+        }
+        true
+    }
+
+    pub(super) fn apply_cookie_approval(
+        &mut self,
+        action: PendingCookieAction,
+        src: CookieSource,
+        save_pref: bool,
+    ) {
+        let lbl = src.display_label();
+        self.session_cookie_source = Some(src.clone());
+        self.format_prewarm_attempted.clear();
+        if save_pref {
+            if save_cookie_source(&self.config.cookie_pref_file, &src).is_ok() {
+                self.saved_cookie_source = Some(src.clone());
+                self.set_toast(
+                    ToastKind::Ok,
+                    format!("Saved {lbl} for age-restricted videos."),
+                    3,
+                );
+            } else {
+                self.set_toast(
+                    ToastKind::Warn,
+                    format!("Using {lbl} for this session (could not save preference)."),
+                    3,
+                );
+            }
+        } else {
+            self.set_toast(
+                ToastKind::Info,
+                format!("Using {lbl} cookies for this session."),
+                2,
+            );
+        }
+        match action {
+            PendingCookieAction::Resolution { video, purpose } => {
+                self.open_resolution_modal_with_cookies(
+                    video,
+                    purpose,
+                    Some(src),
+                    Some(format!("Fetching formats with {lbl} cookies...")),
+                );
+            }
+            PendingCookieAction::Play { mut req } => {
+                req.cookie_source = Some(src);
+                self.pending_playback = Some(req);
+            }
+            PendingCookieAction::Download { video, kind } => {
+                self.start_download_with_cookies(video, kind, Some(src), true);
+            }
         }
     }
 }

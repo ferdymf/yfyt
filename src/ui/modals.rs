@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect, areas: &mut RenderAreas) {
     if let Some(Modal::Help { scroll }) = app.modal {
-        let clamped = render_help_modal(frame, app, scroll, area);
+        let clamped = render_help_modal(frame, app, scroll, area, areas);
         if let Some(Modal::Help { scroll: ref mut s }) = app.modal {
             *s = clamped;
         }
@@ -54,6 +54,7 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect, areas: 
             let extra_h: u16 = if show_resume_row { 1 } else { 0 };
             let popup_h = (list_rows + 6 + extra_h).min(area.height.saturating_sub(2));
             let rect = centered_rect(popup_w, popup_h, area);
+            areas.modal_area = rect;
 
             frame.render_widget(Clear, rect);
 
@@ -120,6 +121,7 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect, areas: 
             );
 
             if show_resume_row && let Some(secs) = *resume_secs {
+                areas.modal_resume_area = chunks[2];
                 let ts = format_duration_secs(secs);
                 let row_w = chunks[2].width as usize;
                 let (left_txt, right_hint, icon_color, left_color) = if *resume_enabled {
@@ -177,10 +179,17 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect, areas: 
                     ]),
                 ];
                 frame.render_widget(Paragraph::new(lines), chunks[3]);
+                let fast_enter_lbl = if *purpose == ResolutionPurpose::Play
+                    && app.config.mode == LaunchMode::Audio
+                {
+                    " Audio only   "
+                } else {
+                    " Best (auto)   "
+                };
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![
                         Span::styled("[Enter]", Style::default().fg(Color::DarkGray)),
-                        Span::styled(" Best (auto)   ", Style::default().fg(Color::Gray)),
+                        Span::styled(fast_enter_lbl, Style::default().fg(Color::Gray)),
                         Span::styled("[Esc]", Style::default().fg(Color::DarkGray)),
                         Span::styled(" Cancel", Style::default().fg(Color::Gray)),
                     ])),
@@ -190,7 +199,15 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect, areas: 
                 let max_vis = (chunks[3].height as usize).max(1);
                 let opt_max_w = chunks[3].width.saturating_sub(2) as usize;
                 let scroll_start = selected.saturating_sub(max_vis - 1);
-                let mut lines = Vec::with_capacity(options.len().min(max_vis));
+                let vis_count = options.len().saturating_sub(scroll_start).min(max_vis);
+                areas.modal_scroll_offset = scroll_start;
+                areas.modal_list_area = Rect {
+                    x: chunks[3].x,
+                    y: chunks[3].y,
+                    width: chunks[3].width,
+                    height: vis_count as u16,
+                };
+                let mut lines = Vec::with_capacity(vis_count);
                 for (i, opt) in options.iter().enumerate().skip(scroll_start).take(max_vis) {
                     let is_sel = i == *selected;
                     let lbl = truncate_width(&opt.label, opt_max_w);
@@ -243,7 +260,7 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect, areas: 
             }
         }
         Modal::Download { selected } => {
-            render_downloads_modal(frame, app, *selected, area);
+            render_downloads_modal(frame, app, *selected, area, areas);
         }
         Modal::CookieConsent {
             reason,
@@ -268,6 +285,7 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect, areas: 
             let popup_h =
                 (reason_rows + err_rows + list_rows + 7).min(area.height.saturating_sub(2));
             let rect = centered_rect(popup_w, popup_h, area);
+            areas.modal_area = rect;
 
             frame.render_widget(Clear, rect);
 
@@ -377,7 +395,15 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect, areas: 
                 let max_vis = (chunks[3].height as usize).max(1);
                 let row_max_w = chunks[3].width.saturating_sub(2) as usize;
                 let scroll_start = selected.saturating_sub(max_vis - 1);
-                let mut lines = Vec::with_capacity(browsers.len().min(max_vis));
+                let vis_count = browsers.len().saturating_sub(scroll_start).min(max_vis);
+                areas.modal_scroll_offset = scroll_start;
+                areas.modal_list_area = Rect {
+                    x: chunks[3].x,
+                    y: chunks[3].y,
+                    width: chunks[3].width,
+                    height: vis_count as u16,
+                };
+                let mut lines = Vec::with_capacity(vis_count);
                 for (i, browser) in browsers.iter().enumerate().skip(scroll_start).take(max_vis) {
                     let is_sel = i == *selected;
                     let lbl = truncate_width(&browser.label, row_max_w);
@@ -466,6 +492,7 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect, areas: 
             render_confirm_clear_modal(
                 frame,
                 area,
+                areas,
                 " Clear Search History ",
                 &format!(
                     "Delete all {count} saved history {}?",
@@ -477,6 +504,7 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect, areas: 
             render_confirm_clear_modal(
                 frame,
                 area,
+                areas,
                 " Clear Watch History ",
                 &format!(
                     "Delete all {count} watch history {} & resume points?",
@@ -485,7 +513,7 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect, areas: 
             );
         }
         Modal::ConfirmQuitDownloads { active_count } => {
-            render_confirm_quit_downloads_modal(frame, *active_count, area);
+            render_confirm_quit_downloads_modal(frame, *active_count, area, areas);
         }
         Modal::Help { .. } => unreachable!("handled before borrow"),
     }
@@ -684,8 +712,20 @@ fn action_label_and_hint(
             (lbl, "")
         }
         VideoAction::ChooseResolution => ("Choose Resolution".to_string(), "[Ctrl+R]"),
-        VideoAction::DownloadVideo => ("Download Video (MKV)".to_string(), "[Ctrl+D]"),
-        VideoAction::DownloadAudio => ("Download Audio (MP3)".to_string(), "[Ctrl+A]"),
+        VideoAction::DownloadVideo => (
+            format!(
+                "Download Video ({})",
+                app.config.video_format.display_label()
+            ),
+            "[Ctrl+D]",
+        ),
+        VideoAction::DownloadAudio => (
+            format!(
+                "Download Audio ({})",
+                app.config.audio_format.display_label()
+            ),
+            "[Ctrl+A]",
+        ),
         VideoAction::CopyUrl => ("Copy URL".to_string(), "[Ctrl+Y]"),
         VideoAction::OpenChannel => {
             let lbl = if video.channel.is_empty() || video.channel == "Unknown" {
@@ -699,14 +739,20 @@ fn action_label_and_hint(
     }
 }
 
-pub(super) fn render_downloads_modal(frame: &mut Frame, app: &App, selected: usize, area: Rect) {
+pub(super) fn render_downloads_modal(
+    frame: &mut Frame,
+    app: &App,
+    selected: usize,
+    area: Rect,
+    areas: &mut RenderAreas,
+) {
     if app.downloads.is_empty() {
         return;
     }
     if app.downloads.len() == 1 {
-        render_single_download_modal(frame, app, &app.downloads[0], area);
+        render_single_download_modal(frame, app, &app.downloads[0], area, areas);
     } else {
-        render_multi_downloads_modal(frame, app, selected, area);
+        render_multi_downloads_modal(frame, app, selected, area, areas);
     }
 }
 
@@ -715,6 +761,7 @@ pub(super) fn render_single_download_modal(
     app: &App,
     job: &DownloadJob,
     area: Rect,
+    areas: &mut RenderAreas,
 ) {
     let popup_w = area.width.saturating_sub(4).clamp(44, 74).min(area.width);
     let has_err_detail = job
@@ -725,6 +772,7 @@ pub(super) fn render_single_download_modal(
     let base_h: u16 = if has_err_detail { 11 } else { 10 };
     let popup_h = base_h.min(area.height.saturating_sub(2)).min(area.height);
     let rect = centered_rect(popup_w, popup_h, area);
+    areas.modal_area = rect;
 
     frame.render_widget(Clear, rect);
 
@@ -732,11 +780,17 @@ pub(super) fn render_single_download_modal(
         (DownloadKind::Video { .. }, Some(src)) => {
             format!(" ↓ Download Video · {} cookies ", src.display_label())
         }
-        (DownloadKind::AudioMp3, Some(src)) => {
-            format!(" ♪ Download MP3 · {} cookies ", src.display_label())
+        (DownloadKind::Audio { format }, Some(src)) => {
+            format!(
+                " ♪ Download {} · {} cookies ",
+                format.display_label(),
+                src.display_label()
+            )
         }
         (DownloadKind::Video { .. }, None) => " ↓ Download Video ".to_string(),
-        (DownloadKind::AudioMp3, None) => " ♪ Download MP3 ".to_string(),
+        (DownloadKind::Audio { format }, None) => {
+            format!(" ♪ Download {} ", format.display_label())
+        }
     };
 
     let block = Block::default()
@@ -797,8 +851,8 @@ pub(super) fn render_single_download_modal(
                 ),
             ])
         }
-        DownloadKind::AudioMp3 => {
-            let lbl = "MP3 (Best Quality)";
+        DownloadKind::Audio { format } => {
+            let lbl = format!("{} (Best Quality)", format.display_label());
             let max_dir = (chunks[0].width as usize).saturating_sub(3 + lbl.len() + 5);
             Line::from(vec![
                 Span::styled(
@@ -918,7 +972,9 @@ pub(super) fn render_single_download_modal(
             chunks[6],
         );
     } else {
-        let progress_line = render_job_progress_line(app, &job.stage, chunks[4].width as usize);
+        let show_phase = matches!(job.kind, DownloadKind::Video { .. });
+        let progress_line =
+            render_job_progress_line(app, &job.stage, show_phase, chunks[4].width as usize);
         frame.render_widget(Paragraph::new(progress_line), chunks[4]);
         let narrow = chunks[6].width < 46;
         let hints = if narrow {
@@ -943,6 +999,7 @@ pub(super) fn render_single_download_modal(
 pub(super) fn render_job_progress_line(
     app: &App,
     stage: &DownloadStage,
+    show_phase: bool,
     avail: usize,
 ) -> Line<'static> {
     match stage {
@@ -970,32 +1027,48 @@ pub(super) fn render_job_progress_line(
             percent,
             speed,
             eta,
+            phase,
         } => {
+            let phase_tag = if show_phase {
+                phase.map(|p| format!("{}  ", p.label()))
+            } else {
+                None
+            };
             let pct_str = format!("  {:5.1}%", percent);
             let tail_full = format!("  ·  {speed}  ·  ETA {eta}");
             let tail_compact = format!("  ·  {speed} {eta}");
-            let (tail, bar_w) = if avail >= 3 + 12 + pct_str.len() + tail_full.len() {
+            let use_phase = phase_tag
+                .as_deref()
+                .filter(|tag| avail >= 3 + tag.len() + 10 + pct_str.len() + tail_compact.len());
+            let prefix_w = 3 + use_phase.map_or(0, str::len);
+            let (tail, bar_w) = if avail >= prefix_w + 12 + pct_str.len() + tail_full.len() {
                 let bw = avail
-                    .saturating_sub(3 + pct_str.len() + tail_full.len())
+                    .saturating_sub(prefix_w + pct_str.len() + tail_full.len())
                     .clamp(12, 24);
                 (tail_full, bw)
-            } else if avail >= 3 + 8 + pct_str.len() + tail_compact.len() {
+            } else if avail >= prefix_w + 8 + pct_str.len() + tail_compact.len() {
                 let bw = avail
-                    .saturating_sub(3 + pct_str.len() + tail_compact.len())
+                    .saturating_sub(prefix_w + pct_str.len() + tail_compact.len())
                     .clamp(8, 16);
                 (tail_compact, bw)
             } else {
-                let bw = avail.saturating_sub(3 + pct_str.len()).clamp(6, 16);
+                let bw = avail.saturating_sub(prefix_w + pct_str.len()).clamp(6, 16);
                 (String::new(), bw)
             };
             let (filled, empty) = render_braille_bar(*percent, bar_w);
-            let mut spans = vec![
-                Span::styled(
-                    "↓  ",
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ),
+            let mut spans = vec![Span::styled(
+                "↓  ",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if let Some(tag) = use_phase {
+                spans.push(Span::styled(
+                    tag.to_string(),
+                    Style::default().fg(Color::Gray),
+                ));
+            }
+            spans.extend([
                 Span::styled(filled, Style::default().fg(Color::White)),
                 Span::styled(empty, Style::default().fg(Color::DarkGray)),
                 Span::styled(
@@ -1004,7 +1077,7 @@ pub(super) fn render_job_progress_line(
                         .fg(Color::White)
                         .add_modifier(Modifier::BOLD),
                 ),
-            ];
+            ]);
             if !tail.is_empty() {
                 spans.push(Span::styled(tail, Style::default().fg(Color::Gray)));
             }
@@ -1034,6 +1107,7 @@ pub(super) fn render_multi_downloads_modal(
     app: &App,
     selected: usize,
     area: Rect,
+    areas: &mut RenderAreas,
 ) {
     let total = app.downloads.len();
     let sel = selected.min(total.saturating_sub(1));
@@ -1047,6 +1121,7 @@ pub(super) fn render_multi_downloads_modal(
         .max(10)
         .min(area.height);
     let rect = centered_rect(popup_w, popup_h, area);
+    areas.modal_area = rect;
 
     frame.render_widget(Clear, rect);
 
@@ -1123,7 +1198,15 @@ pub(super) fn render_multi_downloads_modal(
     let list_w = chunks[2].width as usize;
     let vis_jobs = ((chunks[2].height as usize) / 2).max(1);
     let scroll_start = sel.saturating_sub(vis_jobs - 1);
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(vis_jobs * 2);
+    let visible_jobs = total.saturating_sub(scroll_start).min(vis_jobs);
+    areas.modal_scroll_offset = scroll_start;
+    areas.modal_list_area = Rect {
+        x: chunks[2].x,
+        y: chunks[2].y,
+        width: chunks[2].width,
+        height: (visible_jobs * 2).min(chunks[2].height as usize) as u16,
+    };
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(visible_jobs * 2);
 
     for (i, job) in app
         .downloads
@@ -1221,7 +1304,8 @@ pub(super) fn render_multi_downloads_modal(
                 Style::default().fg(Color::Yellow),
             ));
         } else {
-            let prog = render_job_progress_line(app, &job.stage, detail_budget);
+            let show_phase = matches!(job.kind, DownloadKind::Video { .. });
+            let prog = render_job_progress_line(app, &job.stage, show_phase, detail_budget);
             row2_spans.extend(prog.spans);
         }
         lines.push(Line::from(row2_spans));
@@ -1301,10 +1385,12 @@ pub(super) fn render_confirm_quit_downloads_modal(
     frame: &mut Frame,
     active_count: usize,
     area: Rect,
+    areas: &mut RenderAreas,
 ) {
     let popup_w = area.width.saturating_sub(4).clamp(44, 62).min(area.width);
     let popup_h = 7u16.min(area.height.saturating_sub(2)).min(area.height);
     let rect = centered_rect(popup_w, popup_h, area);
+    areas.modal_area = rect;
 
     frame.render_widget(Clear, rect);
 
@@ -1384,10 +1470,17 @@ pub(super) fn render_confirm_quit_downloads_modal(
     frame.render_widget(Paragraph::new(footer), chunks[3]);
 }
 
-pub(super) fn render_confirm_clear_modal(frame: &mut Frame, area: Rect, title: &str, prompt: &str) {
+pub(super) fn render_confirm_clear_modal(
+    frame: &mut Frame,
+    area: Rect,
+    areas: &mut RenderAreas,
+    title: &str,
+    prompt: &str,
+) {
     let popup_w = area.width.saturating_sub(4).clamp(36, 58).min(area.width);
     let popup_h = 7u16.min(area.height.saturating_sub(2));
     let rect = centered_rect(popup_w, popup_h, area);
+    areas.modal_area = rect;
 
     frame.render_widget(Clear, rect);
 
@@ -1477,14 +1570,23 @@ pub(super) fn render_help_modal(
     app: &mut App,
     scroll: usize,
     area: Rect,
+    areas: &mut RenderAreas,
 ) -> usize {
+    let dl_video_desc = format!(
+        "Download video ({})",
+        app.config.video_format.display_label()
+    );
+    let dl_audio_desc = format!(
+        "Download audio ({})",
+        app.config.audio_format.display_label()
+    );
     let browse_rows: &[(&str, &str)] = &[
         ("Type", "Live fuzzy-filter results"),
         ("↑/↓  PgUp/Dn", "Move / jump selection"),
         ("Enter", "Open video Actions menu"),
         ("Ctrl+R", "Direct resolution picker"),
-        ("Ctrl+D", "Download video (MKV)"),
-        ("Ctrl+A", "Download audio (MP3)"),
+        ("Ctrl+D", dl_video_desc.as_str()),
+        ("Ctrl+A", dl_audio_desc.as_str()),
         ("Ctrl+T", "Open Downloads / Progress"),
         ("Ctrl+Y", "Copy video URL to clipboard"),
         ("Ctrl+O", "Cycle sort order"),
@@ -1492,7 +1594,7 @@ pub(super) fn render_help_modal(
         ("Ctrl+H", "Open Watch History"),
         ("Ctrl+S", "New search / paste URL"),
         ("Ctrl+L", "Load more results / playlist"),
-        ("Esc", "Clear filter / back to search"),
+        ("Esc", "Clear filter / back / search"),
     ];
 
     let search_rows: &[(&str, &str)] = &[
@@ -1628,6 +1730,7 @@ pub(super) fn render_help_modal(
         .max(10)
         .min(area.height);
     let rect = centered_rect(popup_w, popup_h, area);
+    areas.modal_area = rect;
 
     frame.render_widget(Clear, rect);
 

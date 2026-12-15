@@ -34,7 +34,7 @@
 - **Thumbnail Previews**: Zero-flicker cached previews via Kitty, iTerm2, Sixel, or Unicode Halfblocks.
 - **Live Fuzzy Filter & Sorting**: Type to filter results instantly, and cycle `Newest` / `Relevance` / `Views` with `Ctrl+O`.
 - **Continue Watching**: Tracks `mpv` playback progress privately and resumes where you left off (`Ctrl+H` or `--history`).
-- **Resolution Picker & Background Downloads**: Pick video quality (with instant background pre-warming) or download MKV (`Ctrl+D`) / MP3 (`Ctrl+A`) in the background with a live Progress Pill (`Ctrl+T`).
+- **Resolution Picker & Background Downloads**: Pick video quality (with instant background pre-warming) or download video (`Ctrl+D`, MKV/MP4/WebM) and audio (`Ctrl+A`, MP3/M4A/Opus/FLAC) in the background with a live Progress Pill (`Ctrl+T`).
 - **Fish-Style Search History**: Ghost-text autosuggestions (`→` / `Tab`), recent history navigation, and quick delete.
 - **On-Demand Age-Restricted Support**: Cookie-free by default; prompts to forward your local browser cookies to `yt-dlp`/`mpv` only when required.
 - **Responsive & Mouse-Ready**: Adapts cleanly to wide, `80×24`, and narrow splits with click, double-click, and scroll support.
@@ -44,7 +44,7 @@
 ## Requirements
 
 - **Required**: [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and [`mpv`](https://mpv.io/)
-- **Recommended**: `ffmpeg` (MKV merge & MP3 downloads), `deno` or `node` (for full `yt-dlp` YouTube formats), and a [Nerd Font](https://www.nerdfonts.com/) (or use `--plain-icons`)
+- **Recommended**: `ffmpeg` (video merge & audio conversion), `deno` or `node` (for full `yt-dlp` YouTube formats), and a [Nerd Font](https://www.nerdfonts.com/) (or use `--plain-icons`)
 
 <details>
 <summary>Install dependencies by platform</summary>
@@ -148,7 +148,7 @@ yfyt --help                              # View all CLI flags & options
 | `↑` / `↓` *(or `Ctrl+P` / `Ctrl+N`)* | Move selection (`PgUp`/`PgDn`/`Home`/`End` to jump) |
 | `Enter` *(or double / right-click)* | Open per-video **Actions** menu *(Play, Audio, Download, Copy, Channel…)* |
 | `Ctrl+R` | Direct resolution picker *(bypasses Actions menu)* |
-| `Ctrl+D` / `Ctrl+A` | Download MKV video / best MP3 audio |
+| `Ctrl+D` / `Ctrl+A` | Download video / audio *(format configurable in `config.toml`)* |
 | `Ctrl+T` *(or click Progress Pill)* | Open Downloads manager |
 | `Ctrl+Y` | Copy video URL to clipboard |
 | `Ctrl+O` | Cycle sort (`Newest` → `Relevance` → `Views`) |
@@ -156,7 +156,7 @@ yfyt --help                              # View all CLI flags & options
 | `Ctrl+H` | Open Watch History (`Ctrl+X` delete, `Ctrl+K` clear all) |
 | `Ctrl+S` | Open Search screen |
 | `Ctrl+L` | Load next page *(also auto-loads near bottom)* |
-| `Esc` / `Ctrl+C` | Clear filter / back to Search · Quit |
+| `Esc` / `Ctrl+C` | Clear filter / back (channel, history, or Search) · Quit |
 
 ### Search Screen
 | Key / Mouse | Action |
@@ -193,6 +193,9 @@ sort = "newest"         # "newest" | "relevance" | "views"
 quality = "ask"         # "ask" | "best" | "1080" | "720" | ...
 resume = true           # Auto-resume unfinished videos
 icons = "auto"          # "auto" | "nerd" | "plain"
+download_fragments = 4  # Concurrent DASH/HLS fragments (1..=16)
+video_format = "mkv"    # "mkv" | "mp4" | "webm"
+audio_format = "mp3"    # "mp3" | "m4a" | "opus" | "flac"
 download_dir = "~/Videos/yfyt"
 # mpv_args = ["--hwdec=vaapi"]
 # cookies_from_browser = "firefox"
@@ -207,7 +210,7 @@ download_dir = "~/Videos/yfyt"
 | `YFYT_CONFIG` | Custom `config.toml` path |
 | `YFYT_CACHE_DIR` | Thumbnail cache directory |
 | `YFYT_STATE_DIR` | Search history, watch history & saved cookie browser |
-| `YFYT_DOWNLOAD_DIR` | Video & MP3 download directory |
+| `YFYT_DOWNLOAD_DIR` | Video & audio download directory |
 | `YFYT_MPV_ARGS` | Extra flags passed to `mpv` (supports quotes) |
 | `YFYT_COOKIES_FROM_BROWSER` | Default browser for YouTube cookies (e.g. `firefox`) |
 | `YFYT_COOKIES` | Path to a Netscape `cookies.txt` file |
@@ -233,7 +236,7 @@ Auto-detected on startup via [`ratatui-image`](https://github.com/benjajaja/rata
 
 - **Missing resolutions / format warnings**: Install `deno` or `node` — `yfyt` auto-detects and passes it to `yt-dlp` and `mpv`.
 - **Icons show as `□`**: Use a [Nerd Font](https://www.nerdfonts.com/) in your terminal, or run with `--plain-icons` (`icons = "plain"`).
-- **Hardware decode issues in `mpv`**: Override via `YFYT_MPV_ARGS="--hwdec=no"` or your `~/.config/mpv/mpv.conf`.
+- **Hardware decode issues in `mpv`**: Override via `mpv_args = ["--hwdec=no"]` in `config.toml` or `YFYT_MPV_ARGS="--hwdec=no"` (CLI flags take precedence over `mpv.conf`).
 - **Age-restricted videos**: `yfyt` prompts to reuse a local browser profile. On Linux, Firefox works without keyring unlock; Chromium/Brave require an unlocked keyring and `python-secretstorage` (e.g. `sudo pacman -S python-secretstorage`) — or pass `--cookies /path/to/cookies.txt`.
 
 ---

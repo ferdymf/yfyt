@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::CliOutcome;
+use crate::config::{AudioDownloadFormat, CliOutcome, VideoDownloadFormat};
 use crate::youtube::build_http_client;
 
 fn make_app_with_history(entries: &[&str]) -> (App, std::path::PathBuf) {
@@ -578,12 +578,27 @@ fn test_watch_history_resume_direct_url_playlist_and_help_modal() {
     assert_eq!(pb_resume.start_secs, Some(240.0));
     assert!(!pb_resume.from_url_timestamp);
 
-    // Ctrl+K opens ConfirmClearWatchHistory -> 'y' clears and returns to Search
+    // Ctrl+K opens ConfirmClearWatchHistory -> 'y' clears and pops back to the previous Browse playlist
     app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
     assert!(matches!(
         app.modal,
         Some(Modal::ConfirmClearWatchHistory { count: 1 })
     ));
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert!(app.watch_history.is_empty());
+    assert_eq!(app.screen, Screen::Browse);
+    assert_eq!(
+        app.browse_source,
+        BrowseSource::Playlist("Rust Course".into())
+    );
+
+    // Clearing Watch History when opened from Search (no back-stack) returns cleanly to Search
+    app.watch_history
+        .record_playback(&v2, Some(90.0), Some(900.0), false);
+    app.open_search_screen();
+    app.open_watch_history();
+    assert_eq!(app.browse_source, BrowseSource::WatchHistory);
+    app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
     app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(app.watch_history.is_empty());
     assert_eq!(app.screen, Screen::Search);
@@ -906,7 +921,9 @@ fn test_background_downloads_progress_pill_multi_queue_and_quit_guard() {
     app.downloads.push(DownloadJob {
         id: 10,
         video: v2.clone(),
-        kind: DownloadKind::AudioMp3,
+        kind: DownloadKind::Audio {
+            format: AudioDownloadFormat::Mp3,
+        },
         used_cookies: None,
         stage: DownloadStage::Starting,
         cancelling: false,
@@ -921,6 +938,7 @@ fn test_background_downloads_progress_pill_multi_queue_and_quit_guard() {
         kind: DownloadKind::Video {
             format: "best".into(),
             label: "1080p  · Full HD".into(),
+            container: VideoDownloadFormat::Mkv,
         },
         used_cookies: None,
         stage: DownloadStage::Starting,
@@ -952,6 +970,7 @@ fn test_background_downloads_progress_pill_multi_queue_and_quit_guard() {
             percent: 45.0,
             speed: "8.0MiB/s".into(),
             eta: "00:15".into(),
+            phase: None,
         }),
     });
     app.handle_message(AppMessage::Download {
@@ -1457,7 +1476,9 @@ async fn test_download_modal_retry_and_ctrl_g_channel_cancel() {
     app.downloads.push(DownloadJob {
         id: 1,
         video: video.clone(),
-        kind: DownloadKind::AudioMp3,
+        kind: DownloadKind::Audio {
+            format: AudioDownloadFormat::Mp3,
+        },
         used_cookies: None,
         stage: DownloadStage::Starting,
         cancelling: false,
@@ -1470,7 +1491,9 @@ async fn test_download_modal_retry_and_ctrl_g_channel_cancel() {
     app.downloads.push(DownloadJob {
         id: 2,
         video: video.clone(),
-        kind: DownloadKind::AudioMp3,
+        kind: DownloadKind::Audio {
+            format: AudioDownloadFormat::Mp3,
+        },
         used_cookies: None,
         stage: DownloadStage::Starting,
         cancelling: false,
@@ -1920,7 +1943,9 @@ async fn test_cached_watch_badges_bg_progress_redraw_mpv_signal_and_protocol_evi
     app.downloads.push(DownloadJob {
         id: 42,
         video: app.videos[0].clone(),
-        kind: DownloadKind::AudioMp3,
+        kind: DownloadKind::Audio {
+            format: AudioDownloadFormat::Mp3,
+        },
         used_cookies: None,
         stage: DownloadStage::Starting,
         cancelling: false,
@@ -1936,6 +1961,7 @@ async fn test_cached_watch_badges_bg_progress_redraw_mpv_signal_and_protocol_evi
             percent: 10.0,
             speed: "2MiB/s".into(),
             eta: "00:30".into(),
+            phase: None,
         }),
     }));
     assert!(!app.handle_message(AppMessage::Download {
@@ -1944,6 +1970,7 @@ async fn test_cached_watch_badges_bg_progress_redraw_mpv_signal_and_protocol_evi
             percent: 15.0,
             speed: "3MiB/s".into(),
             eta: "00:25".into(),
+            phase: None,
         }),
     }));
     app.modal = Some(Modal::Download { selected: 0 });
@@ -1953,6 +1980,7 @@ async fn test_cached_watch_badges_bg_progress_redraw_mpv_signal_and_protocol_evi
             percent: 20.0,
             speed: "4MiB/s".into(),
             eta: "00:20".into(),
+            phase: None,
         }),
     }));
     app.modal = None;
@@ -1978,6 +2006,366 @@ async fn test_cached_watch_badges_bg_progress_redraw_mpv_signal_and_protocol_evi
     assert!(app.thumb_protocols.is_empty());
     assert!(app.thumbs_in_flight.is_empty());
     assert!(app.thumbs_dirty);
+
+    app.cancel_active_tasks().await;
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&wh_path);
+    let _ = std::fs::remove_file(&pref_path);
+}
+
+#[tokio::test]
+async fn test_browse_back_stack_modal_mouse_clicks_and_deferred_osc52() {
+    let (mut app, tmp) = make_app_with_history(&["rust"]);
+    let wh_path = app.config.watch_history_file.clone();
+    let pref_path = app.config.cookie_pref_file.clone();
+
+    let v1 = Video {
+        id: "11111111111".into(),
+        title: "Rust Basics".into(),
+        channel: "Fireship".into(),
+        channel_url: Some("https://www.youtube.com/@Fireship/videos".into()),
+        duration: "3:00".into(),
+        is_live: false,
+        view_count: Some(1000),
+        views_display: "1.0K".into(),
+        age_display: "1d ago".into(),
+        upload_ts: Some(1_701_000_000),
+        thumb_url: None,
+        url: "https://www.youtube.com/watch?v=11111111111".into(),
+        relevance_rank: 0,
+    };
+    let v2 = Video {
+        id: "22222222222".into(),
+        title: "Tokio Internals".into(),
+        channel: "Jon Gjengset".into(),
+        channel_url: Some("https://www.youtube.com/@jonhoo/videos".into()),
+        duration: "45:00".into(),
+        is_live: false,
+        view_count: Some(5000),
+        views_display: "5.0K".into(),
+        age_display: "2d ago".into(),
+        upload_ts: Some(1_700_000_000),
+        thumb_url: None,
+        url: "https://www.youtube.com/watch?v=22222222222".into(),
+        relevance_rank: 1,
+    };
+    let ch_v = Video {
+        id: "33333333333".into(),
+        title: "Channel Video".into(),
+        channel: "Jon Gjengset".into(),
+        channel_url: Some("https://www.youtube.com/@jonhoo/videos".into()),
+        duration: "20:00".into(),
+        is_live: false,
+        view_count: Some(9000),
+        views_display: "9.0K".into(),
+        age_display: "3d ago".into(),
+        upload_ts: Some(1_702_000_000),
+        thumb_url: None,
+        url: "https://www.youtube.com/watch?v=33333333333".into(),
+        relevance_rank: 0,
+    };
+
+    // 1. Start in Search Browse on v2, drill into Channel (PlaylistLoaded), then Watch History (Ctrl+H)
+    app.screen = Screen::Browse;
+    app.browse_source = BrowseSource::Search("rust".into());
+    app.active_query = "rust".into();
+    app.videos = vec![v1.clone(), v2.clone()];
+    app.sort_mode = SortMode::Relevance;
+    app.rebuild_filtered(None);
+    app.selected = 1;
+    assert_eq!(app.selected_video().unwrap().id, v2.id);
+
+    app.search_id = 10;
+    app.handle_message(AppMessage::PlaylistLoaded {
+        search_id: 10,
+        source: BrowseSource::Channel("Jon Gjengset".into()),
+        videos: vec![ch_v],
+        continuation: None,
+        focus_video_id: None,
+        start_secs: None,
+    });
+    assert_eq!(app.browse_back_stack.len(), 1);
+    assert_eq!(
+        app.browse_source,
+        BrowseSource::Channel("Jon Gjengset".into())
+    );
+
+    app.watch_history
+        .record_playback(&v1, Some(30.0), Some(180.0), false);
+    app.open_watch_history();
+    assert_eq!(app.browse_back_stack.len(), 2);
+    assert_eq!(app.browse_source, BrowseSource::WatchHistory);
+
+    // Esc pops Watch History -> Channel -> Search (restoring v2 selection!), then -> Search screen
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.screen, Screen::Browse);
+    assert_eq!(
+        app.browse_source,
+        BrowseSource::Channel("Jon Gjengset".into())
+    );
+    assert_eq!(app.browse_back_stack.len(), 1);
+
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.screen, Screen::Browse);
+    assert_eq!(app.browse_source, BrowseSource::Search("rust".into()));
+    assert_eq!(app.selected_video().unwrap().id, v2.id);
+    assert!(app.browse_back_stack.is_empty());
+
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.screen, Screen::Search);
+
+    // 2. Modal mouse clicks: Resolution resume toggle + option click
+    app.screen = Screen::Browse;
+    let modal_areas = RenderAreas {
+        modal_area: Rect::new(20, 5, 50, 12),
+        modal_resume_area: Rect::new(22, 8, 46, 1),
+        modal_list_area: Rect::new(22, 9, 46, 2),
+        modal_scroll_offset: 0,
+        ..Default::default()
+    };
+    app.modal = Some(Modal::Resolution {
+        req_id: 1,
+        video: v1.clone(),
+        purpose: ResolutionPurpose::Play,
+        loading: false,
+        loading_msg: String::new(),
+        used_cookies: None,
+        resume_secs: Some(30.0),
+        resume_enabled: true,
+        from_url_timestamp: false,
+        options: vec![FormatOption::best_auto(), FormatOption::for_height(1080)],
+        selected: 0,
+        task: None,
+    });
+    assert!(app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 25,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        },
+        &modal_areas
+    ));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Resolution {
+            resume_enabled: false,
+            ..
+        })
+    ));
+    assert!(app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 25,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        },
+        &modal_areas
+    ));
+    assert!(app.modal.is_none());
+    let pb = app
+        .pending_playback
+        .take()
+        .expect("resolution click playback");
+    assert_eq!(pb.format_label.as_deref(), Some("1080p  · Full HD"));
+    assert_eq!(pb.start_secs, None);
+
+    // 3. CookieConsent single-click selects row 1, double-click confirms Session
+    app.modal = Some(Modal::CookieConsent {
+        action: PendingCookieAction::Play { req: pb },
+        reason: "Age-restricted".into(),
+        error_note: None,
+        browsers: vec![
+            DetectedBrowser {
+                label: "Firefox".into(),
+                spec: "firefox".into(),
+                note: "recommended",
+            },
+            DetectedBrowser {
+                label: "Brave".into(),
+                spec: "brave".into(),
+                note: "may use keyring",
+            },
+        ],
+        selected: 0,
+        has_saved_pref: false,
+    });
+    let click_row1 = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 25,
+        row: 10,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(app.handle_mouse(click_row1, &modal_areas));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::CookieConsent { selected: 1, .. })
+    ));
+    assert!(app.pending_playback.is_none());
+    assert!(app.handle_mouse(click_row1, &modal_areas));
+    assert!(app.modal.is_none());
+    assert_eq!(
+        app.pending_playback.take().unwrap().cookie_source,
+        Some(CookieSource::from_browser_spec("brave"))
+    );
+
+    // 4. Multi-Download modal click selects job 1 (2 rows per job) & outside click backgrounds
+    app.downloads.push(DownloadJob {
+        id: 101,
+        video: v1,
+        kind: DownloadKind::Audio {
+            format: AudioDownloadFormat::Mp3,
+        },
+        used_cookies: None,
+        stage: DownloadStage::Starting,
+        cancelling: false,
+        finished_msg: None,
+        last_error: None,
+        cancel_tx: None,
+        task: None,
+    });
+    app.downloads.push(DownloadJob {
+        id: 102,
+        video: v2,
+        kind: DownloadKind::Audio {
+            format: AudioDownloadFormat::Opus,
+        },
+        used_cookies: None,
+        stage: DownloadStage::Starting,
+        cancelling: false,
+        finished_msg: None,
+        last_error: None,
+        cancel_tx: None,
+        task: None,
+    });
+    let dl_areas = RenderAreas {
+        modal_area: Rect::new(10, 5, 70, 12),
+        modal_list_area: Rect::new(12, 8, 66, 4),
+        modal_scroll_offset: 0,
+        ..Default::default()
+    };
+    app.modal = Some(Modal::Download { selected: 0 });
+    assert!(app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 15,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        },
+        &dl_areas
+    ));
+    assert!(matches!(app.modal, Some(Modal::Download { selected: 1 })));
+    assert!(app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        &dl_areas
+    ));
+    assert!(app.modal.is_none());
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("background"))
+    );
+
+    // 5. OSC 52 clipboard fallback queues deferred escape sequence for main TUI thread
+    assert!(app.pending_osc52.is_none());
+    assert!(app.handle_message(AppMessage::ClipboardDone(Ok(
+        crate::clipboard::ClipboardOutcome::Osc52("\x1b]52;c;aGk=\x07".into())
+    ))));
+    assert_eq!(app.pending_osc52.as_deref(), Some("\x1b]52;c;aGk=\x07"));
+
+    // 6. SearchFailed never pushes duplicate Browse snapshots or wipes existing back-stack
+    app.modal = None;
+    app.screen = Screen::Browse;
+    app.browse_back_stack.clear();
+    let sid = app.search_id;
+    app.is_searching = true;
+    assert!(app.handle_message(AppMessage::SearchFailed {
+        search_id: sid,
+        error: "Channel load failed".into(),
+    }));
+    assert!(app.browse_back_stack.is_empty());
+
+    // Simulate Browse(Search) -> Channel -> Ctrl+S -> failed search -> Esc returns with back-stack intact
+    let v_hist = app.videos[0].clone();
+    assert!(app.handle_message(AppMessage::PlaylistLoaded {
+        search_id: sid,
+        source: BrowseSource::Channel("Fireship".into()),
+        videos: vec![v_hist.clone()],
+        continuation: None,
+        focus_video_id: None,
+        start_secs: None,
+    }));
+    assert_eq!(app.browse_back_stack.len(), 1);
+    app.open_search_screen();
+    assert_eq!(app.screen, Screen::Search);
+    let sid_after_search = app.search_id;
+    app.is_searching = true;
+    assert!(app.handle_message(AppMessage::SearchFailed {
+        search_id: sid_after_search,
+        error: "No results".into(),
+    }));
+    assert_eq!(app.browse_back_stack.len(), 1);
+
+    // Opening Watch History from Search clears stale Browse back-stack
+    app.watch_history
+        .record_playback(&v_hist, Some(60.0), Some(180.0), false);
+    app.open_watch_history();
+    assert_eq!(app.browse_source, BrowseSource::WatchHistory);
+    assert!(app.browse_back_stack.is_empty());
+
+    // Opening Watch History from Browse and deleting last item pops back to Browse instead of Search
+    app.browse_source = BrowseSource::Search("rust".into());
+    app.videos = vec![v_hist.clone()];
+    app.rebuild_filtered(None);
+    app.open_watch_history();
+    assert_eq!(app.browse_source, BrowseSource::WatchHistory);
+    assert_eq!(app.browse_back_stack.len(), 1);
+    app.delete_selected_watch_history();
+    assert_eq!(app.screen, Screen::Browse);
+    assert_eq!(app.browse_source, BrowseSource::Search("rust".into()));
+    assert!(app.browse_back_stack.is_empty());
+
+    // Clearing all Watch History from Browse -> WatchHistory also pops back cleanly
+    app.watch_history
+        .record_playback(&v_hist, Some(60.0), Some(180.0), false);
+    app.open_watch_history();
+    assert_eq!(app.browse_source, BrowseSource::WatchHistory);
+    assert_eq!(app.browse_back_stack.len(), 1);
+    app.modal = Some(Modal::ConfirmClearWatchHistory { count: 1 });
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(app.screen, Screen::Browse);
+    assert_eq!(app.browse_source, BrowseSource::Search("rust".into()));
+    assert!(app.browse_back_stack.is_empty());
+
+    // 7. Modal::Actions ignores outside clicks before areas are rendered (width == 0)
+    app.open_actions_modal();
+    assert!(matches!(app.modal, Some(Modal::Actions { .. })));
+    let unrendered = RenderAreas::default();
+    assert!(!app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        &unrendered
+    ));
+    assert!(matches!(app.modal, Some(Modal::Actions { .. })));
+    assert!(!app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        &unrendered
+    ));
+    assert!(matches!(app.modal, Some(Modal::Actions { .. })));
 
     app.cancel_active_tasks().await;
     let _ = std::fs::remove_file(&tmp);

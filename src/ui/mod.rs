@@ -41,6 +41,10 @@ pub struct RenderAreas {
     pub actions_modal_area: Rect,
     pub actions_list_area: Rect,
     pub actions_scroll_offset: usize,
+    pub modal_area: Rect,
+    pub modal_list_area: Rect,
+    pub modal_resume_area: Rect,
+    pub modal_scroll_offset: usize,
 }
 
 pub fn render(frame: &mut Frame, app: &mut App) -> RenderAreas {

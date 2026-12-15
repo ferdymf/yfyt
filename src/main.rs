@@ -12,7 +12,7 @@ mod youtube;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle as ThreadJoinHandle};
@@ -39,6 +39,7 @@ use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Size};
 use ratatui::style::{Color, Modifier};
 use ratatui_image::picker::{Picker, ProtocolType};
+use tokio::process::{Child as TokioChild, Command as TokioCommand};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
@@ -813,7 +814,10 @@ fn enter_tui() -> io::Result<Terminal<SafeCrosstermBackend<BufWriter<io::Stdout>
     init
 }
 
-fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) -> PlaybackOutcome {
+fn spawn_mpv_playback(
+    req: &PlaybackRequest,
+    config: &AppConfig,
+) -> (Option<TokioChild>, Option<MpvTrackerGuard>) {
     let url = &req.video.url;
     let safe_url = sanitize_text(url);
     let sep = "─".repeat((safe_url.chars().count() + 3).min(76));
@@ -850,7 +854,7 @@ fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) -> PlaybackOutcom
 
     let tracker = prepare_mpv_tracker();
 
-    let mut cmd = StdCommand::new("mpv");
+    let mut cmd = TokioCommand::new("mpv");
     cmd.arg("--no-resume-playback");
     if let Some(secs) = start_secs {
         cmd.arg(format!("--start={:.0}", secs.floor()));
@@ -890,27 +894,38 @@ fn run_mpv_playback(req: &PlaybackRequest, config: &AppConfig) -> PlaybackOutcom
             .arg(url);
     }
 
-    let (exit_code, spawn_failed) = match cmd
+    let child = cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .status()
-    {
-        Ok(status) => (status.code(), false),
-        Err(_) => (None, true),
-    };
+        .spawn()
+        .ok();
 
-    match tracker {
-        Some(guard) => parse_mpv_tracker_output(&guard.pos_path, exit_code, spawn_failed),
-        None => PlaybackOutcome {
-            exit_code,
-            spawn_failed,
-            ..PlaybackOutcome::default()
-        },
+    (child, tracker)
+}
+
+async fn stop_mpv_gracefully(child: &mut TokioChild) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id()
+        && let Ok(raw_pid) = libc::pid_t::try_from(pid)
+        && raw_pid > 0
+    {
+        // SAFETY: `child` has not been reaped (`id()` returned `Some`), so `raw_pid` is still
+        // our direct `mpv` child; `SIGTERM` lets mpv's Lua `shutdown` hook flush resume position.
+        unsafe {
+            libc::kill(raw_pid, libc::SIGTERM);
+        }
+    }
+    if tokio::time::timeout(Duration::from_millis(500), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
     let bin_name = raw_args
@@ -1051,6 +1066,15 @@ async fn main() {
             let _ = execute!(term.backend_mut(), EndSynchronizedUpdate);
         }
 
+        // Emit any pending OSC 52 clipboard escape strictly between frames on the main thread
+        if let Some(seq) = app.pending_osc52.take()
+            && let Some(term) = terminal.as_mut()
+        {
+            let backend = term.backend_mut();
+            let _ = Write::write_all(backend, seq.as_bytes());
+            let _ = Write::flush(backend);
+        }
+
         // Prefetch after layout/draw so `preview_thumb_size` reflects exact rendered cells
         app.flush_thumbnail_prefetch();
         app.sync_format_prewarm_schedule();
@@ -1059,18 +1083,80 @@ async fn main() {
             break;
         }
 
-        // Handle mpv playback handoff cleanly outside alternate screen
+        // Handle mpv playback handoff cleanly outside alternate screen while continuing to drain
+        // background download events (`app_rx`) and handling `SIGTERM`/`SIGHUP` immediately.
         if let Some(req) = app.pending_playback.take() {
             app.abort_format_prewarm();
+            if let Some(h) = app.probe_task.take() {
+                h.abort();
+            }
             input_reader.stop();
             drop(terminal.take());
             restore_terminal();
 
-            let cfg_clone = app.config.clone();
-            let req_for_mpv = req.clone();
-            let mpv_task =
-                tokio::task::spawn_blocking(move || run_mpv_playback(&req_for_mpv, &cfg_clone));
-            let outcome = mpv_task.await.unwrap_or_default();
+            let (mut mpv_child, tracker) = spawn_mpv_playback(&req, &app.config);
+            let mut terminated_during_mpv = false;
+            let (exit_code, spawn_failed) = match mpv_child.as_mut() {
+                Some(child) => loop {
+                    tokio::select! {
+                        status_res = child.wait() => {
+                            let code = status_res.ok().and_then(|s| s.code());
+                            break (code, false);
+                        }
+                        Some(msg) = app_rx.recv() => {
+                            app.handle_message(msg);
+                            while let Ok(more) = app_rx.try_recv() {
+                                app.handle_message(more);
+                            }
+                        }
+                        _ = async {
+                            match sigterm.as_mut() {
+                                Some(s) => { s.recv().await; }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            terminated_exit_code = Some(143);
+                            terminated_during_mpv = true;
+                            stop_mpv_gracefully(child).await;
+                            break (None, false);
+                        }
+                        _ = async {
+                            match sighup.as_mut() {
+                                Some(s) => { s.recv().await; }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            terminated_exit_code = Some(129);
+                            terminated_during_mpv = true;
+                            stop_mpv_gracefully(child).await;
+                            break (None, false);
+                        }
+                    }
+                },
+                None => (None, true),
+            };
+
+            let outcome = match tracker {
+                Some(guard) => parse_mpv_tracker_output(&guard.pos_path, exit_code, spawn_failed),
+                None => PlaybackOutcome {
+                    exit_code,
+                    spawn_failed,
+                    ..PlaybackOutcome::default()
+                },
+            };
+
+            if terminated_during_mpv {
+                if outcome.played || outcome.eof {
+                    app.watch_history.record_playback(
+                        &req.video,
+                        outcome.position_secs,
+                        outcome.duration_secs,
+                        outcome.eof,
+                    );
+                }
+                app.should_quit = true;
+                break;
+            }
 
             if let Some(ref mut si) = sigint {
                 while si.recv().now_or_never_noop() {}

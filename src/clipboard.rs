@@ -8,34 +8,40 @@ use crate::config::command_exists;
 
 const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Outcome of a clipboard copy attempt.
+/// `Osc52` carries the formatted terminal escape sequence back to the main TUI thread so
+/// it is written strictly between frames and never races with `BufWriter<Stdout>` or `mpv`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardOutcome {
+    Command(&'static str),
+    Osc52(String),
+}
+
 /// Copy text to clipboard using wl-copy, xclip, xsel, or pbcopy (macOS).
-/// Falls back to OSC 52 terminal clipboard escape sequence if none are available.
-pub fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
+/// Falls back to an OSC 52 terminal clipboard escape sequence (emitted on the main TUI thread)
+/// if no active clipboard CLI succeeds.
+pub fn copy_to_clipboard(text: &str) -> Result<ClipboardOutcome, String> {
     let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
 
     if has_wayland && command_exists("wl-copy") && pipe_to_cmd("wl-copy", &[], text) {
-        return Ok("wl-copy");
+        return Ok(ClipboardOutcome::Command("wl-copy"));
     }
     if has_x11
         && command_exists("xclip")
         && pipe_to_cmd("xclip", &["-selection", "clipboard"], text)
     {
-        return Ok("xclip");
+        return Ok(ClipboardOutcome::Command("xclip"));
     }
     if has_x11 && command_exists("xsel") && pipe_to_cmd("xsel", &["--clipboard", "--input"], text) {
-        return Ok("xsel");
+        return Ok(ClipboardOutcome::Command("xsel"));
     }
     if command_exists("pbcopy") && pipe_to_cmd("pbcopy", &[], text) {
-        return Ok("pbcopy");
+        return Ok(ClipboardOutcome::Command("pbcopy"));
     }
 
     // OSC 52 fallback (supported natively by Kitty, Ghostty, WezTerm, etc.)
-    if write_osc52(text).is_ok() {
-        return Ok("OSC 52");
-    }
-
-    Err("Copy failed. Install wl-copy, xclip, xsel, or pbcopy.".to_string())
+    Ok(ClipboardOutcome::Osc52(build_osc52_sequence(text)))
 }
 
 fn pipe_to_cmd(cmd: &str, args: &[&str], text: &str) -> bool {
@@ -93,13 +99,10 @@ fn format_osc52_sequence(text: &str, in_tmux: bool, in_screen: bool) -> String {
     }
 }
 
-fn write_osc52(text: &str) -> std::io::Result<()> {
+fn build_osc52_sequence(text: &str) -> String {
     let in_tmux = env::var_os("TMUX").is_some_and(|v| !v.is_empty());
     let in_screen = !in_tmux && env::var_os("STY").is_some_and(|v| !v.is_empty());
-    let seq = format_osc52_sequence(text, in_tmux, in_screen);
-    let mut stdout = std::io::stdout();
-    stdout.write_all(seq.as_bytes())?;
-    stdout.flush()
+    format_osc52_sequence(text, in_tmux, in_screen)
 }
 
 fn base64_encode(input: &[u8]) -> String {
