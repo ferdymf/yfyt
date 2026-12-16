@@ -113,6 +113,15 @@ pub fn detect_system_browsers() -> Vec<DetectedBrowser> {
 }
 
 #[cfg(target_os = "windows")]
+fn join_rel(base: &Path, parts: &[&str]) -> PathBuf {
+    let mut path = base.to_path_buf();
+    for part in parts {
+        path.push(part);
+    }
+    path
+}
+
+#[cfg(target_os = "windows")]
 pub fn detect_browsers_windows(roaming: &Path, local: &Path) -> Vec<DetectedBrowser> {
     let mut found = Vec::new();
     let mut seen_specs = HashSet::new();
@@ -128,17 +137,17 @@ pub fn detect_browsers_windows(roaming: &Path, local: &Path) -> Vec<DetectedBrow
     };
 
     // 1. Firefox family first (no Windows DPAPI / App-Bound cookie encryption or open-DB locks)
-    if has_firefox_profile(&roaming.join("Mozilla").join("Firefox")) {
+    if has_firefox_profile(&join_rel(roaming, &["Mozilla", "Firefox"])) {
         push_unique("Firefox", "firefox".to_string(), "recommended");
     }
-    for (label, rel) in [
-        ("Zen Browser", "zen"),
-        ("LibreWolf", "librewolf"),
-        ("Floorp", "Floorp"),
-        ("Waterfox", "Waterfox"),
-        ("Mullvad Browser", "Mullvad/MullvadBrowser"),
+    for (label, parts) in [
+        ("Zen Browser", &["zen"][..]),
+        ("LibreWolf", &["librewolf"][..]),
+        ("Floorp", &["Floorp"][..]),
+        ("Waterfox", &["Waterfox"][..]),
+        ("Mullvad Browser", &["Mullvad", "MullvadBrowser"][..]),
     ] {
-        let dir = roaming.join(rel);
+        let dir = join_rel(roaming, parts);
         if has_firefox_profile(&dir) {
             push_unique(label, format!("firefox:{}", dir.display()), "recommended");
         }
@@ -152,14 +161,22 @@ pub fn detect_browsers_windows(roaming: &Path, local: &Path) -> Vec<DetectedBrow
     );
 
     // 3. Chromium family (native yt-dlp specs)
-    for (label, spec, rel) in [
-        ("Google Chrome", "chrome", "Google/Chrome/User Data"),
-        ("Chromium", "chromium", "Chromium/User Data"),
-        ("Microsoft Edge", "edge", "Microsoft/Edge/User Data"),
-        ("Vivaldi", "vivaldi", "Vivaldi/User Data"),
-        ("Whale", "whale", "Naver/Naver Whale/User Data"),
+    for (label, spec, parts) in [
+        (
+            "Google Chrome",
+            "chrome",
+            &["Google", "Chrome", "User Data"][..],
+        ),
+        ("Chromium", "chromium", &["Chromium", "User Data"][..]),
+        (
+            "Microsoft Edge",
+            "edge",
+            &["Microsoft", "Edge", "User Data"][..],
+        ),
+        ("Vivaldi", "vivaldi", &["Vivaldi", "User Data"][..]),
+        ("Whale", "whale", &["Naver", "Naver Whale", "User Data"][..]),
     ] {
-        if has_chromium_profile(&local.join(rel)) {
+        if has_chromium_profile(&join_rel(local, parts)) {
             push_unique(
                 label,
                 format_chromium_spec(spec, None, None),
@@ -169,11 +186,11 @@ pub fn detect_browsers_windows(roaming: &Path, local: &Path) -> Vec<DetectedBrow
     }
 
     // Opera & Opera GX live under %APPDATA%\Opera Software\
-    if has_chromium_profile(&roaming.join("Opera Software/Opera Stable")) {
+    if has_chromium_profile(&join_rel(roaming, &["Opera Software", "Opera Stable"])) {
         push_unique("Opera", "opera".to_string(), "close if locked");
     }
     if let Some(profile_dir) =
-        find_chromium_profile_subdir(&roaming.join("Opera Software/Opera GX Stable"))
+        find_chromium_profile_subdir(&join_rel(roaming, &["Opera Software", "Opera GX Stable"]))
     {
         push_unique(
             "Opera GX",
@@ -183,28 +200,36 @@ pub fn detect_browsers_windows(roaming: &Path, local: &Path) -> Vec<DetectedBrow
     }
 
     // 4. Chromium variants & forks (explicit profile subdir so dirname() finds Local State)
-    for (label, browser_key, rel) in [
+    for (label, browser_key, parts) in [
         (
             "Google Chrome Beta",
             "chrome",
-            "Google/Chrome Beta/User Data",
+            &["Google", "Chrome Beta", "User Data"][..],
         ),
-        ("Google Chrome Dev", "chrome", "Google/Chrome Dev/User Data"),
+        (
+            "Google Chrome Dev",
+            "chrome",
+            &["Google", "Chrome Dev", "User Data"][..],
+        ),
         (
             "Google Chrome Canary",
             "chrome",
-            "Google/Chrome SxS/User Data",
+            &["Google", "Chrome SxS", "User Data"][..],
         ),
         (
             "Microsoft Edge Beta",
             "edge",
-            "Microsoft/Edge Beta/User Data",
+            &["Microsoft", "Edge Beta", "User Data"][..],
         ),
-        ("Microsoft Edge Dev", "edge", "Microsoft/Edge Dev/User Data"),
-        ("Thorium", "chromium", "Thorium/User Data"),
-        ("Helium", "chromium", "imput/Helium/User Data"),
+        (
+            "Microsoft Edge Dev",
+            "edge",
+            &["Microsoft", "Edge Dev", "User Data"][..],
+        ),
+        ("Thorium", "chromium", &["Thorium", "User Data"][..]),
+        ("Helium", "chromium", &["imput", "Helium", "User Data"][..]),
     ] {
-        if let Some(profile_dir) = find_chromium_profile_subdir(&local.join(rel)) {
+        if let Some(profile_dir) = find_chromium_profile_subdir(&join_rel(local, parts)) {
             push_unique(
                 label,
                 format_chromium_spec(browser_key, None, Some(&profile_dir)),
@@ -1294,18 +1319,18 @@ mod tests {
         fs::create_dir_all(&zen_dir).unwrap();
         fs::write(zen_dir.join("profiles.ini"), "[Profile0]\n").unwrap();
 
-        let brave_dir = local.join("BraveSoftware/Brave-Browser/User Data");
+        let brave_dir = join_rel(&local, &["BraveSoftware", "Brave-Browser", "User Data"]);
         fs::create_dir_all(brave_dir.join("Default")).unwrap();
 
-        let brave_origin = local.join("BraveSoftware/Brave-Origin/User Data");
+        let brave_origin = join_rel(&local, &["BraveSoftware", "Brave-Origin", "User Data"]);
         fs::create_dir_all(brave_origin.join("Default")).unwrap();
 
-        let chrome_dir = local.join("Google/Chrome/User Data");
+        let chrome_dir = join_rel(&local, &["Google", "Chrome", "User Data"]);
         fs::create_dir_all(chrome_dir.join("Default")).unwrap();
 
-        let opera_gx = roaming.join("Opera Software/Opera GX Stable");
+        let opera_gx = join_rel(&roaming, &["Opera Software", "Opera GX Stable"]);
         fs::create_dir_all(opera_gx.join("Network")).unwrap();
-        fs::write(opera_gx.join("Network/Cookies"), "").unwrap();
+        fs::write(opera_gx.join("Network").join("Cookies"), "").unwrap();
 
         let detected = detect_browsers_windows(&roaming, &local);
         let labels: Vec<&str> = detected.iter().map(|b| b.label.as_str()).collect();
