@@ -1140,7 +1140,30 @@ impl SignalHandlers {
 
     async fn next_event(&mut self) -> SignalEvent {
         tokio::select! {
-            code = self.wait_terminate() => SignalEvent::Terminate(code),
+            _ = async {
+                match self.ctrl_close.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => SignalEvent::Terminate(143),
+            _ = async {
+                match self.ctrl_shutdown.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => SignalEvent::Terminate(143),
+            _ = async {
+                match self.ctrl_logoff.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => SignalEvent::Terminate(129),
+            _ = async {
+                match self.ctrl_break.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => SignalEvent::Terminate(130),
             _ = async {
                 match self.ctrl_c.as_mut() {
                     Some(s) => { s.recv().await; }

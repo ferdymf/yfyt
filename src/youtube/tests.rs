@@ -1180,6 +1180,13 @@ async fn test_windows_ytdlp_timeout_and_job_object_cleanup() {
     assert!(res.is_err());
     assert!(res.unwrap_err().contains("timed out"));
     assert!(start.elapsed() < Duration::from_secs(3));
+
+    let mut big_out = Command::new("cmd");
+    big_out.args(["/C", "for /L %i in (1,1,400) do @echo 0123456789"]);
+    let err = run_ytdlp_output_with_limits(big_out, Duration::from_secs(5), 512, 256)
+        .await
+        .expect_err("oversized stdout must fail on Windows");
+    assert!(err.contains("exceeded size limit"), "unexpected err: {err}");
 }
 
 #[tokio::test]
