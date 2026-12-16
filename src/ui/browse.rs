@@ -675,27 +675,24 @@ pub(super) fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) 
 
         let video_id = &app.videos[video_idx].id;
         let is_loading = app.thumbs_in_flight.contains(video_id);
-        let spinner =
-            crate::app::SPINNER_FRAMES[app.spinner_tick % crate::app::SPINNER_FRAMES.len()];
+        let spinner = app.spinner_char();
+        let shimmer_tick = app.spinner_tick;
 
         if app.modal.is_none() {
             if let Some(proto) = app.thumb_protocols.get_mut(video_id) {
                 let widget = StatefulImage::new().resize(Resize::Fit(None));
                 frame.render_stateful_widget(widget, fit_rect, proto);
             } else if is_loading {
-                frame.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled(format!("{spinner}  "), Style::default().fg(Color::DarkGray)),
-                        Span::styled(
-                            truncate_width(
-                                "Loading preview...",
-                                fit_rect.width.saturating_sub(3) as usize,
-                            ),
-                            Style::default().fg(Color::DarkGray),
-                        ),
-                    ])),
-                    fit_rect,
+                let clipped = truncate_width(
+                    "Loading preview...",
+                    fit_rect.width.saturating_sub(3) as usize,
                 );
+                let mut spans = vec![Span::styled(
+                    format!("{spinner}  "),
+                    Style::default().fg(Color::White),
+                )];
+                spans.extend(render_shimmer_spans(&clipped, shimmer_tick, true));
+                frame.render_widget(Paragraph::new(Line::from(spans)), fit_rect);
             }
         }
     }

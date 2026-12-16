@@ -106,18 +106,16 @@ pub(super) fn render_search_body(frame: &mut Frame, app: &mut App, area: Rect) -
         } else {
             app.loading_label.clone()
         };
-        let spin_line = Line::from(vec![
+        let clipped = truncate_width(&status, chunks[1].width.saturating_sub(5) as usize);
+        let mut spans = vec![
             Span::raw(" "),
             Span::styled(
                 format!("{}  ", app.spinner_char()),
                 Style::default().fg(Color::White),
             ),
-            Span::styled(
-                truncate_width(&status, chunks[1].width.saturating_sub(5) as usize),
-                Style::default().fg(Color::White),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(spin_line), chunks[1]);
+        ];
+        spans.extend(render_shimmer_spans(&clipped, app.spinner_tick, false));
+        frame.render_widget(Paragraph::new(Line::from(spans)), chunks[1]);
         return Rect::default();
     }
 

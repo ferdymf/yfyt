@@ -249,3 +249,64 @@ pub(super) fn estimate_wrapped_lines(text: &str, width: usize) -> usize {
     }
     lines
 }
+
+const SHIMMER_LEAD_IN: f64 = 6.0;
+const SHIMMER_TRAIL_PAUSE: f64 = 16.0;
+const SHIMMER_COLS_PER_TICK: f64 = 0.55;
+
+/// Compute the current shimmer highlight center in terminal display columns for `text_cols`.
+/// Sweeps slowly from `-SHIMMER_LEAD_IN` across the text with a calm breath before repeating.
+fn shimmer_head(text_cols: usize, tick: usize) -> f64 {
+    let cycle = (text_cols.max(1) as f64) + SHIMMER_LEAD_IN + SHIMMER_TRAIL_PAUSE;
+    ((tick as f64) * SHIMMER_COLS_PER_TICK) % cycle - SHIMMER_LEAD_IN
+}
+
+/// Render theme-safe, transparent monochrome shimmer spans over `text` without ever splitting
+/// Unicode grapheme clusters, coalescing adjacent graphemes that share the same style.
+/// Uses pure luminance transitions (`DarkGray -> Gray -> White`) without `BOLD` to prevent
+/// font-weight jitter across terminal emulators.
+pub(super) fn render_shimmer_spans(text: &str, tick: usize, subtle: bool) -> Vec<Span<'static>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let total_cols = display_width(text).max(1);
+    let head = shimmer_head(total_cols, tick);
+    let (hi_radius, mid_radius) = if subtle { (1.4, 3.4) } else { (1.8, 4.2) };
+
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(5);
+    let mut cur_buf = String::new();
+    let mut cur_style: Option<Style> = None;
+    let mut col = 0usize;
+
+    for g in UnicodeSegmentation::graphemes(text, true) {
+        let gw = grapheme_width(g);
+        let center = (col as f64) + (gw as f64) * 0.5;
+        let d = (center - head).abs();
+        let style = if d <= hi_radius {
+            Style::default().fg(Color::White)
+        } else if d <= mid_radius {
+            Style::default().fg(Color::Gray)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+
+        if cur_style == Some(style) {
+            cur_buf.push_str(g);
+        } else {
+            if let Some(prev) = cur_style.replace(style) {
+                spans.push(Span::styled(std::mem::take(&mut cur_buf), prev));
+            }
+            cur_buf.push_str(g);
+        }
+        col += gw;
+    }
+
+    if let Some(prev) = cur_style
+        && !cur_buf.is_empty()
+    {
+        spans.push(Span::styled(cur_buf, prev));
+    }
+
+    spans
+}

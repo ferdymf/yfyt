@@ -47,7 +47,16 @@ use crate::youtube::{
     resolve_video_channel_url, run_download, search_innertube_page, search_ytdlp,
 };
 
-pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Solid 7-dot Braille orbit ring (1 orbiting gap, constant visual weight — zero flicker).
+pub const SPINNER_FRAMES: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
+/// Number of 33ms animation ticks per spinner glyph advance (~66ms/frame, ~1.9 rev/s).
+pub const SPINNER_STEP_DIVISOR: usize = 2;
+/// Exponential smoothing factor per 33ms tick for download progress bar interpolation.
+const DOWNLOAD_LERP_FACTOR: f64 = 0.16;
+/// Snap threshold (percentage points) when interpolated progress is effectively at target.
+const DOWNLOAD_LERP_SNAP_EPSILON: f64 = 0.08;
+/// Downward jump threshold (percentage points) treated as a new stream reset without phase tags.
+const DOWNLOAD_STREAM_RESET_DROP: f64 = 15.0;
 const DOUBLE_CLICK_MS: u64 = 400;
 const FORMAT_PREWARM_DEBOUNCE_MS: u64 = 350;
 const MAX_FORMAT_CACHE_ENTRIES: usize = 128;
@@ -147,11 +156,23 @@ pub struct DownloadJob {
     pub kind: DownloadKind,
     pub used_cookies: Option<CookieSource>,
     pub stage: DownloadStage,
+    /// Smoothly interpolated percentage rendered at 30 FPS toward `DownloadStage::Downloading.percent`.
+    /// When `None`, falls back directly to the raw target percentage.
+    pub display_percent: Option<f64>,
     pub cancelling: bool,
     pub finished_msg: Option<(ToastKind, String)>,
     pub last_error: Option<String>,
     pub cancel_tx: Option<oneshot::Sender<()>>,
     pub task: Option<JoinHandle<()>>,
+}
+
+#[inline]
+fn sanitize_download_percent(pct: f64) -> f64 {
+    if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
 }
 
 impl DownloadJob {
@@ -174,6 +195,99 @@ impl DownloadJob {
         match &self.kind {
             DownloadKind::Audio { format } => format.display_label(),
             DownloadKind::Video { label, .. } => label.split("  ·").next().unwrap_or(label),
+        }
+    }
+
+    /// Return the smoothed percentage to display when downloading with a known total size.
+    /// Falls back to the raw stage percentage if interpolation has not been seeded yet.
+    pub fn rendered_percent(&self) -> Option<f64> {
+        match &self.stage {
+            DownloadStage::Downloading {
+                percent: Some(target),
+                ..
+            } => Some(sanitize_download_percent(
+                self.display_percent.unwrap_or(*target),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Keep `display_percent` aligned with incoming `yt-dlp` stage transitions:
+    /// seeds smoothly from `0.0` on initial percentage or Video→Audio stream switches,
+    /// snaps cleanly on large untagged stream resets, and clears on non-percentage stages.
+    pub(super) fn sync_display_percent_for_stage(
+        &mut self,
+        next: &DownloadStage,
+        phase_changed: bool,
+    ) {
+        match next {
+            DownloadStage::Downloading {
+                percent: Some(raw_target),
+                ..
+            } => {
+                let target = sanitize_download_percent(*raw_target);
+                match self.display_percent {
+                    None => {
+                        if !phase_changed
+                            && let DownloadStage::Downloading {
+                                percent: Some(prev_raw),
+                                ..
+                            } = self.stage
+                        {
+                            self.display_percent = Some(sanitize_download_percent(prev_raw));
+                        } else {
+                            self.display_percent = Some(0.0);
+                        }
+                    }
+                    Some(_) if phase_changed => self.display_percent = Some(0.0),
+                    Some(cur) if target <= 0.0 || target + DOWNLOAD_STREAM_RESET_DROP < cur => {
+                        self.display_percent = Some(target);
+                    }
+                    Some(_) => {}
+                }
+            }
+            DownloadStage::Downloading { percent: None, .. }
+            | DownloadStage::Queued
+            | DownloadStage::Starting
+            | DownloadStage::PostProcessing => {
+                self.display_percent = None;
+            }
+        }
+    }
+
+    /// Advance smoothed download progress one 33ms frame toward the latest `yt-dlp` target.
+    pub(super) fn step_progress_lerp(&mut self) {
+        if !self.is_active() {
+            return;
+        }
+        if let DownloadStage::Downloading {
+            percent: Some(raw_target),
+            ..
+        } = self.stage
+        {
+            let target = sanitize_download_percent(raw_target);
+            let cur = sanitize_download_percent(self.display_percent.unwrap_or(target));
+            let diff = target - cur;
+            let next = if diff.abs() < DOWNLOAD_LERP_SNAP_EPSILON {
+                target
+            } else {
+                sanitize_download_percent(cur + diff * DOWNLOAD_LERP_FACTOR)
+            };
+            self.display_percent = Some(next);
+        }
+    }
+
+    /// Snap interpolated progress directly to the latest reported percentage (e.g. after returning
+    /// from fullscreen `mpv` playback so the bar never replays stale catch-up motion).
+    pub(super) fn snap_display_percent(&mut self) {
+        if let DownloadStage::Downloading {
+            percent: Some(raw_target),
+            ..
+        } = self.stage
+        {
+            self.display_percent = Some(sanitize_download_percent(raw_target));
+        } else {
+            self.display_percent = None;
         }
     }
 }
@@ -547,7 +661,11 @@ impl App {
     }
 
     pub fn spinner_char(&self) -> &'static str {
-        SPINNER_FRAMES[self.spinner_tick % SPINNER_FRAMES.len()]
+        SPINNER_FRAMES[(self.spinner_tick / SPINNER_STEP_DIVISOR) % SPINNER_FRAMES.len()]
+    }
+
+    pub fn reset_animation_phase(&mut self) {
+        self.spinner_tick = 0;
     }
 
     pub fn has_active_downloads(&self) -> bool {
@@ -584,7 +702,7 @@ impl App {
     }
 
     /// Returns `true` only when a spinner or animated progress indicator is visibly rendered on
-    /// the current screen/modal, avoiding idle 80ms redraw ticks for occluded background activity.
+    /// the current screen/modal, avoiding idle 33ms redraw ticks for occluded background activity.
     pub fn has_visible_spinner(&self) -> bool {
         let browse_visible = self.screen == Screen::Browse;
         let thumb_spinner_visible =
@@ -601,6 +719,9 @@ impl App {
         let mut changed = false;
         if self.has_visible_spinner() {
             self.spinner_tick = self.spinner_tick.wrapping_add(1);
+            for job in &mut self.downloads {
+                job.step_progress_lerp();
+            }
             changed = true;
         }
         if self.expire_toast_if_due() {
@@ -857,6 +978,9 @@ impl App {
     /// actually occurred, probes for YouTube age-restriction / sign-in requirements on exit code 2,
     /// and surfaces unexpected mpv exit failures cleanly as a toast.
     pub fn on_mpv_exit(&mut self, req: PlaybackRequest, outcome: PlaybackOutcome) {
+        for job in &mut self.downloads {
+            job.snap_display_percent();
+        }
         if outcome.played || outcome.eof {
             self.watch_history.record_playback(
                 &req.video,

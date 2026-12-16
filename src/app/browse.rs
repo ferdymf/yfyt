@@ -1550,6 +1550,7 @@ impl App {
                 kind,
                 used_cookies: cookie_source,
                 stage: initial_stage,
+                display_percent: None,
                 cancelling: false,
                 finished_msg: None,
                 last_error: None,

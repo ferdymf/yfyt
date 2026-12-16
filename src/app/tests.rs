@@ -933,6 +933,7 @@ fn test_background_downloads_progress_pill_multi_queue_and_quit_guard() {
         },
         used_cookies: None,
         stage: DownloadStage::Starting,
+        display_percent: None,
         cancelling: false,
         finished_msg: None,
         last_error: None,
@@ -949,6 +950,7 @@ fn test_background_downloads_progress_pill_multi_queue_and_quit_guard() {
         },
         used_cookies: None,
         stage: DownloadStage::Starting,
+        display_percent: None,
         cancelling: false,
         finished_msg: None,
         last_error: None,
@@ -1498,6 +1500,7 @@ async fn test_download_modal_retry_and_ctrl_g_channel_cancel() {
         },
         used_cookies: None,
         stage: DownloadStage::Starting,
+        display_percent: None,
         cancelling: false,
         finished_msg: Some((ToastKind::Ok, "Saved".into())),
         last_error: None,
@@ -1513,6 +1516,7 @@ async fn test_download_modal_retry_and_ctrl_g_channel_cancel() {
         },
         used_cookies: None,
         stage: DownloadStage::Starting,
+        display_percent: None,
         cancelling: false,
         finished_msg: Some((ToastKind::Err, "Download failed".into())),
         last_error: Some("ERROR: network timeout".into()),
@@ -1974,6 +1978,7 @@ async fn test_cached_watch_badges_bg_progress_redraw_mpv_signal_and_protocol_evi
         },
         used_cookies: None,
         stage: DownloadStage::Starting,
+        display_percent: None,
         cancelling: false,
         finished_msg: None,
         last_error: None,
@@ -2262,6 +2267,7 @@ async fn test_browse_back_stack_modal_mouse_clicks_and_deferred_osc52() {
         },
         used_cookies: None,
         stage: DownloadStage::Starting,
+        display_percent: None,
         cancelling: false,
         finished_msg: None,
         last_error: None,
@@ -2276,6 +2282,7 @@ async fn test_browse_back_stack_modal_mouse_clicks_and_deferred_osc52() {
         },
         used_cookies: None,
         stage: DownloadStage::Starting,
+        display_percent: None,
         cancelling: false,
         finished_msg: None,
         last_error: None,
@@ -2647,6 +2654,7 @@ async fn test_v081_stability_performance_and_ergonomics() {
         },
         used_cookies: None,
         stage: DownloadStage::Starting,
+        display_percent: None,
         cancelling: false,
         finished_msg: Some((
             ToastKind::Err,
@@ -2717,6 +2725,7 @@ async fn test_v081_stability_performance_and_ergonomics() {
         },
         used_cookies: None,
         stage: DownloadStage::Starting,
+        display_percent: None,
         cancelling: false,
         finished_msg: None,
         last_error: Some("ERROR: Sign in to confirm your age".into()),
@@ -2767,16 +2776,34 @@ async fn test_v081_stability_performance_and_ergonomics() {
     app.move_selection(1);
     assert!(!app.is_loading_more);
 
-    // 6. Spinner gating: occluded thumbnail spinner & off-screen is_loading_more do NOT tick 80ms redraws
+    // 6. Spinner gating: occluded thumbnail spinner & off-screen is_loading_more do NOT tick 33ms redraws
     app.screen = Screen::Browse;
     app.selected = 0;
     app.thumbs_in_flight.insert(v1.id.clone());
     app.modal = None;
     assert!(app.has_visible_spinner());
+    // Solid Orbit 8-frame 7-dot ring cadence: advances every SPINNER_STEP_DIVISOR ticks & wraps cleanly
+    assert_eq!(SPINNER_FRAMES, ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"]);
+    app.reset_animation_phase();
+    assert_eq!(app.spinner_tick, 0);
+    assert_eq!(app.spinner_char(), SPINNER_FRAMES[0]);
+    assert!(app.on_tick());
+    assert_eq!(app.spinner_tick, 1);
+    assert_eq!(app.spinner_char(), SPINNER_FRAMES[0]);
+    assert!(app.on_tick());
+    assert_eq!(app.spinner_tick, 2);
+    assert_eq!(app.spinner_char(), SPINNER_FRAMES[1]);
+    for _ in 0..(SPINNER_FRAMES.len() * SPINNER_STEP_DIVISOR - 2) {
+        assert!(app.on_tick());
+    }
+    assert_eq!(app.spinner_char(), SPINNER_FRAMES[0]);
+    app.reset_animation_phase();
+    assert_eq!(app.spinner_tick, 0);
+    assert_eq!(app.spinner_char(), SPINNER_FRAMES[0]);
     app.modal = Some(Modal::Help { scroll: 0 });
     assert!(
         !app.has_visible_spinner(),
-        "modal-occluded thumbnail spinner must not wake 80ms tick"
+        "modal-occluded thumbnail spinner must not wake 33ms tick"
     );
     app.modal = None;
     app.screen = Screen::Search;
@@ -2787,6 +2814,122 @@ async fn test_v081_stability_performance_and_ergonomics() {
     );
     app.thumbs_in_flight.clear();
     app.is_loading_more = false;
+
+    // 6b. Smooth 30 FPS download progress lerp: seeds at 0%, glides monotonically, resets on phase switch,
+    //     handles untagged stream resets & non-finite inputs, and snaps cleanly after mpv exit.
+    app.downloads.push(DownloadJob {
+        id: 505,
+        video: v1.clone(),
+        kind: DownloadKind::Video {
+            format: "best".into(),
+            label: "1080p  · Full HD".into(),
+            container: crate::config::VideoDownloadFormat::Mkv,
+        },
+        used_cookies: None,
+        stage: DownloadStage::Starting,
+        display_percent: None,
+        cancelling: false,
+        finished_msg: None,
+        last_error: None,
+        cancel_tx: None,
+        task: None,
+    });
+    assert_eq!(app.downloads[0].rendered_percent(), None);
+    app.handle_message(AppMessage::Download {
+        download_id: 505,
+        event: crate::youtube::DownloadEvent::Progress(DownloadStage::Downloading {
+            percent: Some(50.0),
+            downloaded: Some("10.0MiB".into()),
+            speed: "4.0MiB/s".into(),
+            eta: "00:10".into(),
+            phase: Some(crate::models::DownloadStreamPhase::Video),
+        }),
+    });
+    assert_eq!(app.downloads[0].rendered_percent(), Some(0.0));
+    let mut prev = 0.0;
+    for _ in 0..8 {
+        assert!(app.on_tick());
+        let cur = app.downloads[0].rendered_percent().unwrap();
+        assert!(
+            cur > prev && cur < 50.0,
+            "expected smooth glide: prev={prev} cur={cur}"
+        );
+        prev = cur;
+    }
+    for _ in 0..80 {
+        assert!(app.on_tick());
+    }
+    assert_eq!(app.downloads[0].rendered_percent(), Some(50.0));
+
+    // Video -> Audio phase switch restarts smoothly from 0%
+    app.handle_message(AppMessage::Download {
+        download_id: 505,
+        event: crate::youtube::DownloadEvent::Progress(DownloadStage::Downloading {
+            percent: Some(25.0),
+            downloaded: Some("1.0MiB".into()),
+            speed: "4.0MiB/s".into(),
+            eta: "00:02".into(),
+            phase: Some(crate::models::DownloadStreamPhase::Audio),
+        }),
+    });
+    assert_eq!(app.downloads[0].rendered_percent(), Some(0.0));
+    assert!(app.on_tick());
+    let after_audio_tick = app.downloads[0].rendered_percent().unwrap();
+    assert!(after_audio_tick > 0.0 && after_audio_tick < 25.0);
+
+    // Returning from mpv snaps background progress directly to target
+    app.on_mpv_exit(
+        PlaybackRequest {
+            video: v1.clone(),
+            audio_only: false,
+            format: None,
+            format_label: None,
+            cookie_source: None,
+            start_secs: None,
+            from_url_timestamp: false,
+        },
+        PlaybackOutcome {
+            exit_code: Some(0),
+            played: true,
+            ..PlaybackOutcome::default()
+        },
+    );
+    assert_eq!(app.downloads[0].rendered_percent(), Some(25.0));
+
+    // Large downward jump without phase change snaps instead of gliding backwards
+    app.handle_message(AppMessage::Download {
+        download_id: 505,
+        event: crate::youtube::DownloadEvent::Progress(DownloadStage::Downloading {
+            percent: Some(2.0),
+            downloaded: Some("0.1MiB".into()),
+            speed: "2.0MiB/s".into(),
+            eta: "00:05".into(),
+            phase: Some(crate::models::DownloadStreamPhase::Audio),
+        }),
+    });
+    assert_eq!(app.downloads[0].rendered_percent(), Some(2.0));
+
+    // Non-finite percentage never propagates NaN
+    app.handle_message(AppMessage::Download {
+        download_id: 505,
+        event: crate::youtube::DownloadEvent::Progress(DownloadStage::Downloading {
+            percent: Some(f64::NAN),
+            downloaded: None,
+            speed: String::new(),
+            eta: String::new(),
+            phase: None,
+        }),
+    });
+    assert_eq!(app.downloads[0].rendered_percent(), Some(0.0));
+
+    // PostProcessing clears display_percent cleanly
+    app.handle_message(AppMessage::Download {
+        download_id: 505,
+        event: crate::youtube::DownloadEvent::Progress(DownloadStage::PostProcessing),
+    });
+    assert_eq!(app.downloads[0].rendered_percent(), None);
+    assert_eq!(app.downloads[0].display_percent, None);
+    app.downloads.clear();
 
     // 7. PlaylistLoaded snapshot drill-down preserves RAM thumbnail caches & resize only evicts off-screen protocols
     app.screen = Screen::Browse;

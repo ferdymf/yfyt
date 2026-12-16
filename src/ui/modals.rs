@@ -142,16 +142,16 @@ pub(super) fn render_modal(frame: &mut Frame, app: &mut App, area: Rect, areas: 
                     };
                     let clipped_status =
                         truncate_width(status_text, chunks[3].width.saturating_sub(3) as usize);
-                    let lines = vec![
-                        Line::default(),
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{}  ", app.spinner_char()),
-                                Style::default().fg(Color::DarkGray),
-                            ),
-                            Span::styled(clipped_status, Style::default().fg(Color::White)),
-                        ]),
-                    ];
+                    let mut status_spans = vec![Span::styled(
+                        format!("{}  ", app.spinner_char()),
+                        Style::default().fg(Color::White),
+                    )];
+                    status_spans.extend(render_shimmer_spans(
+                        &clipped_status,
+                        app.spinner_tick,
+                        false,
+                    ));
+                    let lines = vec![Line::default(), Line::from(status_spans)];
                     frame.render_widget(Paragraph::new(lines), chunks[3]);
                     let fast_enter_lbl = if *purpose == ResolutionPurpose::Play
                         && app.config.mode == LaunchMode::Audio
@@ -1052,20 +1052,16 @@ pub(super) fn render_single_download_modal(
         footer_spans.push(Span::styled(" Clear", Style::default().fg(Color::Gray)));
         frame.render_widget(Paragraph::new(Line::from(footer_spans)), chunks[6]);
     } else if job.cancelling {
-        let cancel_line = Line::from(vec![
-            Span::styled(
-                format!("{}  ", app.spinner_char()),
-                Style::default().fg(Color::Yellow),
-            ),
-            Span::styled(
-                truncate_width(
-                    "Cancelling & cleaning partial files...",
-                    chunks[4].width.saturating_sub(3) as usize,
-                ),
-                Style::default().fg(Color::White),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(cancel_line), chunks[4]);
+        let clipped = truncate_width(
+            "Cancelling & cleaning partial files...",
+            chunks[4].width.saturating_sub(3) as usize,
+        );
+        let mut cancel_spans = vec![Span::styled(
+            format!("{}  ", app.spinner_char()),
+            Style::default().fg(Color::Yellow),
+        )];
+        cancel_spans.extend(render_shimmer_spans(&clipped, app.spinner_tick, false));
+        frame.render_widget(Paragraph::new(Line::from(cancel_spans)), chunks[4]);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("[Esc / B]", Style::default().fg(Color::DarkGray)),
@@ -1076,7 +1072,7 @@ pub(super) fn render_single_download_modal(
     } else {
         let show_phase = matches!(job.kind, DownloadKind::Video { .. });
         let progress_line =
-            render_job_progress_line(app, &job.stage, show_phase, chunks[4].width as usize);
+            render_job_progress_line(app, job, show_phase, chunks[4].width as usize);
         frame.render_widget(Paragraph::new(progress_line), chunks[4]);
         let narrow = chunks[6].width < 46;
         let hints = if narrow {
@@ -1100,44 +1096,42 @@ pub(super) fn render_single_download_modal(
 
 pub(super) fn render_job_progress_line(
     app: &App,
-    stage: &DownloadStage,
+    job: &DownloadJob,
     show_phase: bool,
     avail: usize,
 ) -> Line<'static> {
-    match stage {
-        DownloadStage::Queued => Line::from(vec![
-            Span::styled("…  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                truncate_width(
-                    "Queued — waiting for download slot...",
-                    avail.saturating_sub(3),
-                ),
-                Style::default().fg(Color::Gray),
-            ),
-        ]),
-        DownloadStage::Starting => Line::from(vec![
-            Span::styled(
+    match &job.stage {
+        DownloadStage::Queued => {
+            let clipped = truncate_width(
+                "Queued — waiting for download slot...",
+                avail.saturating_sub(3),
+            );
+            let mut spans = vec![Span::styled("…  ", Style::default().fg(Color::DarkGray))];
+            spans.extend(render_shimmer_spans(&clipped, app.spinner_tick, true));
+            Line::from(spans)
+        }
+        DownloadStage::Starting => {
+            let clipped = truncate_width("Starting download...", avail.saturating_sub(3));
+            let mut spans = vec![Span::styled(
                 format!("{}  ", app.spinner_char()),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled(
-                truncate_width("Starting download...", avail.saturating_sub(3)),
                 Style::default().fg(Color::White),
-            ),
-        ]),
+            )];
+            spans.extend(render_shimmer_spans(&clipped, app.spinner_tick, false));
+            Line::from(spans)
+        }
         DownloadStage::Downloading {
-            percent,
             downloaded,
             speed,
             eta,
             phase,
+            ..
         } => {
             let phase_tag = if show_phase {
                 phase.map(|p| format!("{}  ", p.label()))
             } else {
                 None
             };
-            let Some(pct) = *percent else {
+            let Some(pct) = job.rendered_percent() else {
                 let mut detail = downloaded
                     .clone()
                     .unwrap_or_else(|| "Downloading...".to_string());
@@ -1155,9 +1149,7 @@ pub(super) fn render_job_progress_line(
                 let prefix_w = 3 + use_phase.map_or(0, str::len);
                 let mut spans = vec![Span::styled(
                     format!("{}  ", app.spinner_char()),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(Color::White),
                 )];
                 if let Some(tag) = use_phase {
                     spans.push(Span::styled(
@@ -1165,10 +1157,12 @@ pub(super) fn render_job_progress_line(
                         Style::default().fg(Color::Gray),
                     ));
                 }
-                spans.push(Span::styled(
-                    truncate_width(&detail, avail.saturating_sub(prefix_w)),
-                    Style::default().fg(Color::White),
-                ));
+                let clipped = truncate_width(&detail, avail.saturating_sub(prefix_w));
+                if downloaded.is_none() && (speed.is_empty() || speed == "0B/s") {
+                    spans.extend(render_shimmer_spans(&clipped, app.spinner_tick, false));
+                } else {
+                    spans.push(Span::styled(clipped, Style::default().fg(Color::White)));
+                }
                 return Line::from(spans);
             };
             let pct_str = format!("  {:5.1}%", pct);
@@ -1220,22 +1214,23 @@ pub(super) fn render_job_progress_line(
             }
             Line::from(spans)
         }
-        DownloadStage::PostProcessing => Line::from(vec![
-            Span::styled(
-                format!("{}  ", app.spinner_char()),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled(
-                "⚙  ",
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                truncate_width("Processing & merging media...", avail.saturating_sub(6)),
-                Style::default().fg(Color::White),
-            ),
-        ]),
+        DownloadStage::PostProcessing => {
+            let clipped = truncate_width("Processing & merging media...", avail.saturating_sub(6));
+            let mut spans = vec![
+                Span::styled(
+                    format!("{}  ", app.spinner_char()),
+                    Style::default().fg(Color::White),
+                ),
+                Span::styled(
+                    "⚙  ",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            spans.extend(render_shimmer_spans(&clipped, app.spinner_tick, false));
+            Line::from(spans)
+        }
     }
 }
 
@@ -1443,7 +1438,7 @@ pub(super) fn render_multi_downloads_modal(
             ));
         } else {
             let show_phase = matches!(job.kind, DownloadKind::Video { .. });
-            let prog = render_job_progress_line(app, &job.stage, show_phase, detail_budget);
+            let prog = render_job_progress_line(app, job, show_phase, detail_budget);
             row2_spans.extend(prog.spans);
         }
         lines.push(Line::from(row2_spans));

@@ -193,6 +193,7 @@ fn test_render_all_screens_modals_and_responsive_breakpoints() {
             eta: "00:08".into(),
             phase: Some(DownloadStreamPhase::Video),
         },
+        display_percent: None,
         cancelling: false,
         finished_msg: None,
         last_error: None,
@@ -356,6 +357,7 @@ fn test_render_background_download_pill_and_multi_modal() {
             eta: "00:09".into(),
             phase: Some(DownloadStreamPhase::Audio),
         },
+        display_percent: None,
         cancelling: false,
         finished_msg: None,
         last_error: None,
@@ -394,6 +396,7 @@ fn test_render_background_download_pill_and_multi_modal() {
         },
         used_cookies: None,
         stage: DownloadStage::PostProcessing,
+        display_percent: None,
         cancelling: false,
         finished_msg: Some((
             ToastKind::Ok,
@@ -431,6 +434,7 @@ fn test_render_background_download_pill_and_multi_modal() {
         },
         used_cookies: None,
         stage: DownloadStage::Starting,
+        display_percent: None,
         cancelling: false,
         finished_msg: Some((
             ToastKind::Warn,
@@ -463,6 +467,7 @@ fn test_render_background_download_pill_and_multi_modal() {
             eta: "--:--".into(),
             phase: Some(DownloadStreamPhase::Video),
         },
+        display_percent: None,
         cancelling: false,
         finished_msg: None,
         last_error: None,
@@ -679,6 +684,7 @@ fn test_queued_download_and_retry_hint_render() {
         },
         used_cookies: None,
         stage: DownloadStage::Queued,
+        display_percent: None,
         cancelling: false,
         finished_msg: None,
         last_error: None,
@@ -925,6 +931,138 @@ fn test_actions_modal_and_streamlined_footers_render() {
     }
     let tiny_res_areas = render_with_areas(&mut app, 50, 8);
     assert_eq!(tiny_res_areas.modal_list_area.height, 0);
+
+    let _ = std::fs::remove_file(&app.config.history_file);
+    let _ = std::fs::remove_file(&app.config.watch_history_file);
+}
+
+#[test]
+fn test_render_shimmer_spans_preserves_text_coalesces_and_sweeps() {
+    assert!(render_shimmer_spans("", 0, false).is_empty());
+
+    // Preserves ASCII, CJK, and emoji grapheme clusters intact while keeping span counts compact
+    // with pure luminance transitions (no BOLD weight jitter).
+    let sample = "Searching \"音楽 🎵 lofi\"...";
+    let mut saw_primary_white = false;
+    let mut saw_primary_gray = false;
+    let mut saw_subtle_white = false;
+    let mut saw_any_bold = false;
+
+    for tick in 0..90 {
+        let primary = render_shimmer_spans(sample, tick, false);
+        assert!(
+            primary.len() <= 5,
+            "shimmer should coalesce identical adjacent styles, got {} spans at tick {tick}",
+            primary.len()
+        );
+        let rejoined: String = primary.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rejoined, sample);
+        if primary.iter().any(|s| s.style.fg == Some(Color::White)) {
+            saw_primary_white = true;
+        }
+        if primary.iter().any(|s| s.style.fg == Some(Color::Gray)) {
+            saw_primary_gray = true;
+        }
+        if primary
+            .iter()
+            .any(|s| s.style.add_modifier.contains(Modifier::BOLD))
+        {
+            saw_any_bold = true;
+        }
+
+        let subtle = render_shimmer_spans(sample, tick, true);
+        assert!(subtle.len() <= 5);
+        let rejoined_sub: String = subtle.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rejoined_sub, sample);
+        if subtle.iter().any(|s| s.style.fg == Some(Color::White)) {
+            saw_subtle_white = true;
+        }
+        if subtle
+            .iter()
+            .any(|s| s.style.add_modifier.contains(Modifier::BOLD))
+        {
+            saw_any_bold = true;
+        }
+    }
+
+    assert!(
+        saw_primary_white && saw_primary_gray,
+        "primary shimmer must sweep a smooth Gray -> White highlight"
+    );
+    assert!(
+        saw_subtle_white,
+        "subtle shimmer must sweep a clean white highlight"
+    );
+    assert!(
+        !saw_any_bold,
+        "Solid Orbit shimmer must avoid BOLD to prevent font-weight jitter"
+    );
+
+    // End-to-end UI rendering: Solid Orbit ring glyph & smoothed download progress bar/pill
+    let mut app = make_test_app();
+    app.is_searching = true;
+    app.active_query = "lofi".into();
+    app.reset_animation_phase();
+    let search_out = render_to_string(&mut app, 100, 24);
+    assert!(
+        search_out.contains("⣾"),
+        "Search loading must render Solid Orbit ring: {search_out}"
+    );
+    app.is_searching = false;
+
+    let vid = Video {
+        id: "5C_HPTJg5ek".into(),
+        title: "Solid Orbit Test Video".into(),
+        channel: "Channel".into(),
+        channel_url: None,
+        duration: "3:00".into(),
+        is_live: false,
+        view_count: Some(1_000),
+        views_display: "1.0K".into(),
+        age_display: "1 day ago".into(),
+        upload_ts: Some(1_700_000_000),
+        thumb_url: None,
+        url: "https://www.youtube.com/watch?v=5C_HPTJg5ek".into(),
+        relevance_rank: 0,
+    };
+    app.downloads.push(DownloadJob {
+        id: 7,
+        video: vid,
+        kind: DownloadKind::Audio {
+            format: AudioDownloadFormat::Mp3,
+        },
+        used_cookies: None,
+        stage: DownloadStage::Downloading {
+            percent: Some(50.0),
+            downloaded: Some("5.0MiB".into()),
+            speed: "4.0MiB/s".into(),
+            eta: "00:05".into(),
+            phase: None,
+        },
+        display_percent: Some(32.5),
+        cancelling: false,
+        finished_msg: None,
+        last_error: None,
+        cancel_tx: None,
+        task: None,
+    });
+    app.modal = Some(Modal::Download {
+        selected: 0,
+        scroll: 0,
+    });
+    let dl_out = render_to_string(&mut app, 110, 28);
+    assert!(
+        dl_out.contains("32.5%"),
+        "Download modal should render smoothed display_percent (32.5%): {dl_out}"
+    );
+    assert!(
+        dl_out.contains("↓ 33%"),
+        "Top-bar pill should render smoothed display_percent (33%): {dl_out}"
+    );
+    assert!(
+        dl_out.contains("⣾"),
+        "Active download pill should render Solid Orbit ring: {dl_out}"
+    );
 
     let _ = std::fs::remove_file(&app.config.history_file);
     let _ = std::fs::remove_file(&app.config.watch_history_file);

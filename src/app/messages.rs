@@ -487,8 +487,9 @@ impl App {
                                     DownloadStage::Downloading { phase: p2, .. }
                                 ) if p1 != p2
                             );
+                            job.sync_display_percent_for_stage(&s, phase_changed);
                             job.stage = s;
-                            // When the Downloads modal is hidden, the 80ms animation tick already
+                            // When the Downloads modal is hidden, the 33ms animation tick already
                             // updates the top-bar Progress Pill; only force immediate redraws on
                             // stage/phase transitions or when the modal is open.
                             if modal_open || stage_changed || phase_changed {
@@ -506,6 +507,7 @@ impl App {
                             job.cancel_tx = None;
                             job.task = None;
                             job.cancelling = false;
+                            job.display_percent = None;
                             if exit_code == 0 {
                                 let label = match (is_audio, saved_name) {
                                     (true, Some(name)) => format!("Saved: {name} → {dl_dir}"),
@@ -586,6 +588,7 @@ impl App {
                             job.cancel_tx = None;
                             job.task = None;
                             job.cancelling = false;
+                            job.display_percent = None;
                             let label = if is_audio {
                                 "Audio download cancelled. Partial files removed.".to_string()
                             } else {
@@ -601,6 +604,7 @@ impl App {
                             job.cancel_tx = None;
                             job.task = None;
                             job.cancelling = false;
+                            job.display_percent = None;
                             job.finished_msg = Some((ToastKind::Err, e.clone()));
                             if !modal_open {
                                 self.downloads_unseen_done = true;

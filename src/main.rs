@@ -1041,13 +1041,24 @@ async fn main() {
     }
     let mut last_areas = RenderAreas::default();
     let mut last_screen = app.screen;
-    let mut tick_interval = tokio::time::interval(Duration::from_millis(80));
+    // 33ms (~30 FPS) smooth animation clock; gated by `has_visible_spinner()` so idle CPU stays 0%.
+    let mut tick_interval = tokio::time::interval(Duration::from_millis(33));
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut was_animating = false;
 
     let mut needs_redraw = true;
     let mut terminated_exit_code: Option<i32> = None;
 
     loop {
+        // Sync animation phase before drawing so newly started loading states always begin cleanly
+        // at frame 0 without first-frame timer stutter.
+        let animating_now = app.has_visible_spinner();
+        if animating_now && !was_animating {
+            app.reset_animation_phase();
+            tick_interval.reset();
+        }
+        was_animating = animating_now;
+
         if needs_redraw && let Some(term) = terminal.as_mut() {
             let screen_changed = app.screen != last_screen;
             let _ = queue!(term.backend_mut(), BeginSynchronizedUpdate);
@@ -1173,11 +1184,17 @@ async fn main() {
             app.reset_protocols_after_mpv();
             app.on_mpv_exit(req, outcome);
             last_screen = app.screen;
+            was_animating = false;
             needs_redraw = true;
             continue;
         }
 
         let is_animating = app.has_visible_spinner();
+        if is_animating && !was_animating {
+            app.reset_animation_phase();
+            tick_interval.reset();
+        }
+        was_animating = is_animating;
 
         tokio::select! {
             Some(ev) = ev_rx.recv() => {

@@ -52,12 +52,9 @@ pub(super) fn build_download_pill_spans(app: &App, compact: bool) -> Vec<Span<'s
                     return s;
                 }
                 DownloadStage::Downloading {
-                    percent,
-                    downloaded,
-                    speed,
-                    ..
+                    downloaded, speed, ..
                 } => {
-                    let metric = if let Some(p) = percent {
+                    let metric = if let Some(p) = job.rendered_percent() {
                         format!("↓ {}%", p.round().clamp(0.0, 100.0) as u32)
                     } else if let Some(dl) = downloaded {
                         format!("↓ {dl}")
@@ -113,13 +110,12 @@ pub(super) fn build_download_pill_spans(app: &App, compact: bool) -> Vec<Span<'s
             for j in &active {
                 match &j.stage {
                     DownloadStage::Queued | DownloadStage::Starting => {}
-                    DownloadStage::Downloading {
-                        percent: Some(p), ..
-                    } => {
-                        sum_pct += p.clamp(0.0, 100.0);
-                        has_known_pct = true;
+                    DownloadStage::Downloading { .. } => {
+                        if let Some(p) = j.rendered_percent() {
+                            sum_pct += p;
+                            has_known_pct = true;
+                        }
                     }
-                    DownloadStage::Downloading { percent: None, .. } => {}
                     DownloadStage::PostProcessing => {
                         sum_pct += 99.0;
                         has_known_pct = true;
@@ -422,7 +418,7 @@ pub(super) fn render_top_bar(frame: &mut Frame, app: &App, area: Rect) -> Rect {
             if app.is_loading_more || app.is_searching {
                 left_spans.push(Span::styled(
                     format!("  {}", app.spinner_char()),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(Color::Gray),
                 ));
             }
         }
