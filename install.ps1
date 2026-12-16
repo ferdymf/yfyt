@@ -1,7 +1,7 @@
 # yfyt installer for Windows (PowerShell 5.1+ / PowerShell 7+)
 # Usage:
 #   irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1))) -Version v0.8.1
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1))) -Version v0.9.0
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1))) -Uninstall
 
 [CmdletBinding()]
@@ -42,7 +42,7 @@ function Show-Usage {
     Write-Host "    install.ps1 [-Version <tag>] [-Dir <path>] [-Uninstall] [-Help]"
     Write-Host ""
     Write-Host "  Options:"
-    Write-Host "    -Version <tag>   Install a specific release tag (e.g. v0.8.1)"
+    Write-Host "    -Version <tag>   Install a specific release tag (e.g. v0.9.0)"
     Write-Host "    -Dir <path>      Install directory (default: %LOCALAPPDATA%\Programs\yfyt)"
     Write-Host "    -Uninstall       Remove installed yfyt.exe from install directory"
     Write-Host "    -Help            Show this help"
@@ -102,7 +102,7 @@ function Resolve-LatestTag {
     }
 
     if ([string]::IsNullOrWhiteSpace($tag)) {
-        Fail "Could not determine the latest yfyt release. Check your internet connection or pass -Version v0.8.1."
+        Fail "Could not determine the latest yfyt release. Check your internet connection or pass -Version v0.9.0."
     }
     return $tag
 }
@@ -113,7 +113,7 @@ function Assert-ValidTag([string]$TagVal) {
         -or $TagVal.Contains('/') `
         -or $TagVal.Contains('\') `
         -or ($TagVal -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*$')) {
-        Fail "Invalid release tag '$TagVal' (expected format like v0.8.1)."
+        Fail "Invalid release tag '$TagVal' (expected format like v0.9.0)."
     }
 }
 

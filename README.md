@@ -12,6 +12,7 @@
 
 [![CI](https://github.com/ferdymf/yfyt/actions/workflows/ci.yml/badge.svg)](https://github.com/ferdymf/yfyt/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ferdymf/yfyt?label=Release)](https://github.com/ferdymf/yfyt/releases/latest)
+[![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-white.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)](https://www.rust-lang.org/)
 
@@ -29,6 +30,7 @@
 
 ## Features
 
+- **Cross-Platform (Linux, macOS & Windows)**: Native binaries and platform integrations (native clipboard, process-tree cleanup, browser profile detection, and 0% idle CPU) across all three operating systems.
 - **Fast Native Search**: Queries YouTube directly over HTTP/2 (~0.5s) with background pagination and automatic `yt-dlp` fallback.
 - **Videos, Playlists & Channels**: Open any YouTube video (`&t=` supported), playlist, or channel URL (`/@handle`, `/videos`, `/shorts`, `/streams`) via CLI or Search, and step back from channels or Watch History with `Esc`.
 - **Thumbnail Previews**: Zero-flicker cached previews via Kitty, iTerm2, Sixel, or Unicode Halfblocks.
@@ -65,7 +67,7 @@ brew install yt-dlp mpv ffmpeg deno
 # Windows (Scoop — recommended)
 scoop install yt-dlp mpv ffmpeg deno
 
-# Windows (Winget — plus mpv in PATH)
+# Windows (Winget — plus mpv in PATH; clipboard works natively)
 winget install yt-dlp.yt-dlp Gyan.FFmpeg DenoLand.Deno
 ```
 
@@ -88,7 +90,7 @@ curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh
 
 ```bash
 # Pin a specific version
-curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.8.1
+curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.9.0
 
 # Install system-wide
 curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sudo sh -s -- --dir /usr/local/bin
@@ -101,7 +103,7 @@ curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -
 
 ### Quick Install (Windows — PowerShell)
 
-Downloads the verified prebuilt binary to `%LOCALAPPDATA%\Programs\yfyt\yfyt.exe` and adds it to your User `PATH`:
+Downloads the verified prebuilt binary (`x86_64`, also runs on Windows ARM64) to `%LOCALAPPDATA%\Programs\yfyt\yfyt.exe` and adds it to your User `PATH`:
 
 ```powershell
 irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1 | iex
@@ -112,7 +114,10 @@ irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1 | iex
 
 ```powershell
 # Pin a specific version
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1))) -Version v0.8.1
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1))) -Version v0.9.0
+
+# Install to a custom directory
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1))) -Dir "$HOME\bin"
 
 # Uninstall
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1))) -Uninstall

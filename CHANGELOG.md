@@ -4,6 +4,19 @@ All notable changes to `yfyt` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-16
+
+### Added
+- **Native Windows Support (`x86_64-pc-windows-msvc`)**: Full feature, visual, and stability parity with Linux and macOS — including native Win32 UTF-16 clipboard (`clip.exe` and OSC 52 fallbacks), Win32 Job Objects (`KILL_ON_JOB_CLOSE`) for orphan-free `yt-dlp`/`ffmpeg` cleanup, zero-idle-CPU console event waiting (`WaitForMultipleObjects`), UTF-8/Virtual Terminal console setup with clean restoration, `%APPDATA%`/`%LOCALAPPDATA%` default paths, Windows browser profile detection (Firefox, Zen, LibreWolf, Floorp, Waterfox, Mullvad, Brave variants, Chrome/Edge channels, Opera/Opera GX, Vivaldi, Whale, Thorium, Helium), and Windows DPAPI / open-DB lock error guidance.
+- **Windows PowerShell Installer & Release Binaries**: Added `install.ps1` (PowerShell 5.1+/7+) with SHA-256 checksum verification, atomic install to `%LOCALAPPDATA%\Programs\yfyt\yfyt.exe`, User `PATH` registration, and `-Version` / `-Dir` / `-Uninstall` options, plus automated `yfyt-vX.Y.Z-windows-x86_64.zip` GitHub Release archives and Windows CI coverage.
+
+### Changed
+- **30 FPS Solid Orbit Loading Animations**: Upgraded loading indicators across Search, Browse, and Modals to 30 FPS Solid Orbit spinners with silky wave shimmer and smooth download progress transitions while keeping idle CPU at 0%.
+- **Updated Documentation**: Added Windows platform badge, installation, dependency, config path, terminal image support, and cookie troubleshooting guides to `README.md`.
+
+### Fixed
+- **Cross-Platform Cookie & Path Edge Cases**: Scoped browser-fork label matching by browser family so unrelated usernames/folders (e.g. `zen`) never mislabel other browsers; prioritized permission / Full Disk Access cookie errors ahead of open-browser lock messages on Unix/macOS; restricted `~\` tilde expansion to Windows; gated the Lua `mpv` position tracker's `os.remove(out_path)` fallback strictly to Windows to preserve atomic POSIX renames; ensured Windows console state restores cleanly on early exit paths; and enforced strict `$LASTEXITCODE` checks in Windows CI/release smoke tests.
+
 ## [0.8.1] - 2026-12-16
 
 ### Changed
