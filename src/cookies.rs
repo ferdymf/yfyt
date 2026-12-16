@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::home_dir;
+use crate::config::{expand_tilde, home_dir};
 #[cfg(target_os = "windows")]
 use crate::config::{windows_local_app_data, windows_roaming_app_data};
 use crate::models::{sanitize_text, write_private_atomic};
@@ -709,7 +709,7 @@ fn has_chromium_profile(dir: &Path) -> bool {
     }
     dir.join("Local State").is_file()
         || dir.join("Default").is_dir()
-        || dir.join("Network/Cookies").is_file()
+        || dir.join("Network").join("Cookies").is_file()
         || dir.join("Cookies").is_file()
 }
 
@@ -720,7 +720,7 @@ fn find_chromium_profile_subdir(base_dir: &Path) -> Option<PathBuf> {
         return None;
     }
     // Opera stores Cookies directly at the root directory (or root/Network/Cookies) without profile subdirs
-    if (base_dir.join("Network/Cookies").is_file() || base_dir.join("Cookies").is_file())
+    if (base_dir.join("Network").join("Cookies").is_file() || base_dir.join("Cookies").is_file())
         && !base_dir.join("Default").is_dir()
     {
         return Some(base_dir.to_path_buf());
@@ -747,7 +747,7 @@ fn find_chromium_profile_subdir(base_dir: &Path) -> Option<PathBuf> {
         } else if fallback_profile.is_none() {
             fallback_profile = Some(p.clone());
         }
-        let cookie_mtime = fs::metadata(p.join("Network/Cookies"))
+        let cookie_mtime = fs::metadata(p.join("Network").join("Cookies"))
             .or_else(|_| fs::metadata(p.join("Cookies")))
             .ok()
             .and_then(|m| m.modified().ok());
@@ -766,88 +766,102 @@ fn find_chromium_profile_subdir(base_dir: &Path) -> Option<PathBuf> {
 /// Convert a `yt-dlp --cookies-from-browser` spec into a clean display label.
 pub fn pretty_browser_label(spec: &str) -> String {
     let lower = spec.to_ascii_lowercase();
-    if lower.contains(".zen")
-        || lower.ends_with("/zen")
-        || lower.ends_with("\\zen")
-        || lower.contains("/zen/")
-        || lower.contains("\\zen\\")
-    {
-        return "Zen Browser".to_string();
-    }
-    if lower.contains("librewolf") {
-        return "LibreWolf".to_string();
-    }
-    if lower.contains("floorp") {
-        return "Floorp".to_string();
-    }
-    if lower.contains("waterfox") {
-        return "Waterfox".to_string();
-    }
-    if lower.contains("mullvad") {
-        return "Mullvad Browser".to_string();
-    }
-    if lower.contains(".cachy") {
-        return "Cachy Browser".to_string();
-    }
-    if lower.contains("brave-origin-nightly") {
-        return "Brave Origin Nightly".to_string();
-    }
-    if lower.contains("brave-origin-beta") {
-        return "Brave Origin Beta".to_string();
-    }
-    if lower.contains("brave-origin") {
-        return "Brave Origin".to_string();
-    }
-    if lower.contains("brave-browser-beta") {
-        return "Brave Beta".to_string();
-    }
-    if lower.contains("brave-browser-nightly") {
-        return "Brave Nightly".to_string();
-    }
-    if lower.contains("thorium") {
-        return "Thorium".to_string();
-    }
-    if lower.contains("helium") {
-        return "Helium".to_string();
-    }
-    if lower.contains("ungoogled-chromium") {
-        return "Ungoogled Chromium".to_string();
-    }
-    if lower.contains("vivaldi-snapshot") {
-        return "Vivaldi Snapshot".to_string();
-    }
-    if lower.contains("google-chrome-beta") || lower.contains("chrome beta") {
-        return "Google Chrome Beta".to_string();
-    }
-    if lower.contains("google-chrome-unstable") || lower.contains("chrome dev") {
-        return "Google Chrome Dev".to_string();
-    }
-    if lower.contains("google-chrome-canary")
-        || lower.contains("chrome canary")
-        || lower.contains("chrome sxs")
-    {
-        return "Google Chrome Canary".to_string();
-    }
-    if lower.contains("opera gx") {
-        return "Opera GX".to_string();
-    }
-    if lower.contains("microsoft-edge-beta") || lower.contains("microsoft edge beta") {
-        return "Microsoft Edge Beta".to_string();
-    }
-    if lower.contains("microsoft-edge-dev") || lower.contains("microsoft edge dev") {
-        return "Microsoft Edge Dev".to_string();
-    }
-    if lower.contains("opera-beta") {
-        return "Opera Beta".to_string();
-    }
-    if lower.contains("opera-developer") {
-        return "Opera Developer".to_string();
-    }
+    let trimmed_lower = lower.trim_end_matches(['/', '\\']);
     let base = spec
         .split([':', '+'])
         .next()
         .unwrap_or(spec)
         .to_ascii_lowercase();
+
+    if matches!(base.as_str(), "firefox" | "zen") {
+        if lower.contains(".zen")
+            || trimmed_lower.ends_with("/zen")
+            || trimmed_lower.ends_with("\\zen")
+            || lower.contains("/zen/profiles")
+            || lower.contains("\\zen\\profiles")
+        {
+            return "Zen Browser".to_string();
+        }
+        if lower.contains("librewolf") {
+            return "LibreWolf".to_string();
+        }
+        if lower.contains("floorp") {
+            return "Floorp".to_string();
+        }
+        if lower.contains("waterfox") {
+            return "Waterfox".to_string();
+        }
+        if lower.contains("mullvad") {
+            return "Mullvad Browser".to_string();
+        }
+        if lower.contains(".cachy") {
+            return "Cachy Browser".to_string();
+        }
+    }
+    if base == "brave" {
+        if lower.contains("brave-origin-nightly") {
+            return "Brave Origin Nightly".to_string();
+        }
+        if lower.contains("brave-origin-beta") {
+            return "Brave Origin Beta".to_string();
+        }
+        if lower.contains("brave-origin") {
+            return "Brave Origin".to_string();
+        }
+        if lower.contains("brave-browser-beta") {
+            return "Brave Beta".to_string();
+        }
+        if lower.contains("brave-browser-nightly") {
+            return "Brave Nightly".to_string();
+        }
+    }
+    if base == "chromium" {
+        if lower.contains("thorium") {
+            return "Thorium".to_string();
+        }
+        if lower.contains("helium") {
+            return "Helium".to_string();
+        }
+        if lower.contains("ungoogled-chromium") {
+            return "Ungoogled Chromium".to_string();
+        }
+    }
+    if base == "vivaldi" && lower.contains("vivaldi-snapshot") {
+        return "Vivaldi Snapshot".to_string();
+    }
+    if base == "chrome" {
+        if lower.contains("google-chrome-beta") || lower.contains("chrome beta") {
+            return "Google Chrome Beta".to_string();
+        }
+        if lower.contains("google-chrome-unstable") || lower.contains("chrome dev") {
+            return "Google Chrome Dev".to_string();
+        }
+        if lower.contains("google-chrome-canary")
+            || lower.contains("chrome canary")
+            || lower.contains("chrome sxs")
+        {
+            return "Google Chrome Canary".to_string();
+        }
+    }
+    if base == "opera" {
+        if lower.contains("opera gx") {
+            return "Opera GX".to_string();
+        }
+        if lower.contains("opera-beta") {
+            return "Opera Beta".to_string();
+        }
+        if lower.contains("opera-developer") {
+            return "Opera Developer".to_string();
+        }
+    }
+    if base == "edge" {
+        if lower.contains("microsoft-edge-beta") || lower.contains("microsoft edge beta") {
+            return "Microsoft Edge Beta".to_string();
+        }
+        if lower.contains("microsoft-edge-dev") || lower.contains("microsoft edge dev") {
+            return "Microsoft Edge Dev".to_string();
+        }
+    }
     match base.as_str() {
         "firefox" => "Firefox".to_string(),
         "brave" => "Brave".to_string(),
@@ -870,13 +884,8 @@ pub fn load_saved_cookie_source(path: &Path) -> Option<CookieSource> {
         let trimmed = file_path.trim();
         if trimmed.is_empty() {
             None
-        } else if let Some(rest) = trimmed
-            .strip_prefix("~/")
-            .or_else(|| trimmed.strip_prefix("~\\"))
-        {
-            Some(CookieSource::File(home_dir().join(rest)))
         } else {
-            Some(CookieSource::File(PathBuf::from(trimmed)))
+            Some(CookieSource::File(expand_tilde(trimmed, &home_dir())))
         }
     } else {
         Some(CookieSource::from_browser_spec(&line))
@@ -967,12 +976,9 @@ pub fn summarize_cookie_read_error(stderr: &str, browser_label: &str) -> String 
         format!(
             "Could not decrypt {browser_label} cookies (Windows DPAPI / App-Bound encryption). Try Firefox or --cookies."
         )
-    } else if (lower.contains("could not copy") && lower.contains("cookie"))
-        || (lower.contains("cookie")
-            && (lower.contains("in use by another process") || lower.contains("winerror 32")))
-    {
+    } else if lower.contains("full disk access") || lower.contains("permission denied") {
         format!(
-            "{browser_label} cookie database is locked by the open browser. Close {browser_label}, try Firefox, or use --cookies."
+            "Permission denied reading {browser_label} cookies. Grant terminal access or pick another browser."
         )
     } else if lower.contains("keyring")
         || lower.contains("secretstorage")
@@ -982,9 +988,12 @@ pub fn summarize_cookie_read_error(stderr: &str, browser_label: &str) -> String 
         format!(
             "Could not decrypt {browser_label} cookies (keyring locked?). Try Firefox or --cookies."
         )
-    } else if lower.contains("full disk access") || lower.contains("permission denied") {
+    } else if (lower.contains("could not copy") && lower.contains("cookie"))
+        || (lower.contains("cookie")
+            && (lower.contains("in use by another process") || lower.contains("winerror 32")))
+    {
         format!(
-            "Permission denied reading {browser_label} cookies. Grant terminal access or pick another browser."
+            "{browser_label} cookie database is locked by the open browser. Close {browser_label}, try Firefox, or use --cookies."
         )
     } else if lower.contains("could not find") && lower.contains("cookies database") {
         format!("No cookie database found for {browser_label}. Pick another browser.")
@@ -1293,6 +1302,31 @@ mod tests {
                 "Google Chrome"
             )
             .contains("Close Google Chrome")
+        );
+        // Permission errors on Unix/macOS must not be misclassified as open-browser lock errors
+        assert!(
+            summarize_cookie_read_error(
+                "ERROR: Could not copy Safari cookie database: Permission denied (Full Disk Access)",
+                "Safari"
+            )
+            .contains("Permission denied")
+        );
+        // Unrelated username/directory named `zen` must not mislabel other browsers as Zen Browser
+        assert_eq!(
+            pretty_browser_label("brave:/home/zen/.config/BraveSoftware/Brave-Origin/Default"),
+            "Brave Origin"
+        );
+        assert_eq!(
+            pretty_browser_label("firefox:/home/zen/.mozilla/firefox"),
+            "Firefox"
+        );
+        assert_eq!(
+            pretty_browser_label(r"firefox:C:\Users\alice\AppData\Roaming\zen"),
+            "Zen Browser"
+        );
+        assert_eq!(
+            pretty_browser_label(r"firefox:C:\Users\alice\AppData\Roaming\zen\Profiles\default"),
+            "Zen Browser"
         );
     }
 

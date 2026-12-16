@@ -903,15 +903,18 @@ pub(crate) fn windows_local_app_data(home: &Path) -> PathBuf {
     non_empty_env_path("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"))
 }
 
-fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
+pub(crate) fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed == "~" {
         return home.to_path_buf();
     }
-    if let Some(rest) = trimmed
+    #[cfg(windows)]
+    let rest = trimmed
         .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
-    {
+        .or_else(|| trimmed.strip_prefix("~\\"));
+    #[cfg(not(windows))]
+    let rest = trimmed.strip_prefix("~/");
+    if let Some(rest) = rest {
         return home.join(rest);
     }
     PathBuf::from(trimmed)
@@ -1536,15 +1539,23 @@ cookies_from_browser = "firefox"
             expand_tilde("~/Videos/yfyt", &home),
             home.join("Videos/yfyt")
         );
-        assert_eq!(
-            expand_tilde(r"~\Videos\yfyt", &home),
-            home.join(r"Videos\yfyt")
-        );
         #[cfg(windows)]
         {
+            assert_eq!(
+                expand_tilde(r"~\Videos\yfyt", &home),
+                home.join(r"Videos\yfyt")
+            );
             assert!(command_exists("cmd"));
             assert!(command_exists("cmd.exe"));
             assert!(!command_exists("yfyt_nonexistent_binary_99999"));
+        }
+        #[cfg(not(windows))]
+        {
+            // On POSIX, backslash is a literal filename character, not a path separator.
+            assert_eq!(
+                expand_tilde(r"~\Videos\yfyt", &home),
+                PathBuf::from(r"~\Videos\yfyt")
+            );
         }
     }
 }

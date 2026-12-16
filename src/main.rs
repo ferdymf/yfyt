@@ -59,6 +59,7 @@ if not out_path or out_path == "" then
 end
 
 local tmp_path = out_path .. ".tmp"
+local is_windows = package.config and package.config:sub(1, 1) == "\\"
 local last_pos = 0
 local last_dur = 0
 local played = false
@@ -80,8 +81,12 @@ local function flush()
     local closed = f:close()
     if ok and closed then
         if not os.rename(tmp_path, out_path) then
-            os.remove(out_path)
-            if not os.rename(tmp_path, out_path) then
+            if is_windows then
+                os.remove(out_path)
+                if not os.rename(tmp_path, out_path) then
+                    os.remove(tmp_path)
+                end
+            else
                 os.remove(tmp_path)
             end
         end
@@ -635,6 +640,7 @@ impl<W: Write> SafeCrosstermBackend<W> {
         }
     }
 
+    #[inline]
     fn queue_cmd(&mut self, cmd: impl crossterm::Command) -> io::Result<()> {
         #[cfg(test)]
         if self.force_ansi {
@@ -1220,6 +1226,8 @@ fn clear_kitty_graphics() {
 fn restore_terminal() {
     clear_kitty_graphics();
     let _ = disable_raw_mode();
+    #[cfg(windows)]
+    ensure_windows_vt_output();
     let mut stdout = io::stdout();
     let _ = execute!(
         stdout,
@@ -1230,8 +1238,6 @@ fn restore_terminal() {
         Show
     );
     let _ = stdout.flush();
-    #[cfg(windows)]
-    ensure_windows_vt_output();
 }
 
 fn enter_tui() -> io::Result<Terminal<SafeCrosstermBackend<BufWriter<io::Stdout>>>> {
@@ -1385,8 +1391,19 @@ async fn stop_mpv_gracefully(child: &mut TokioChild) {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     #[cfg(windows)]
-    let _console_guard = WindowsConsoleGuard::init();
+    let console_guard = WindowsConsoleGuard::init();
 
+    let exit_code = run().await;
+
+    #[cfg(windows)]
+    drop(console_guard);
+
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+}
+
+async fn run() -> i32 {
     let raw_args: Vec<String> = std::env::args().collect();
     let bin_name = raw_args
         .first()
@@ -1398,11 +1415,11 @@ async fn main() {
     let mut config = match AppConfig::from_args(raw_args) {
         Ok(CliOutcome::Help) => {
             print_help(&bin_name);
-            return;
+            return 0;
         }
         Ok(CliOutcome::Version) => {
             println!("yfyt {}", env!("CARGO_PKG_VERSION"));
-            return;
+            return 0;
         }
         Ok(CliOutcome::InitConfig(path)) => match write_default_config(&path) {
             Ok(true) => {
@@ -1410,38 +1427,38 @@ async fn main() {
                     "  \x1b[1;32m✓\x1b[0m  Created config file: {}",
                     path.display()
                 );
-                return;
+                return 0;
             }
             Ok(false) => {
                 println!(
                     "  \x1b[90m›\x1b[0m  Config file already exists: {}",
                     path.display()
                 );
-                return;
+                return 0;
             }
             Err(err) => {
                 eprintln!(
                     "  \x1b[1;31m✗\x1b[0m  Failed to create config file ({}): {err}",
                     path.display()
                 );
-                std::process::exit(1);
+                return 1;
             }
         },
         Ok(CliOutcome::Run(cfg)) => *cfg,
         Err(err) => {
             eprintln!("  \x1b[1;31m✗\x1b[0m  {err}");
-            std::process::exit(1);
+            return 1;
         }
     };
 
     if let Err(err) = config.check_deps() {
         eprintln!("  \x1b[1;31m✗\x1b[0m  {err}");
-        std::process::exit(1);
+        return 1;
     }
 
     if let Err(err) = config.ensure_dirs() {
         eprintln!("  \x1b[1;31m✗\x1b[0m  Failed to create cache/download directories: {err}");
-        std::process::exit(1);
+        return 1;
     }
 
     // Background cache & orphaned download staging maintenance (never blocks startup)
@@ -1476,7 +1493,7 @@ async fn main() {
         Ok(t) => Some(t),
         Err(err) => {
             eprintln!("  \x1b[1;31m✗\x1b[0m  Failed to initialize terminal: {err}");
-            std::process::exit(1);
+            return 1;
         }
     };
 
@@ -1744,12 +1761,11 @@ async fn main() {
     restore_terminal();
 
     if let Some(code) = terminated_exit_code {
-        #[cfg(windows)]
-        drop(_console_guard);
-        std::process::exit(code);
+        return code;
     }
 
     println!("  \x1b[90mExiting.\x1b[0m\n");
+    0
 }
 
 trait NowOrNeverExt {
@@ -1781,6 +1797,7 @@ mod tests {
         assert!(pos_path.is_file());
         let lua = fs::read_to_string(&script_path).unwrap();
         assert!(lua.contains("os.rename(tmp_path, out_path)"));
+        assert!(lua.contains("if is_windows then"));
         assert!(lua.contains("os.remove(out_path)"));
 
         fs::write(&pos_path, "pos=123.450\ndur=600.000\neof=0\nplayed=1\n").unwrap();

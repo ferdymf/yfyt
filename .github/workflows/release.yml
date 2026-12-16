@@ -75,7 +75,9 @@ jobs:
         run: |
           $bin = "target\${{ matrix.target }}\release\yfyt.exe"
           & $bin --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $bin --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package release archive (Unix)
         if: runner.os != 'Windows'
