@@ -40,7 +40,6 @@ use ratatui::layout::{Position, Size};
 use ratatui::style::{Color, Modifier};
 use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::process::{Child as TokioChild, Command as TokioCommand};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
@@ -81,7 +80,10 @@ local function flush()
     local closed = f:close()
     if ok and closed then
         if not os.rename(tmp_path, out_path) then
-            os.remove(tmp_path)
+            os.remove(out_path)
+            if not os.rename(tmp_path, out_path) then
+                os.remove(tmp_path)
+            end
         end
     else
         os.remove(tmp_path)
@@ -156,7 +158,21 @@ struct MpvTrackerGuard {
 
 impl Drop for MpvTrackerGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+        #[cfg(windows)]
+        {
+            for attempt in 0..3 {
+                if fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
+                    break;
+                }
+                if attempt < 2 {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
     }
 }
 
@@ -266,8 +282,17 @@ struct InputReader {
     stop: Arc<AtomicBool>,
     #[cfg(unix)]
     wake_wr: Option<libc::c_int>,
+    #[cfg(windows)]
+    wake_ev: Option<SendHandle>,
     handle: Option<ThreadJoinHandle<()>>,
 }
+
+#[cfg(windows)]
+struct SendHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+// SAFETY: Win32 console and event HANDLEs are process-wide kernel handles safe to pass across threads.
+unsafe impl Send for SendHandle {}
 
 #[cfg(unix)]
 struct OwnedFd(libc::c_int);
@@ -324,6 +349,35 @@ impl InputReader {
                 match create_wake_pipe() {
                     Some((rd, wr)) => (Some(rd), Some(wr)),
                     None => (None, None),
+                }
+            } else {
+                (None, None)
+            }
+        };
+
+        #[cfg(windows)]
+        let (win_wait_handles, wake_ev) = {
+            use windows_sys::Win32::Foundation::{FALSE, INVALID_HANDLE_VALUE, TRUE};
+            use windows_sys::Win32::System::Console::{
+                GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
+            };
+            use windows_sys::Win32::System::Threading::CreateEventW;
+
+            let stdin_h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            let mut mode: u32 = 0;
+            let stdin_is_console = !stdin_h.is_null()
+                && stdin_h != INVALID_HANDLE_VALUE
+                && unsafe { GetConsoleMode(stdin_h, &mut mode) != 0 };
+            if stdin_is_console {
+                // SAFETY: Anonymous manual-reset event initialized to non-signaled.
+                let ev = unsafe { CreateEventW(std::ptr::null(), TRUE, FALSE, std::ptr::null()) };
+                if !ev.is_null() {
+                    (
+                        Some((SendHandle(stdin_h), SendHandle(ev))),
+                        Some(SendHandle(ev)),
+                    )
+                } else {
+                    (None, None)
                 }
             } else {
                 (None, None)
@@ -414,6 +468,69 @@ impl InputReader {
                 return;
             }
 
+            #[cfg(windows)]
+            if let Some((stdin_h, wake_ev_h)) = win_wait_handles {
+                use windows_sys::Win32::Foundation::{FALSE, WAIT_OBJECT_0};
+                use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+
+                let handles = [stdin_h.0, wake_ev_h.0];
+                'outer: while !stop_flag.load(Ordering::Relaxed) {
+                    // Drain any already-buffered crossterm events before sleeping in the kernel
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        match event::poll(Duration::ZERO) {
+                            Ok(true) => {
+                                if stop_flag.load(Ordering::Relaxed) {
+                                    break 'outer;
+                                }
+                                match event::read() {
+                                    Ok(ev) => {
+                                        if tx.send(ev).is_err() {
+                                            break 'outer;
+                                        }
+                                    }
+                                    Err(_) => break 'outer,
+                                }
+                            }
+                            Ok(false) => break,
+                            Err(_) => break 'outer,
+                        }
+                    }
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    // Sleep with 0 idle wakeups until console input arrives or stop() signals wake_ev
+                    // SAFETY: `handles` holds valid console input and manual-reset event handles.
+                    let rc =
+                        unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, INFINITE) };
+                    if rc == WAIT_OBJECT_0 + 1 || stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if rc == WAIT_OBJECT_0 {
+                        match event::poll(Duration::from_millis(15)) {
+                            Ok(true) => {
+                                if stop_flag.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                match event::read() {
+                                    Ok(ev) => {
+                                        if tx.send(ev).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(_) => break,
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                return;
+            }
+
             while !stop_flag.load(Ordering::Relaxed) {
                 match event::poll(Duration::from_millis(25)) {
                     Ok(true) => {
@@ -435,6 +552,8 @@ impl InputReader {
             stop,
             #[cfg(unix)]
             wake_wr,
+            #[cfg(windows)]
+            wake_ev,
             handle: Some(handle),
         }
     }
@@ -449,6 +568,14 @@ impl InputReader {
                 let _ = libc::write(wr, (&raw const byte).cast(), 1);
             }
         }
+        #[cfg(windows)]
+        if let Some(ref ev) = self.wake_ev {
+            use windows_sys::Win32::System::Threading::SetEvent;
+            // SAFETY: `ev.0` is a valid event handle owned by Self.
+            unsafe {
+                let _ = SetEvent(ev.0);
+            }
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -457,6 +584,14 @@ impl InputReader {
             // SAFETY: Reader thread has exited; close write end exactly once.
             unsafe {
                 let _ = libc::close(wr);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(ev) = self.wake_ev.take() {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            // SAFETY: Reader thread has exited; close wake event handle exactly once.
+            unsafe {
+                let _ = CloseHandle(ev.0);
             }
         }
     }
@@ -479,11 +614,152 @@ impl Drop for InputReader {
 ///    `unicode-width` and the terminal can never shift trailing letters off-column.
 struct SafeCrosstermBackend<W: Write> {
     writer: W,
+    #[cfg(test)]
+    force_ansi: bool,
 }
 
 impl<W: Write> SafeCrosstermBackend<W> {
     fn new(writer: W) -> Self {
-        Self { writer }
+        Self {
+            writer,
+            #[cfg(test)]
+            force_ansi: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_ansi(writer: W) -> Self {
+        Self {
+            writer,
+            force_ansi: true,
+        }
+    }
+
+    fn queue_cmd(&mut self, cmd: impl crossterm::Command) -> io::Result<()> {
+        #[cfg(test)]
+        if self.force_ansi {
+            struct IoFmtAdapter<'a, W: Write>(&'a mut W, io::Result<()>);
+            impl<W: Write> std::fmt::Write for IoFmtAdapter<'_, W> {
+                fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                    if let Err(e) = self.0.write_all(s.as_bytes()) {
+                        self.1 = Err(e);
+                        return Err(std::fmt::Error);
+                    }
+                    Ok(())
+                }
+            }
+            let mut adapter = IoFmtAdapter(&mut self.writer, Ok(()));
+            let fmt_res = cmd.write_ansi(&mut adapter);
+            adapter.1?;
+            return fmt_res.map_err(|_| io::Error::other("ANSI formatting error"));
+        }
+        queue!(self.writer, cmd)
+    }
+
+    fn queue_modifier_diff(&mut self, from: Modifier, to: Modifier) -> io::Result<()> {
+        let removed = from - to;
+        if removed.contains(Modifier::REVERSED) {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::NoReverse))?;
+        }
+        let reset_intensity = removed.contains(Modifier::BOLD) || removed.contains(Modifier::DIM);
+        if reset_intensity {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::NormalIntensity))?;
+            if to.contains(Modifier::DIM) {
+                self.queue_cmd(SetAttribute(CrosstermAttribute::Dim))?;
+            }
+            if to.contains(Modifier::BOLD) {
+                self.queue_cmd(SetAttribute(CrosstermAttribute::Bold))?;
+            }
+        }
+        if removed.contains(Modifier::ITALIC) {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::NoItalic))?;
+        }
+        if removed.contains(Modifier::UNDERLINED) {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::NoUnderline))?;
+        }
+        if removed.contains(Modifier::CROSSED_OUT) {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::NotCrossedOut))?;
+        }
+        if removed.contains(Modifier::HIDDEN) {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::NoHidden))?;
+        }
+        if removed.contains(Modifier::SLOW_BLINK) || removed.contains(Modifier::RAPID_BLINK) {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::NoBlink))?;
+        }
+
+        let added = to - from;
+        if added.contains(Modifier::REVERSED) {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::Reverse))?;
+        }
+        if added.contains(Modifier::BOLD) && !reset_intensity {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::Bold))?;
+        }
+        if added.contains(Modifier::ITALIC) {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::Italic))?;
+        }
+        if added.contains(Modifier::UNDERLINED) {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::Underlined))?;
+        }
+        if added.contains(Modifier::DIM) && !reset_intensity {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::Dim))?;
+        }
+        if added.contains(Modifier::CROSSED_OUT) {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::CrossedOut))?;
+        }
+        if added.contains(Modifier::HIDDEN) {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::Hidden))?;
+        }
+        if added.contains(Modifier::SLOW_BLINK) {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::SlowBlink))?;
+        }
+        if added.contains(Modifier::RAPID_BLINK) {
+            self.queue_cmd(SetAttribute(CrosstermAttribute::RapidBlink))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_cell(
+        &mut self,
+        x: u16,
+        y: u16,
+        cell: &Cell,
+        fg: &mut Color,
+        bg: &mut Color,
+        modifier: &mut Modifier,
+        last_pos: &mut Option<Position>,
+    ) -> io::Result<()> {
+        if !matches!(*last_pos, Some(p) if x == p.x.saturating_add(1) && y == p.y) {
+            self.queue_cmd(MoveTo(x, y))?;
+        }
+
+        if cell.modifier != *modifier {
+            self.queue_modifier_diff(*modifier, cell.modifier)?;
+            *modifier = cell.modifier;
+        }
+        if cell.fg != *fg || cell.bg != *bg {
+            self.queue_cmd(SetColors(CrosstermColors::new(
+                color_to_crossterm(cell.fg),
+                color_to_crossterm(cell.bg),
+            )))?;
+            *fg = cell.fg;
+            *bg = cell.bg;
+        }
+
+        let sym = cell.symbol();
+        self.queue_cmd(Print(sym))?;
+
+        // Only trust implicit +1 cursor advancement for single printable ASCII bytes or bare Kitty
+        // U+10EEEE continuation placeholders; any other non-ASCII glyph forces MoveTo on the next cell.
+        let predictable_unit_advance =
+            (sym.len() == 1 && matches!(sym.as_bytes()[0], 0x20..=0x7E)) || sym == "\u{10EEEE}";
+        *last_pos = if predictable_unit_advance {
+            Some(Position { x, y })
+        } else {
+            None
+        };
+
+        Ok(())
     }
 }
 
@@ -521,115 +797,6 @@ fn color_to_crossterm(color: Color) -> CrosstermColor {
     }
 }
 
-fn queue_modifier_diff<W: Write>(w: &mut W, from: Modifier, to: Modifier) -> io::Result<()> {
-    let removed = from - to;
-    if removed.contains(Modifier::REVERSED) {
-        queue!(w, SetAttribute(CrosstermAttribute::NoReverse))?;
-    }
-    let reset_intensity = removed.contains(Modifier::BOLD) || removed.contains(Modifier::DIM);
-    if reset_intensity {
-        queue!(w, SetAttribute(CrosstermAttribute::NormalIntensity))?;
-        if to.contains(Modifier::DIM) {
-            queue!(w, SetAttribute(CrosstermAttribute::Dim))?;
-        }
-        if to.contains(Modifier::BOLD) {
-            queue!(w, SetAttribute(CrosstermAttribute::Bold))?;
-        }
-    }
-    if removed.contains(Modifier::ITALIC) {
-        queue!(w, SetAttribute(CrosstermAttribute::NoItalic))?;
-    }
-    if removed.contains(Modifier::UNDERLINED) {
-        queue!(w, SetAttribute(CrosstermAttribute::NoUnderline))?;
-    }
-    if removed.contains(Modifier::CROSSED_OUT) {
-        queue!(w, SetAttribute(CrosstermAttribute::NotCrossedOut))?;
-    }
-    if removed.contains(Modifier::HIDDEN) {
-        queue!(w, SetAttribute(CrosstermAttribute::NoHidden))?;
-    }
-    if removed.contains(Modifier::SLOW_BLINK) || removed.contains(Modifier::RAPID_BLINK) {
-        queue!(w, SetAttribute(CrosstermAttribute::NoBlink))?;
-    }
-
-    let added = to - from;
-    if added.contains(Modifier::REVERSED) {
-        queue!(w, SetAttribute(CrosstermAttribute::Reverse))?;
-    }
-    if added.contains(Modifier::BOLD) && !reset_intensity {
-        queue!(w, SetAttribute(CrosstermAttribute::Bold))?;
-    }
-    if added.contains(Modifier::ITALIC) {
-        queue!(w, SetAttribute(CrosstermAttribute::Italic))?;
-    }
-    if added.contains(Modifier::UNDERLINED) {
-        queue!(w, SetAttribute(CrosstermAttribute::Underlined))?;
-    }
-    if added.contains(Modifier::DIM) && !reset_intensity {
-        queue!(w, SetAttribute(CrosstermAttribute::Dim))?;
-    }
-    if added.contains(Modifier::CROSSED_OUT) {
-        queue!(w, SetAttribute(CrosstermAttribute::CrossedOut))?;
-    }
-    if added.contains(Modifier::HIDDEN) {
-        queue!(w, SetAttribute(CrosstermAttribute::Hidden))?;
-    }
-    if added.contains(Modifier::SLOW_BLINK) {
-        queue!(w, SetAttribute(CrosstermAttribute::SlowBlink))?;
-    }
-    if added.contains(Modifier::RAPID_BLINK) {
-        queue!(w, SetAttribute(CrosstermAttribute::RapidBlink))?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_cell<W: Write>(
-    writer: &mut W,
-    x: u16,
-    y: u16,
-    cell: &Cell,
-    fg: &mut Color,
-    bg: &mut Color,
-    modifier: &mut Modifier,
-    last_pos: &mut Option<Position>,
-) -> io::Result<()> {
-    if !matches!(*last_pos, Some(p) if x == p.x.saturating_add(1) && y == p.y) {
-        queue!(writer, MoveTo(x, y))?;
-    }
-
-    if cell.modifier != *modifier {
-        queue_modifier_diff(writer, *modifier, cell.modifier)?;
-        *modifier = cell.modifier;
-    }
-    if cell.fg != *fg || cell.bg != *bg {
-        queue!(
-            writer,
-            SetColors(CrosstermColors::new(
-                color_to_crossterm(cell.fg),
-                color_to_crossterm(cell.bg),
-            ))
-        )?;
-        *fg = cell.fg;
-        *bg = cell.bg;
-    }
-
-    let sym = cell.symbol();
-    queue!(writer, Print(sym))?;
-
-    // Only trust implicit +1 cursor advancement for single printable ASCII bytes or bare Kitty
-    // U+10EEEE continuation placeholders; any other non-ASCII glyph forces MoveTo on the next cell.
-    let predictable_unit_advance =
-        (sym.len() == 1 && matches!(sym.as_bytes()[0], 0x20..=0x7E)) || sym == "\u{10EEEE}";
-    *last_pos = if predictable_unit_advance {
-        Some(Position { x, y })
-    } else {
-        None
-    };
-
-    Ok(())
-}
-
 impl<W: Write> Backend for SafeCrosstermBackend<W> {
     type Error = io::Error;
 
@@ -656,8 +823,7 @@ impl<W: Write> Backend for SafeCrosstermBackend<W> {
                 && next_cell.symbol() == " "
             {
                 let (nx, ny, next_cell) = iter.next().expect("peeked trailing cell");
-                emit_cell(
-                    &mut self.writer,
+                self.emit_cell(
                     nx,
                     ny,
                     next_cell,
@@ -669,24 +835,12 @@ impl<W: Write> Backend for SafeCrosstermBackend<W> {
                 last_pos = None;
             }
 
-            emit_cell(
-                &mut self.writer,
-                x,
-                y,
-                cell,
-                &mut fg,
-                &mut bg,
-                &mut modifier,
-                &mut last_pos,
-            )?;
+            self.emit_cell(x, y, cell, &mut fg, &mut bg, &mut modifier, &mut last_pos)?;
         }
 
-        queue!(
-            self.writer,
-            SetForegroundColor(CrosstermColor::Reset),
-            SetBackgroundColor(CrosstermColor::Reset),
-            SetAttribute(CrosstermAttribute::Reset),
-        )
+        self.queue_cmd(SetForegroundColor(CrosstermColor::Reset))?;
+        self.queue_cmd(SetBackgroundColor(CrosstermColor::Reset))?;
+        self.queue_cmd(SetAttribute(CrosstermAttribute::Reset))
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
@@ -758,12 +912,276 @@ impl<W: Write> Backend for SafeCrosstermBackend<W> {
     }
 }
 
+#[cfg(windows)]
+struct WindowsConsoleGuard {
+    orig_output_cp: Option<u32>,
+    orig_stdout_mode: Option<(windows_sys::Win32::Foundation::HANDLE, u32)>,
+    orig_stderr_mode: Option<(windows_sys::Win32::Foundation::HANDLE, u32)>,
+}
+
+#[cfg(windows)]
+impl WindowsConsoleGuard {
+    fn init() -> Self {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetConsoleOutputCP, GetStdHandle,
+            STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode, SetConsoleOutputCP,
+        };
+
+        const CP_UTF8: u32 = 65001;
+
+        // SAFETY: Sets console output codepage to UTF-8 so Unicode symbols render cleanly.
+        let orig_output_cp = unsafe {
+            let cp = GetConsoleOutputCP();
+            if cp != 0 && cp != CP_UTF8 && SetConsoleOutputCP(CP_UTF8) != 0 {
+                Some(cp)
+            } else {
+                None
+            }
+        };
+
+        let enable_vt = |std_handle: u32| -> Option<(windows_sys::Win32::Foundation::HANDLE, u32)> {
+            // SAFETY: `std_handle` is a standard Win32 STD_*_HANDLE constant.
+            let h = unsafe { GetStdHandle(std_handle) };
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut mode: u32 = 0;
+            if unsafe { GetConsoleMode(h, &mut mode) } == 0 {
+                return None;
+            }
+            if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0 {
+                let _ = unsafe { SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) };
+                Some((h, mode))
+            } else {
+                None
+            }
+        };
+
+        Self {
+            orig_output_cp,
+            orig_stdout_mode: enable_vt(STD_OUTPUT_HANDLE),
+            orig_stderr_mode: enable_vt(STD_ERROR_HANDLE),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsConsoleGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Console::{SetConsoleMode, SetConsoleOutputCP};
+        if let Some((h, mode)) = self.orig_stdout_mode {
+            unsafe {
+                let _ = SetConsoleMode(h, mode);
+            }
+        }
+        if let Some((h, mode)) = self.orig_stderr_mode {
+            unsafe {
+                let _ = SetConsoleMode(h, mode);
+            }
+        }
+        if let Some(cp) = self.orig_output_cp {
+            unsafe {
+                let _ = SetConsoleOutputCP(cp);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ensure_windows_vt_output() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
+        SetConsoleMode,
+    };
+    unsafe {
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !h.is_null() && h != INVALID_HANDLE_VALUE {
+            let mut mode: u32 = 0;
+            if GetConsoleMode(h, &mut mode) != 0 && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0
+            {
+                let _ = SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
+    }
+}
+
+enum SignalEvent {
+    Terminate(i32),
+    Interrupt,
+    #[cfg(unix)]
+    Resize,
+}
+
+#[cfg(unix)]
+struct SignalHandlers {
+    sigterm: Option<tokio::signal::unix::Signal>,
+    sighup: Option<tokio::signal::unix::Signal>,
+    sigint: Option<tokio::signal::unix::Signal>,
+    sigwinch: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl SignalHandlers {
+    fn register() -> Self {
+        use tokio::signal::unix::{SignalKind, signal};
+        Self {
+            sigterm: signal(SignalKind::terminate()).ok(),
+            sighup: signal(SignalKind::hangup()).ok(),
+            sigint: signal(SignalKind::interrupt()).ok(),
+            sigwinch: signal(SignalKind::window_change()).ok(),
+        }
+    }
+
+    async fn wait_terminate(&mut self) -> i32 {
+        tokio::select! {
+            _ = async {
+                match self.sigterm.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => 143,
+            _ = async {
+                match self.sighup.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => 129,
+        }
+    }
+
+    async fn next_event(&mut self) -> SignalEvent {
+        tokio::select! {
+            _ = async {
+                match self.sigwinch.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => SignalEvent::Resize,
+            _ = async {
+                match self.sigterm.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => SignalEvent::Terminate(143),
+            _ = async {
+                match self.sighup.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => SignalEvent::Terminate(129),
+            _ = async {
+                match self.sigint.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => SignalEvent::Interrupt,
+        }
+    }
+
+    fn drain_pending_interrupts(&mut self) {
+        if let Some(ref mut si) = self.sigint {
+            while si.recv().now_or_never_noop() {}
+        }
+    }
+}
+
+#[cfg(windows)]
+struct SignalHandlers {
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+    ctrl_break: Option<tokio::signal::windows::CtrlBreak>,
+    ctrl_close: Option<tokio::signal::windows::CtrlClose>,
+    ctrl_shutdown: Option<tokio::signal::windows::CtrlShutdown>,
+    ctrl_logoff: Option<tokio::signal::windows::CtrlLogoff>,
+}
+
+#[cfg(windows)]
+impl SignalHandlers {
+    fn register() -> Self {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+        Self {
+            ctrl_c: ctrl_c().ok(),
+            ctrl_break: ctrl_break().ok(),
+            ctrl_close: ctrl_close().ok(),
+            ctrl_shutdown: ctrl_shutdown().ok(),
+            ctrl_logoff: ctrl_logoff().ok(),
+        }
+    }
+
+    async fn wait_terminate(&mut self) -> i32 {
+        tokio::select! {
+            _ = async {
+                match self.ctrl_close.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => 143,
+            _ = async {
+                match self.ctrl_shutdown.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => 143,
+            _ = async {
+                match self.ctrl_logoff.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => 129,
+            _ = async {
+                match self.ctrl_break.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => 130,
+        }
+    }
+
+    async fn next_event(&mut self) -> SignalEvent {
+        tokio::select! {
+            code = self.wait_terminate() => SignalEvent::Terminate(code),
+            _ = async {
+                match self.ctrl_c.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => SignalEvent::Interrupt,
+        }
+    }
+
+    fn drain_pending_interrupts(&mut self) {
+        if let Some(ref mut si) = self.ctrl_c {
+            while si.recv().now_or_never_noop() {}
+        }
+    }
+}
+
 fn flush_stdin() {
     #[cfg(unix)]
     // SAFETY: `tcflush` on STDIN_FILENO with TCIFLUSH discards unread terminal input bytes
     // (e.g., stray keys pressed while `mpv` exited or trailing terminal capability replies).
     unsafe {
         let _ = libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE,
+        };
+        // SAFETY: Discards unread console input records after capability probing or `mpv` exit.
+        unsafe {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                let _ = FlushConsoleInputBuffer(h);
+            }
+        }
+        while event::poll(Duration::ZERO).unwrap_or(false) {
+            if event::read().is_err() {
+                break;
+            }
+        }
     }
 }
 
@@ -789,6 +1207,8 @@ fn restore_terminal() {
         Show
     );
     let _ = stdout.flush();
+    #[cfg(windows)]
+    ensure_windows_vt_output();
 }
 
 fn enter_tui() -> io::Result<Terminal<SafeCrosstermBackend<BufWriter<io::Stdout>>>> {
@@ -906,27 +1326,44 @@ fn spawn_mpv_playback(
 
 async fn stop_mpv_gracefully(child: &mut TokioChild) {
     #[cfg(unix)]
-    if let Some(pid) = child.id()
-        && let Ok(raw_pid) = libc::pid_t::try_from(pid)
-        && raw_pid > 0
     {
-        // SAFETY: `child` has not been reaped (`id()` returned `Some`), so `raw_pid` is still
-        // our direct `mpv` child; `SIGTERM` lets mpv's Lua `shutdown` hook flush resume position.
-        unsafe {
-            libc::kill(raw_pid, libc::SIGTERM);
+        if let Some(pid) = child.id()
+            && let Ok(raw_pid) = libc::pid_t::try_from(pid)
+            && raw_pid > 0
+        {
+            // SAFETY: `child` has not been reaped (`id()` returned `Some`), so `raw_pid` is still
+            // our direct `mpv` child; `SIGTERM` lets mpv's Lua `shutdown` hook flush resume position.
+            unsafe {
+                libc::kill(raw_pid, libc::SIGTERM);
+            }
+        }
+        if tokio::time::timeout(Duration::from_millis(500), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
         }
     }
-    if tokio::time::timeout(Duration::from_millis(500), child.wait())
-        .await
-        .is_err()
+    #[cfg(not(unix))]
     {
-        let _ = child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+        // Give `mpv` a brief window to react to console close and flush its Lua `shutdown` hook
+        // before forcibly terminating it.
+        if tokio::time::timeout(Duration::from_millis(350), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+        }
     }
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
+    #[cfg(windows)]
+    let _console_guard = WindowsConsoleGuard::init();
+
     let raw_args: Vec<String> = std::env::args().collect();
     let bin_name = raw_args
         .first()
@@ -1008,12 +1445,9 @@ async fn main() {
         orig_hook(info);
     }));
 
-    // Register SIGINT, SIGTERM, SIGHUP & SIGWINCH handlers (so child `mpv` gets SIG_DFL and
-    // closing the terminal window still cancels downloads & removes staging directories cleanly).
-    let mut sigterm = signal(SignalKind::terminate()).ok();
-    let mut sighup = signal(SignalKind::hangup()).ok();
-    let mut sigint = signal(SignalKind::interrupt()).ok();
-    let mut sigwinch = signal(SignalKind::window_change()).ok();
+    // Register OS termination, interrupt, and resize signal handlers (so closing the terminal
+    // window still cancels downloads & removes staging directories cleanly).
+    let mut signals = SignalHandlers::register();
 
     let mut terminal = match enter_tui() {
         Ok(t) => Some(t),
@@ -1120,24 +1554,8 @@ async fn main() {
                                 app.handle_message(more);
                             }
                         }
-                        _ = async {
-                            match sigterm.as_mut() {
-                                Some(s) => { s.recv().await; }
-                                None => std::future::pending::<()>().await,
-                            }
-                        } => {
-                            terminated_exit_code = Some(143);
-                            terminated_during_mpv = true;
-                            stop_mpv_gracefully(child).await;
-                            break (None, false);
-                        }
-                        _ = async {
-                            match sighup.as_mut() {
-                                Some(s) => { s.recv().await; }
-                                None => std::future::pending::<()>().await,
-                            }
-                        } => {
-                            terminated_exit_code = Some(129);
+                        code = signals.wait_terminate() => {
+                            terminated_exit_code = Some(code);
                             terminated_during_mpv = true;
                             stop_mpv_gracefully(child).await;
                             break (None, false);
@@ -1169,9 +1587,7 @@ async fn main() {
                 break;
             }
 
-            if let Some(ref mut si) = sigint {
-                while si.recv().now_or_never_noop() {}
-            }
+            signals.drain_pending_interrupts();
 
             while ev_rx.try_recv().is_ok() {}
             flush_stdin();
@@ -1283,39 +1699,18 @@ async fn main() {
                     needs_redraw = true;
                 }
             }
-            _ = async {
-                match sigwinch.as_mut() {
-                    Some(s) => { s.recv().await; }
-                    None => std::future::pending::<()>().await,
+            sig = signals.next_event() => match sig {
+                #[cfg(unix)]
+                SignalEvent::Resize => {
+                    needs_redraw = true;
                 }
-            } => {
-                needs_redraw = true;
-            }
-            _ = async {
-                match sigterm.as_mut() {
-                    Some(s) => { s.recv().await; }
-                    None => std::future::pending::<()>().await,
+                SignalEvent::Terminate(code) => {
+                    terminated_exit_code = Some(code);
+                    app.should_quit = true;
                 }
-            } => {
-                terminated_exit_code = Some(143);
-                app.should_quit = true;
-            }
-            _ = async {
-                match sighup.as_mut() {
-                    Some(s) => { s.recv().await; }
-                    None => std::future::pending::<()>().await,
+                SignalEvent::Interrupt => {
+                    app.should_quit = true;
                 }
-            } => {
-                terminated_exit_code = Some(129);
-                app.should_quit = true;
-            }
-            _ = async {
-                match sigint.as_mut() {
-                    Some(s) => { s.recv().await; }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
-                app.should_quit = true;
             }
         }
     }
@@ -1326,6 +1721,8 @@ async fn main() {
     restore_terminal();
 
     if let Some(code) = terminated_exit_code {
+        #[cfg(windows)]
+        drop(_console_guard);
         std::process::exit(code);
     }
 
@@ -1361,6 +1758,7 @@ mod tests {
         assert!(pos_path.is_file());
         let lua = fs::read_to_string(&script_path).unwrap();
         assert!(lua.contains("os.rename(tmp_path, out_path)"));
+        assert!(lua.contains("os.remove(out_path)"));
 
         fs::write(&pos_path, "pos=123.450\ndur=600.000\neof=0\nplayed=1\n").unwrap();
         fs::write(&tmp_path, "partial-temp-file").unwrap();
@@ -1392,7 +1790,7 @@ mod tests {
         let mut next = Buffer::empty(rect);
         next.set_string(0, 0, "❤️XY", Style::default());
 
-        let mut backend = SafeCrosstermBackend::new(Vec::<u8>::new());
+        let mut backend = SafeCrosstermBackend::new_ansi(Vec::<u8>::new());
         backend.draw(prev.diff(&next).into_iter()).unwrap();
         let out = String::from_utf8(backend.writer).unwrap();
 
@@ -1414,7 +1812,7 @@ mod tests {
         prev2.set_string(0, 0, "12345", Style::default());
         let mut next2 = Buffer::empty(Rect::new(0, 0, 5, 1));
         next2.set_string(0, 0, "▶abc", Style::default());
-        let mut backend2 = SafeCrosstermBackend::new(Vec::<u8>::new());
+        let mut backend2 = SafeCrosstermBackend::new_ansi(Vec::<u8>::new());
         backend2.draw(prev2.diff(&next2).into_iter()).unwrap();
         let out2 = String::from_utf8(backend2.writer).unwrap();
         assert!(out2.contains("\x1b[1;1H▶"));

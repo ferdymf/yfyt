@@ -257,9 +257,37 @@ fn write_private_atomic_inner(path: &Path, bytes: &[u8], sync: bool) -> std::io:
     }
     drop(file);
 
-    fs::rename(&tmp_path, path).inspect_err(|_| {
+    rename_atomic_replace(&tmp_path, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp_path);
     })
+}
+
+/// Rename `from` onto `to`, replacing an existing destination atomically.
+/// On Windows, briefly retries transient sharing/access errors (e.g. antivirus/indexer scans).
+pub(crate) fn rename_atomic_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+    #[cfg(windows)]
+    {
+        const BACKOFF_MS: [u64; 4] = [5, 10, 20, 40];
+        let mut attempt = 0;
+        loop {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if attempt < BACKOFF_MS.len()
+                        && (err.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(err.raw_os_error(), Some(5 | 32))) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
 }
 
 #[cfg(unix)]

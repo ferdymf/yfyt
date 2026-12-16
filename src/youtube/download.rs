@@ -13,7 +13,7 @@ use crate::config::{AudioDownloadFormat, VideoDownloadFormat};
 use crate::cookies::{CookieSource, is_cookie_read_error};
 use crate::models::{DownloadStage, DownloadStreamPhase, sanitize_text};
 
-use super::ytdlp::{ProcessGroupChild, terminate_child};
+use super::ytdlp::ProcessGroupChild;
 
 /// Hard per-line RAM cap when draining `yt-dlp`/`ffmpeg` stdout/stderr pipes.
 const MAX_DOWNLOAD_LINE_BYTES: usize = 16 * 1024;
@@ -84,7 +84,32 @@ fn is_pid_definitely_dead(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn is_pid_definitely_dead(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, FALSE, GetLastError, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: Query-only OpenProcess checks whether `pid` exists without modifying it.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+    if handle.is_null() {
+        // SAFETY: `GetLastError` reads the calling thread's error code set by `OpenProcess`.
+        return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+    }
+    let mut exit_code: u32 = 0;
+    // SAFETY: `handle` is valid and opened with `PROCESS_QUERY_LIMITED_INFORMATION`.
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    // SAFETY: `handle` is uniquely owned here and closed once.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    ok != 0 && exit_code != (STILL_ACTIVE as u32)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn is_pid_definitely_dead(_pid: u32) -> bool {
     false
 }
@@ -138,7 +163,21 @@ pub(super) struct StagingDirGuard(pub(super) PathBuf);
 
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+        #[cfg(windows)]
+        {
+            for attempt in 0..4 {
+                if fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                    break;
+                }
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
     }
 }
 
@@ -288,11 +327,16 @@ pub async fn run_download<F>(
         }
     };
 
-    // Cap title at 180 UTF-8 bytes (`%(title).180B`) + `--trim-filenames 180` so long CJK/emoji
-    // titles never hit the 255-byte POSIX NAME_MAX limit once `.fXXX.ext.part` or ` (2)` is added.
+    // Cap title bytes + `--trim-filenames` so long CJK/emoji titles never hit POSIX 255-byte
+    // NAME_MAX or Windows 260-char MAX_PATH once `.fXXX.ext.part` or ` (2)` is added.
+    #[cfg(windows)]
+    const MAX_TITLE_BYTES: &str = "150";
+    #[cfg(not(windows))]
+    const MAX_TITLE_BYTES: &str = "180";
+
     let output_tmpl = staging_guard
         .0
-        .join("%(title).180B.%(ext)s")
+        .join(format!("%(title).{MAX_TITLE_BYTES}B.%(ext)s"))
         .to_string_lossy()
         .into_owned();
 
@@ -308,7 +352,7 @@ pub async fn run_download<F>(
         "--progress",
         "--newline",
         "--trim-filenames",
-        "180",
+        MAX_TITLE_BYTES,
         "--progress-template",
         "download:PROG:dl|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.vcodec)s|%(info.acodec)s|%(progress._downloaded_bytes_str)s",
         "--progress-template",
@@ -367,6 +411,8 @@ pub async fn run_download<F>(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
 
     let mut child = match cmd.spawn() {
         Ok(c) => ProcessGroupChild::new(c),
@@ -456,7 +502,7 @@ pub async fn run_download<F>(
             }
         }
         None => {
-            terminate_child(child.inner_mut()).await;
+            child.terminate().await;
             let _ = tokio::task::spawn_blocking(move || drop(staging_guard)).await;
             emit(DownloadEvent::Cancelled);
         }

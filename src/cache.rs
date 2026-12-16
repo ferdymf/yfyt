@@ -12,7 +12,7 @@ use ratatui_image::protocol::StatefulProtocol;
 use ratatui_image::{Resize, ResizeEncodeRender};
 
 use crate::config::{CACHE_MAX_BYTES, CACHE_TARGET_BYTES};
-use crate::models::{is_safe_cache_id, is_valid_video_id};
+use crate::models::{is_safe_cache_id, is_valid_video_id, rename_atomic_replace};
 
 /// Maximum thumbnail response size (10 MiB) to prevent unbounded RAM usage on malformed responses.
 const MAX_THUMB_BYTES: usize = 10 * 1024 * 1024;
@@ -206,7 +206,7 @@ fn write_cached_thumb_bytes(cache_dir: &Path, target_path: &Path, raw: &[u8]) {
     {
         if file.write_all(raw).is_ok() {
             drop(file);
-            if fs::rename(&tmp_path, target_path).is_ok() {
+            if rename_atomic_replace(&tmp_path, target_path).is_ok() {
                 let writes = CACHE_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
                 if writes.is_multiple_of(64) {
                     let bg_dir = cache_dir.to_path_buf();
@@ -466,7 +466,7 @@ mod tests {
             let p = tmp.join(format!("vid_{i:02}.jpg"));
             fs::write(&p, vec![b'x'; 100]).unwrap();
             created.push(p);
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(25));
         }
 
         // Total = 500 bytes > max 350 -> evict oldest until <= target 220 (must remove 3, leave 2)

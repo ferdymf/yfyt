@@ -61,6 +61,12 @@ sudo dnf install yt-dlp mpv ffmpeg wl-clipboard
 
 # macOS (Homebrew)
 brew install yt-dlp mpv ffmpeg deno
+
+# Windows (Scoop — recommended)
+scoop install yt-dlp mpv ffmpeg deno
+
+# Windows (Winget — plus mpv in PATH)
+winget install yt-dlp.yt-dlp Gyan.FFmpeg DenoLand.Deno
 ```
 
 </details>
@@ -93,6 +99,27 @@ curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -
 
 </details>
 
+### Quick Install (Windows — PowerShell)
+
+Downloads the verified prebuilt binary to `%LOCALAPPDATA%\Programs\yfyt\yfyt.exe` and adds it to your User `PATH`:
+
+```powershell
+irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1 | iex
+```
+
+<details>
+<summary>Windows installer options (pin version, custom dir, uninstall)</summary>
+
+```powershell
+# Pin a specific version
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1))) -Version v0.8.1
+
+# Uninstall
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1))) -Uninstall
+```
+
+</details>
+
 ### Homebrew (macOS & Linux)
 
 Installs `yfyt` along with `yt-dlp`, `mpv`, `ffmpeg`, and `deno`:
@@ -115,7 +142,7 @@ cd yfyt/packaging/aur && makepkg -si
 cargo install --git https://github.com/ferdymf/yfyt.git
 ```
 
-> Prebuilt `.tar.gz` archives are also available on [**GitHub Releases**](https://github.com/ferdymf/yfyt/releases/latest). Optional shell alias: `alias yt='yfyt'`.
+> Prebuilt `.tar.gz` (Linux/macOS) and `.zip` (Windows) archives are also available on [**GitHub Releases**](https://github.com/ferdymf/yfyt/releases/latest). Optional shell alias: `alias yt='yfyt'`.
 
 ---
 
@@ -187,6 +214,7 @@ Precedence: **CLI flags > Environment variables (`YFYT_*`) > `config.toml` > def
 Generate a starter config file with `yfyt --init-config`:
 - **Linux**: `~/.config/yfyt/config.toml`
 - **macOS**: `~/Library/Application Support/yfyt/config.toml`
+- **Windows**: `%APPDATA%\yfyt\config.toml`
 
 ```toml
 mode = "default"        # "default" | "audio" | "download"
@@ -228,8 +256,8 @@ Auto-detected on startup via [`ratatui-image`](https://github.com/benjajaja/rata
 |---|---|
 | **Kitty**, **Ghostty** | Kitty Graphics Protocol |
 | **WezTerm**, **iTerm2** | iTerm2 inline images |
-| **Foot**, **XTerm**, **Contour** | Sixel |
-| **Alacritty**, **GNOME Terminal**, **tmux / SSH** | Unicode Halfblocks |
+| **Foot**, **XTerm**, **Contour**, **Windows Terminal** | Sixel *(or Halfblocks fallback)* |
+| **Alacritty**, **GNOME Terminal**, **PowerShell**, **tmux / SSH** | Unicode Halfblocks |
 
 ---
 
@@ -238,7 +266,7 @@ Auto-detected on startup via [`ratatui-image`](https://github.com/benjajaja/rata
 - **Missing resolutions / format warnings**: Install `deno` or `node` — `yfyt` auto-detects and passes it to `yt-dlp` and `mpv`.
 - **Icons show as `□`**: Use a [Nerd Font](https://www.nerdfonts.com/) in your terminal, or run with `--plain-icons` (`icons = "plain"`).
 - **Hardware decode issues in `mpv`**: Override via `mpv_args = ["--hwdec=no"]` in `config.toml` or `YFYT_MPV_ARGS="--hwdec=no"` (CLI flags take precedence over `mpv.conf`).
-- **Age-restricted videos**: `yfyt` prompts to reuse a local browser profile. On Linux, Firefox works without keyring unlock; Chromium/Brave require an unlocked keyring and `python-secretstorage` (e.g. `sudo pacman -S python-secretstorage`) — or pass `--cookies /path/to/cookies.txt`.
+- **Age-restricted videos**: `yfyt` prompts to reuse a local browser profile. Firefox works out of the box across Linux, macOS, and Windows. On Linux, Chromium/Brave require an unlocked keyring and `python-secretstorage` (e.g. `sudo pacman -S python-secretstorage`); on Windows, Chromium/Edge/Brave may require closing the browser or using `--cookies /path/to/cookies.txt` due to Windows DPAPI / App-Bound cookie encryption.
 
 ---
 

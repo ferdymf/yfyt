@@ -22,15 +22,23 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             asset: linux-x86_64
             os: ubuntu-22.04
+            archive: tar.gz
           - target: aarch64-unknown-linux-gnu
             asset: linux-arm64
             os: ubuntu-22.04-arm
+            archive: tar.gz
           - target: aarch64-apple-darwin
             asset: macos-arm64
             os: macos-15-intel
+            archive: tar.gz
           - target: x86_64-apple-darwin
             asset: macos-x86_64
             os: macos-15-intel
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            asset: windows-x86_64
+            os: windows-latest
+            archive: zip
 
     steps:
       - uses: actions/checkout@v7
@@ -48,7 +56,8 @@ jobs:
       - name: Build stripped release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Smoke test binary
+      - name: Smoke test binary (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           BIN="target/${{ matrix.target }}/release/yfyt"
@@ -60,7 +69,16 @@ jobs:
             "$BIN" --help > /dev/null
           fi
 
-      - name: Package release archive
+      - name: Smoke test binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "target\${{ matrix.target }}\release\yfyt.exe"
+          & $bin --version
+          & $bin --help | Out-Null
+
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
@@ -71,11 +89,23 @@ jobs:
           cp README.md LICENSE CHANGELOG.md "dist/${PKG}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
 
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $pkg = "yfyt-$tag-${{ matrix.asset }}"
+          $dest = Join-Path "dist" $pkg
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\yfyt.exe" (Join-Path $dest "yfyt.exe")
+          Copy-Item README.md, LICENSE, CHANGELOG.md $dest
+          Compress-Archive -Path $dest -DestinationPath "dist\$pkg.zip" -Force
+
       - name: Upload archive artifact
         uses: actions/upload-artifact@v7
         with:
           name: yfyt-${{ matrix.asset }}
-          path: dist/yfyt-*.tar.gz
+          path: dist/yfyt-*.${{ matrix.archive }}
 
   publish:
     name: Publish GitHub Release
@@ -93,7 +123,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: |
-          sha256sum yfyt-*.tar.gz > SHA256SUMS.txt
+          sha256sum yfyt-*.tar.gz yfyt-*.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -113,8 +143,14 @@ jobs:
           cat >> "$NOTES_FILE" <<EOF
           ### Install
 
+          **Linux & macOS:**
           \`\`\`bash
           curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version ${TAG}
+          \`\`\`
+
+          **Windows (PowerShell):**
+          \`\`\`powershell
+          & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ferdymf/yfyt/main/install.ps1))) -Version ${TAG}
           \`\`\`
 
           Or download a prebuilt archive below and verify with \`SHA256SUMS.txt\`.
@@ -122,6 +158,7 @@ jobs:
 
           gh release create "$TAG" \
             dist/yfyt-*.tar.gz \
+            dist/yfyt-*.zip \
             dist/SHA256SUMS.txt \
             --title "yfyt ${TAG}" \
             --notes "$(cat "$NOTES_FILE")" \

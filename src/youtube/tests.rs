@@ -1012,17 +1012,16 @@ fn test_cleanup_stale_download_staging_safety() {
     assert!(self_dir.is_dir(), "own process staging dir must remain");
     assert!(user_dir.is_dir(), "unrelated dir must remain");
     assert!(keep_target.is_dir(), "symlink target must remain untouched");
+    #[cfg(any(unix, windows))]
+    assert!(
+        !dead_dir.exists(),
+        "dead PID staging dir must be cleaned up"
+    );
     #[cfg(unix)]
-    {
-        assert!(
-            !dead_dir.exists(),
-            "dead PID staging dir must be cleaned up"
-        );
-        assert!(
-            fs::symlink_metadata(&link_path).is_ok(),
-            "symlink must never be followed or deleted"
-        );
-    }
+    assert!(
+        fs::symlink_metadata(&link_path).is_ok(),
+        "symlink must never be followed or deleted"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -1169,6 +1168,18 @@ async fn test_ytdlp_output_bounds_reject_large_stdout_and_drain_large_stderr() {
     assert!(out.status.success());
     assert_eq!(out.stdout, b"ok");
     assert_eq!(out.stderr.len(), 256);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn test_windows_ytdlp_timeout_and_job_object_cleanup() {
+    let mut cmd = Command::new("cmd");
+    cmd.args(["/C", "ping -n 6 127.0.0.1 >NUL"]);
+    let start = std::time::Instant::now();
+    let res = run_ytdlp_output_with_timeout(cmd, Duration::from_millis(150)).await;
+    assert!(res.is_err());
+    assert!(res.unwrap_err().contains("timed out"));
+    assert!(start.elapsed() < Duration::from_secs(3));
 }
 
 #[tokio::test]

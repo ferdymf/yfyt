@@ -30,7 +30,7 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# yfyt configuration file
 # resume = true
 
 # Metadata icon style in preview pane: "auto" | "nerd" | "plain"
-# ("auto" uses plain icons on macOS Terminal.app / Linux TTY and Nerd Font icons elsewhere)
+# ("auto" uses plain icons on macOS Terminal.app / Linux TTY / legacy Windows conhost, Nerd Font elsewhere)
 # icons = "auto"
 
 # Force yt-dlp search backend instead of fast native InnerTube API
@@ -156,10 +156,23 @@ impl IconMode {
             Self::Nerd => true,
             Self::Plain => false,
             Self::Auto => {
-                let term_program = env::var("TERM_PROGRAM").unwrap_or_default();
-                let term = env::var("TERM").unwrap_or_default();
-                !(term_program.eq_ignore_ascii_case("Apple_Terminal")
-                    || matches!(term.as_str(), "linux" | "dumb" | "vt100"))
+                #[cfg(target_os = "windows")]
+                {
+                    env::var_os("WT_SESSION").is_some_and(|v| !v.is_empty())
+                        || env::var_os("TERM_PROGRAM").is_some_and(|v| !v.is_empty())
+                        || env::var_os("WEZTERM_EXECUTABLE").is_some_and(|v| !v.is_empty())
+                        || env::var_os("ALACRITTY_WINDOW_ID").is_some_and(|v| !v.is_empty())
+                        || env::var("TERM")
+                            .ok()
+                            .is_some_and(|t| !t.is_empty() && t != "dumb")
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let term_program = env::var("TERM_PROGRAM").unwrap_or_default();
+                    let term = env::var("TERM").unwrap_or_default();
+                    !(term_program.eq_ignore_ascii_case("Apple_Terminal")
+                        || matches!(term.as_str(), "linux" | "dumb" | "vt100"))
+                }
             }
         }
     }
@@ -489,9 +502,7 @@ impl AppConfig {
             query_parts.push(arg);
         }
 
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let home = home_dir();
 
         let env_config_path = if allow_default_config {
             non_empty_env_path("YFYT_CONFIG").map(|p| expand_tilde_path(&p, &home))
@@ -664,8 +675,12 @@ impl AppConfig {
             .collect();
 
         if !missing.is_empty() {
+            #[cfg(target_os = "windows")]
+            let hint = "Install with Scoop or Winget (e.g. scoop install yt-dlp mpv ffmpeg deno).";
+            #[cfg(not(target_os = "windows"))]
+            let hint = "Install with your package manager (e.g. pacman, apt, dnf, or brew).";
             return Err(format!(
-                "Missing dependencies: {}\n  ›  Install with your package manager (e.g. pacman, apt, dnf, or brew).",
+                "Missing dependencies: {}\n  ›  {hint}",
                 missing.join(", ")
             ));
         }
@@ -696,29 +711,31 @@ impl AppConfig {
             );
         }
 
-        let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        let has_clipboard = (has_wayland && command_exists("wl-copy"))
-            || (has_x11 && (command_exists("xclip") || command_exists("xsel")))
-            || command_exists("pbcopy");
-        if !has_clipboard {
-            self.warnings.push(
-                "No active clipboard CLI found (wl-copy/xclip/xsel/pbcopy). Using OSC 52 fallback for Ctrl+Y."
-                    .into(),
-            );
+        #[cfg(not(target_os = "windows"))]
+        {
+            let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+            let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+            let has_clipboard = (has_wayland && command_exists("wl-copy"))
+                || (has_x11 && (command_exists("xclip") || command_exists("xsel")))
+                || command_exists("pbcopy");
+            if !has_clipboard {
+                self.warnings.push(
+                    "No active clipboard CLI found (wl-copy/xclip/xsel/pbcopy). Using OSC 52 fallback for Ctrl+Y."
+                        .into(),
+                );
+            }
         }
 
         Ok(())
     }
 
     pub fn display_download_dir(&self) -> String {
-        let raw = if let Some(home) = env::var_os("HOME") {
-            let home_path = Path::new(&home);
-            if let Ok(rel) = self.download_dir.strip_prefix(home_path) {
+        let raw = if let Some(home_path) = home_dir_opt() {
+            if let Ok(rel) = self.download_dir.strip_prefix(&home_path) {
                 if rel.as_os_str().is_empty() {
                     "~".to_string()
                 } else {
-                    format!("~/{}", rel.display())
+                    format!("~{}{}", std::path::MAIN_SEPARATOR, rel.display())
                 }
             } else {
                 self.download_dir.display().to_string()
@@ -798,7 +815,13 @@ fn default_config_write_path(home: &Path) -> PathBuf {
             .join("yfyt")
             .join("config.toml")
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_roaming_app_data(home)
+            .join("yfyt")
+            .join("config.toml")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         home.join(".config").join("yfyt").join("config.toml")
     }
@@ -824,10 +847,60 @@ fn resolve_default_config_read_path(home: &Path) -> PathBuf {
         }
         native
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let native = windows_roaming_app_data(home)
+            .join("yfyt")
+            .join("config.toml");
+        if native.is_file() {
+            return native;
+        }
+        let xdg_fallback = home.join(".config").join("yfyt").join("config.toml");
+        if xdg_fallback.is_file() {
+            return xdg_fallback;
+        }
+        native
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         home.join(".config").join("yfyt").join("config.toml")
     }
+}
+
+pub(crate) fn home_dir_opt() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(p) = non_empty_env_path("USERPROFILE") {
+            return Some(p);
+        }
+        if let (Some(drive), Some(path)) = (env::var_os("HOMEDRIVE"), env::var_os("HOMEPATH"))
+            && !drive.is_empty()
+            && !path.is_empty()
+        {
+            let mut combined = drive;
+            combined.push(path);
+            return Some(PathBuf::from(combined));
+        }
+        non_empty_env_path("HOME")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        non_empty_env_path("HOME")
+    }
+}
+
+pub(crate) fn home_dir() -> PathBuf {
+    home_dir_opt().unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_roaming_app_data(home: &Path) -> PathBuf {
+    non_empty_env_path("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_local_app_data(home: &Path) -> PathBuf {
+    non_empty_env_path("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"))
 }
 
 fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
@@ -835,7 +908,10 @@ fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     if trimmed == "~" {
         return home.to_path_buf();
     }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         return home.join(rest);
     }
     PathBuf::from(trimmed)
@@ -967,7 +1043,11 @@ fn resolve_cache_dir(home: &Path, cfg_override: Option<&str>) -> PathBuf {
     {
         home.join("Library").join("Caches").join("yfyt")
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_local_app_data(home).join("yfyt").join("cache")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         home.join(".cache").join("yfyt")
     }
@@ -989,7 +1069,11 @@ fn resolve_state_dir(home: &Path, cfg_override: Option<&str>) -> PathBuf {
             .join("Application Support")
             .join("yfyt")
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_local_app_data(home).join("yfyt").join("state")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         home.join(".local").join("state").join("yfyt")
     }
@@ -1019,18 +1103,50 @@ pub fn command_exists(cmd: &str) -> bool {
     if cmd.is_empty() {
         return false;
     }
-    if cmd.contains('/') {
-        return is_executable(Path::new(cmd));
-    }
-    let Some(path_var) = env::var_os("PATH") else {
-        return false;
-    };
-    for dir in env::split_paths(&path_var) {
-        if is_executable(&dir.join(cmd)) {
-            return true;
+    #[cfg(windows)]
+    {
+        let has_sep = cmd.contains('/') || cmd.contains('\\');
+        if has_sep {
+            return windows_command_in_path(Path::new(cmd));
         }
+        let Some(path_var) = env::var_os("PATH") else {
+            return false;
+        };
+        for dir in env::split_paths(&path_var) {
+            if windows_command_in_path(&dir.join(cmd)) {
+                return true;
+            }
+        }
+        false
     }
-    false
+    #[cfg(not(windows))]
+    {
+        if cmd.contains('/') {
+            return is_executable(Path::new(cmd));
+        }
+        let Some(path_var) = env::var_os("PATH") else {
+            return false;
+        };
+        for dir in env::split_paths(&path_var) {
+            if is_executable(&dir.join(cmd)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(windows)]
+fn windows_command_in_path(candidate: &Path) -> bool {
+    if candidate
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"))
+    {
+        return is_executable(candidate);
+    }
+    let mut with_exe = candidate.as_os_str().to_os_string();
+    with_exe.push(".exe");
+    is_executable(Path::new(&with_exe))
 }
 
 #[cfg(unix)]
@@ -1410,5 +1526,25 @@ cookies_from_browser = "firefox"
             vec!["--msg=hello \"world\"", "--path=/a b/c"]
         );
         assert!(split_shell_args("   \t  ").is_empty());
+    }
+
+    #[test]
+    fn test_expand_tilde_unix_and_windows_separators() {
+        let home = PathBuf::from("/fake/home");
+        assert_eq!(expand_tilde("~", &home), home);
+        assert_eq!(
+            expand_tilde("~/Videos/yfyt", &home),
+            home.join("Videos/yfyt")
+        );
+        assert_eq!(
+            expand_tilde(r"~\Videos\yfyt", &home),
+            home.join(r"Videos\yfyt")
+        );
+        #[cfg(windows)]
+        {
+            assert!(command_exists("cmd"));
+            assert!(command_exists("cmd.exe"));
+            assert!(!command_exists("yfyt_nonexistent_binary_99999"));
+        }
     }
 }

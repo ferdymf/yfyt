@@ -23,26 +23,155 @@ const YTDLP_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_YTDLP_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_YTDLP_STDERR_BYTES: usize = 512 * 1024;
 
-/// RAII wrapper around a `tokio::process::Child` spawned with `process_group(0)` on Unix.
-/// If the owning async task is aborted or dropped before the child is reaped, `Drop` sends
-/// `SIGKILL` to the entire process group (`-pgid`) so helper subprocesses (`deno`/`node`/`ffmpeg`)
+#[cfg(windows)]
+struct WinJobObject(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+// SAFETY: Win32 Job Object HANDLEs are kernel-managed and safe to transfer across threads.
+unsafe impl Send for WinJobObject {}
+
+#[cfg(windows)]
+impl WinJobObject {
+    fn assign_child(child: &Child) -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        let proc_handle = child.raw_handle()?;
+        // SAFETY: Creates an anonymous job object with default security attributes.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return None;
+        }
+
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` matches `JobObjectExtendedLimitInformation` and byte size is exact.
+        let configured = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if configured == 0 {
+            // SAFETY: `job` is a valid owned handle not yet exposed elsewhere.
+            unsafe {
+                let _ = CloseHandle(job);
+            }
+            return None;
+        }
+
+        // SAFETY: `job` is valid and `proc_handle` is our live child process handle.
+        if unsafe { AssignProcessToJobObject(job, proc_handle) } == 0 {
+            // SAFETY: `job` is a valid owned handle not yet exposed elsewhere.
+            unsafe {
+                let _ = CloseHandle(job);
+            }
+            return None;
+        }
+
+        Some(Self(job))
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: `self.0` is an active Job Object handle owned by `Self`.
+        unsafe {
+            let _ = TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJobObject {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        // SAFETY: `self.0` is uniquely owned by `Self` and closed exactly once on drop.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// RAII wrapper around a `tokio::process::Child` isolated in its own process group (Unix)
+/// or Win32 Job Object with `KILL_ON_JOB_CLOSE` (Windows).
+/// If the owning async task is aborted or dropped before the child is reaped, `Drop` terminates
+/// the entire process tree so helper subprocesses (`deno`/`node`/`ffmpeg`/PyInstaller children)
 /// can never be left behind as orphans.
-pub(super) struct ProcessGroupChild(Child);
+pub(super) struct ProcessGroupChild {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<WinJobObject>,
+}
 
 impl ProcessGroupChild {
     pub(super) fn new(child: Child) -> Self {
-        Self(child)
+        #[cfg(windows)]
+        let job = WinJobObject::assign_child(&child);
+        Self {
+            child,
+            #[cfg(windows)]
+            job,
+        }
     }
 
     pub(super) fn inner_mut(&mut self) -> &mut Child {
-        &mut self.0
+        &mut self.child
+    }
+
+    pub(super) async fn terminate(&mut self) {
+        #[cfg(unix)]
+        {
+            let pgid = self
+                .child
+                .id()
+                .and_then(|pid| libc::pid_t::try_from(pid).ok());
+            if let Some(pgid) = pgid
+                && pgid > 0
+            {
+                // SAFETY: `child` was spawned with `process_group(0)` and has not been reaped.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
+            }
+            let exited = tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await;
+            if exited.is_err() {
+                if let Some(pgid) = pgid
+                    && pgid > 0
+                {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = self.child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await;
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(ref job) = self.job {
+                job.terminate();
+            }
+            let _ = self.child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await;
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = self.child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await;
+        }
     }
 }
 
 #[cfg(unix)]
 impl Drop for ProcessGroupChild {
     fn drop(&mut self) {
-        if let Some(pid) = self.0.id()
+        if let Some(pid) = self.child.id()
             && let Ok(pgid) = libc::pid_t::try_from(pid)
             && pgid > 0
         {
@@ -52,6 +181,17 @@ impl Drop for ProcessGroupChild {
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessGroupChild {
+    fn drop(&mut self) {
+        if self.child.id().is_some()
+            && let Some(ref job) = self.job
+        {
+            job.terminate();
         }
     }
 }
@@ -115,6 +255,8 @@ pub(super) async fn run_ytdlp_output_with_limits(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
 
     let mut child = ProcessGroupChild::new(
         cmd.spawn()
@@ -140,15 +282,15 @@ pub(super) async fn run_ytdlp_output_with_limits(
             stderr,
         }),
         Ok(Err(PipeRunError::StdoutTooLarge)) => {
-            terminate_child(child.inner_mut()).await;
+            child.terminate().await;
             Err("yt-dlp output exceeded size limit.".into())
         }
         Ok(Err(PipeRunError::Wait(e))) => {
-            terminate_child(child.inner_mut()).await;
+            child.terminate().await;
             Err(format!("Failed to wait for yt-dlp: {e}"))
         }
         Err(_) => {
-            terminate_child(child.inner_mut()).await;
+            child.terminate().await;
             Err(format!("yt-dlp timed out after {}s.", timeout.as_secs()))
         }
     }
@@ -617,31 +759,4 @@ pub fn parse_ytdlp_format_heights(output: &str) -> BTreeSet<u32> {
     }
 
     heights
-}
-
-pub(super) async fn terminate_child(child: &mut tokio::process::Child) {
-    #[cfg(unix)]
-    let pgid = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok());
-
-    #[cfg(unix)]
-    if let Some(pgid) = pgid
-        && pgid > 0
-    {
-        unsafe {
-            libc::kill(-pgid, libc::SIGTERM);
-        }
-    }
-    let exited = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-    if exited.is_err() {
-        #[cfg(unix)]
-        if let Some(pgid) = pgid
-            && pgid > 0
-        {
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-        let _ = child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-    }
 }

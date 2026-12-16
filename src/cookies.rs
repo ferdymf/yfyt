@@ -1,8 +1,12 @@
 use std::collections::HashSet;
+#[cfg(all(unix, not(target_os = "macos")))]
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::config::home_dir;
+#[cfg(target_os = "windows")]
+use crate::config::{windows_local_app_data, windows_roaming_app_data};
 use crate::models::{sanitize_text, write_private_atomic};
 
 /// Authenticated cookie source forwarded to `yt-dlp` and `mpv`.
@@ -86,19 +90,133 @@ impl DetectedBrowser {
 /// Detect browsers installed with an initialized profile on this machine.
 /// Checks only directory/metadata existence — never opens or reads cookie databases.
 pub fn detect_system_browsers() -> Vec<DetectedBrowser> {
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let xdg_config = env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    #[cfg(not(target_os = "macos"))]
-    let keyring_suffix = detect_linux_keyring_suffix();
+    let home = home_dir();
+    #[cfg(target_os = "windows")]
+    {
+        detect_browsers_windows(
+            &windows_roaming_app_data(&home),
+            &windows_local_app_data(&home),
+        )
+    }
     #[cfg(target_os = "macos")]
-    let keyring_suffix: Option<&'static str> = None;
-    detect_browsers_with_keyring(&home, xdg_config.as_deref(), keyring_suffix)
+    {
+        detect_browsers_with_keyring(&home, None, None)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let xdg_config = env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let keyring_suffix = detect_linux_keyring_suffix();
+        detect_browsers_with_keyring(&home, xdg_config.as_deref(), keyring_suffix)
+    }
 }
 
+#[cfg(target_os = "windows")]
+pub fn detect_browsers_windows(roaming: &Path, local: &Path) -> Vec<DetectedBrowser> {
+    let mut found = Vec::new();
+    let mut seen_specs = HashSet::new();
+
+    let mut push_unique = |label: &str, spec: String, note: &'static str| {
+        if seen_specs.insert(spec.clone()) {
+            found.push(DetectedBrowser {
+                label: label.to_string(),
+                spec,
+                note,
+            });
+        }
+    };
+
+    // 1. Firefox family first (no Windows DPAPI / App-Bound cookie encryption or open-DB locks)
+    if has_firefox_profile(&roaming.join("Mozilla").join("Firefox")) {
+        push_unique("Firefox", "firefox".to_string(), "recommended");
+    }
+    for (label, rel) in [
+        ("Zen Browser", "zen"),
+        ("LibreWolf", "librewolf"),
+        ("Floorp", "Floorp"),
+        ("Waterfox", "Waterfox"),
+        ("Mullvad Browser", "Mullvad/MullvadBrowser"),
+    ] {
+        let dir = roaming.join(rel);
+        if has_firefox_profile(&dir) {
+            push_unique(label, format!("firefox:{}", dir.display()), "recommended");
+        }
+    }
+
+    // 2. Brave variants under %LOCALAPPDATA%\BraveSoftware\<Variant>\User Data
+    scan_brave_dir_windows(
+        &local.join("BraveSoftware"),
+        "close if locked",
+        &mut push_unique,
+    );
+
+    // 3. Chromium family (native yt-dlp specs)
+    for (label, spec, rel) in [
+        ("Google Chrome", "chrome", "Google/Chrome/User Data"),
+        ("Chromium", "chromium", "Chromium/User Data"),
+        ("Microsoft Edge", "edge", "Microsoft/Edge/User Data"),
+        ("Vivaldi", "vivaldi", "Vivaldi/User Data"),
+        ("Whale", "whale", "Naver/Naver Whale/User Data"),
+    ] {
+        if has_chromium_profile(&local.join(rel)) {
+            push_unique(
+                label,
+                format_chromium_spec(spec, None, None),
+                "close if locked",
+            );
+        }
+    }
+
+    // Opera & Opera GX live under %APPDATA%\Opera Software\
+    if has_chromium_profile(&roaming.join("Opera Software/Opera Stable")) {
+        push_unique("Opera", "opera".to_string(), "close if locked");
+    }
+    if let Some(profile_dir) =
+        find_chromium_profile_subdir(&roaming.join("Opera Software/Opera GX Stable"))
+    {
+        push_unique(
+            "Opera GX",
+            format_chromium_spec("opera", None, Some(&profile_dir)),
+            "close if locked",
+        );
+    }
+
+    // 4. Chromium variants & forks (explicit profile subdir so dirname() finds Local State)
+    for (label, browser_key, rel) in [
+        (
+            "Google Chrome Beta",
+            "chrome",
+            "Google/Chrome Beta/User Data",
+        ),
+        ("Google Chrome Dev", "chrome", "Google/Chrome Dev/User Data"),
+        (
+            "Google Chrome Canary",
+            "chrome",
+            "Google/Chrome SxS/User Data",
+        ),
+        (
+            "Microsoft Edge Beta",
+            "edge",
+            "Microsoft/Edge Beta/User Data",
+        ),
+        ("Microsoft Edge Dev", "edge", "Microsoft/Edge Dev/User Data"),
+        ("Thorium", "chromium", "Thorium/User Data"),
+        ("Helium", "chromium", "imput/Helium/User Data"),
+    ] {
+        if let Some(profile_dir) = find_chromium_profile_subdir(&local.join(rel)) {
+            push_unique(
+                label,
+                format_chromium_spec(browser_key, None, Some(&profile_dir)),
+                "close if locked",
+            );
+        }
+    }
+
+    found
+}
+
+#[cfg(unix)]
 pub fn detect_browsers_with_keyring(
     home: &Path,
     xdg_config: Option<&Path>,
@@ -188,7 +306,7 @@ pub fn detect_browsers_with_keyring(
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let cfg = xdg_config
             .map(Path::to_path_buf)
@@ -372,7 +490,7 @@ fn format_chromium_spec(
 /// cookies stored in `gnome-keyring-daemon`. When an active GNOME Keyring control socket is
 /// present on an unrecognized desktop, return `Some("gnomekeyring")` so `yt-dlp` receives
 /// `BROWSER+gnomekeyring[:PROFILE]` (still decrypting `v10` cookies transparently too).
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn detect_linux_keyring_suffix() -> Option<&'static str> {
     let xdg_desktop = env::var("XDG_CURRENT_DESKTOP").ok();
     let desktop_session = env::var("DESKTOP_SESSION").ok();
@@ -395,7 +513,7 @@ fn detect_linux_keyring_suffix() -> Option<&'static str> {
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn detect_linux_keyring_suffix_from(
     xdg_current_desktop: Option<&str>,
     desktop_session: Option<&str>,
@@ -444,8 +562,20 @@ fn detect_linux_keyring_suffix_from(
     }
 }
 
+fn brave_variant_label(name: &str) -> String {
+    match name {
+        "Brave-Origin" => "Brave Origin".to_string(),
+        "Brave-Browser-Beta" => "Brave Beta".to_string(),
+        "Brave-Browser-Nightly" => "Brave Nightly".to_string(),
+        "Brave-Origin-Beta" => "Brave Origin Beta".to_string(),
+        "Brave-Origin-Nightly" => "Brave Origin Nightly".to_string(),
+        other => other.replace('-', " "),
+    }
+}
+
 /// Dynamically detect all Brave channels inside `BraveSoftware/` (Brave-Browser, Brave-Origin,
 /// Brave-Browser-Beta, Brave-Browser-Nightly, etc.).
+#[cfg(unix)]
 fn scan_brave_dir(
     brave_root: &Path,
     note: &'static str,
@@ -482,17 +612,51 @@ fn scan_brave_dir(
 
     for (name, dir) in subdirs {
         if let Some(profile_dir) = find_chromium_profile_subdir(&dir) {
-            let label = match name.as_str() {
-                "Brave-Origin" => "Brave Origin".to_string(),
-                "Brave-Browser-Beta" => "Brave Beta".to_string(),
-                "Brave-Browser-Nightly" => "Brave Nightly".to_string(),
-                "Brave-Origin-Beta" => "Brave Origin Beta".to_string(),
-                "Brave-Origin-Nightly" => "Brave Origin Nightly".to_string(),
-                other => other.replace('-', " "),
-            };
+            let label = brave_variant_label(&name);
             push_unique(
                 &label,
                 format_chromium_spec("brave", keyring_suffix, Some(&profile_dir)),
+                note,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn scan_brave_dir_windows(
+    brave_root: &Path,
+    note: &'static str,
+    push_unique: &mut impl FnMut(&str, String, &'static str),
+) {
+    if has_chromium_profile(&brave_root.join("Brave-Browser").join("User Data")) {
+        push_unique("Brave", format_chromium_spec("brave", None, None), note);
+    }
+
+    let Ok(entries) = fs::read_dir(brave_root) else {
+        return;
+    };
+    let mut subdirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_dir() {
+                return None;
+            }
+            let name = e.file_name().to_str()?.to_string();
+            if name.eq_ignore_ascii_case("Brave-Browser") {
+                return None;
+            }
+            Some((name, p))
+        })
+        .collect();
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, dir) in subdirs {
+        if let Some(profile_dir) = find_chromium_profile_subdir(&dir.join("User Data")) {
+            let label = brave_variant_label(&name);
+            push_unique(
+                &label,
+                format_chromium_spec("brave", None, Some(&profile_dir)),
                 note,
             );
         }
@@ -577,7 +741,12 @@ fn find_chromium_profile_subdir(base_dir: &Path) -> Option<PathBuf> {
 /// Convert a `yt-dlp --cookies-from-browser` spec into a clean display label.
 pub fn pretty_browser_label(spec: &str) -> String {
     let lower = spec.to_ascii_lowercase();
-    if lower.contains(".zen") || lower.ends_with("/zen") {
+    if lower.contains(".zen")
+        || lower.ends_with("/zen")
+        || lower.ends_with("\\zen")
+        || lower.contains("/zen/")
+        || lower.contains("\\zen\\")
+    {
         return "Zen Browser".to_string();
     }
     if lower.contains("librewolf") {
@@ -628,8 +797,14 @@ pub fn pretty_browser_label(spec: &str) -> String {
     if lower.contains("google-chrome-unstable") || lower.contains("chrome dev") {
         return "Google Chrome Dev".to_string();
     }
-    if lower.contains("google-chrome-canary") || lower.contains("chrome canary") {
+    if lower.contains("google-chrome-canary")
+        || lower.contains("chrome canary")
+        || lower.contains("chrome sxs")
+    {
         return "Google Chrome Canary".to_string();
+    }
+    if lower.contains("opera gx") {
+        return "Opera GX".to_string();
     }
     if lower.contains("microsoft-edge-beta") || lower.contains("microsoft edge beta") {
         return "Microsoft Edge Beta".to_string();
@@ -670,11 +845,11 @@ pub fn load_saved_cookie_source(path: &Path) -> Option<CookieSource> {
         let trimmed = file_path.trim();
         if trimmed.is_empty() {
             None
-        } else if let Some(rest) = trimmed.strip_prefix("~/") {
-            let home = env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."));
-            Some(CookieSource::File(home.join(rest)))
+        } else if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            Some(CookieSource::File(home_dir().join(rest)))
         } else {
             Some(CookieSource::File(PathBuf::from(trimmed)))
         }
@@ -719,12 +894,16 @@ pub fn is_cookie_read_error(stderr: &str) -> bool {
         || lower.contains("cannot decrypt")
         || lower.contains("cannot extract cookies")
         || lower.contains("unsupported browser")
+        || lower.contains("dpapi")
+        || lower.contains("app-bound")
         || lower.contains("keyring")
         || lower.contains("secretstorage")
         || lower.contains("kwallet-query")
         || lower.contains("full disk access")
         || (lower.contains("cookies") && lower.contains("permission denied"))
         || (lower.contains("cookies") && lower.contains("database is locked"))
+        || (lower.contains("cookie")
+            && (lower.contains("in use by another process") || lower.contains("winerror 32")))
 }
 
 /// Produce a clean, human-readable summary of an auth or cookie failure from `yt-dlp` stderr.
@@ -758,6 +937,17 @@ pub fn summarize_cookie_read_error(stderr: &str, browser_label: &str) -> String 
     } else if lower.contains("kwallet-query") && lower.contains("not found") {
         format!(
             "Missing 'kwallet-query' for {browser_label} cookies — install kwallet or use --cookies."
+        )
+    } else if lower.contains("dpapi") || lower.contains("app-bound") {
+        format!(
+            "Could not decrypt {browser_label} cookies (Windows DPAPI / App-Bound encryption). Try Firefox or --cookies."
+        )
+    } else if (lower.contains("could not copy") && lower.contains("cookie"))
+        || (lower.contains("cookie")
+            && (lower.contains("in use by another process") || lower.contains("winerror 32")))
+    {
+        format!(
+            "{browser_label} cookie database is locked by the open browser. Close {browser_label}, try Firefox, or use --cookies."
         )
     } else if lower.contains("keyring")
         || lower.contains("secretstorage")
@@ -893,7 +1083,7 @@ mod tests {
         assert!(load_saved_cookie_source(&tmp).is_none());
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn test_detect_browsers_linux_priority_and_flatpak() {
         let tmp = std::env::temp_dir().join(format!(
@@ -1053,12 +1243,101 @@ mod tests {
         match &loaded {
             CookieSource::File(p) => {
                 let s = p.to_string_lossy();
-                assert!(!s.starts_with("~/") || std::env::var_os("HOME").is_none());
+                assert!(!s.starts_with("~/") || crate::config::home_dir_opt().is_none());
                 assert!(!s.contains('\x1b'));
             }
             other => panic!("expected CookieSource::File, got {other:?}"),
         }
         assert!(!loaded.display_label().contains('\x1b'));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_windows_cookie_error_classifiers() {
+        assert!(is_cookie_read_error("ERROR: Failed to decrypt with DPAPI"));
+        assert!(
+            summarize_cookie_read_error("ERROR: Failed to decrypt with DPAPI", "Google Chrome")
+                .contains("DPAPI")
+        );
+        assert!(is_cookie_read_error(
+            "ERROR: Could not copy Chrome cookie database. See yt-dlp FAQ."
+        ));
+        assert!(
+            summarize_cookie_read_error(
+                "ERROR: Could not copy Chrome cookie database.",
+                "Google Chrome"
+            )
+            .contains("Close Google Chrome")
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_detect_browsers_windows_priority_and_variants() {
+        let tmp = std::env::temp_dir().join(format!(
+            "yfyt_detect_win_browsers_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let roaming = tmp.join("Roaming");
+        let local = tmp.join("Local");
+
+        let ff_dir = roaming.join("Mozilla").join("Firefox");
+        fs::create_dir_all(&ff_dir).unwrap();
+        fs::write(ff_dir.join("profiles.ini"), "[Profile0]\n").unwrap();
+
+        let zen_dir = roaming.join("zen");
+        fs::create_dir_all(&zen_dir).unwrap();
+        fs::write(zen_dir.join("profiles.ini"), "[Profile0]\n").unwrap();
+
+        let brave_dir = local.join("BraveSoftware/Brave-Browser/User Data");
+        fs::create_dir_all(brave_dir.join("Default")).unwrap();
+
+        let brave_origin = local.join("BraveSoftware/Brave-Origin/User Data");
+        fs::create_dir_all(brave_origin.join("Default")).unwrap();
+
+        let chrome_dir = local.join("Google/Chrome/User Data");
+        fs::create_dir_all(chrome_dir.join("Default")).unwrap();
+
+        let opera_gx = roaming.join("Opera Software/Opera GX Stable");
+        fs::create_dir_all(opera_gx.join("Network")).unwrap();
+        fs::write(opera_gx.join("Network/Cookies"), "").unwrap();
+
+        let detected = detect_browsers_windows(&roaming, &local);
+        let labels: Vec<&str> = detected.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Firefox",
+                "Zen Browser",
+                "Brave",
+                "Brave Origin",
+                "Google Chrome",
+                "Opera GX",
+            ]
+        );
+        assert_eq!(detected[0].spec, "firefox");
+        assert_eq!(detected[1].spec, format!("firefox:{}", zen_dir.display()));
+        assert_eq!(detected[2].spec, "brave");
+        assert_eq!(
+            detected[3].spec,
+            format!("brave:{}", brave_origin.join("Default").display())
+        );
+        assert_eq!(detected[4].spec, "chrome");
+        assert_eq!(detected[5].spec, format!("opera:{}", opera_gx.display()));
+        assert_eq!(
+            CookieSource::from_browser_spec(&detected[1].spec).display_label(),
+            "Zen Browser"
+        );
+        assert_eq!(
+            CookieSource::from_browser_spec(&detected[5].spec).display_label(),
+            "Opera GX"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

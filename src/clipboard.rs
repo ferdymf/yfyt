@@ -17,31 +17,115 @@ pub enum ClipboardOutcome {
     Osc52(String),
 }
 
-/// Copy text to clipboard using wl-copy, xclip, xsel, or pbcopy (macOS).
+/// Copy text to clipboard using native Win32 clipboard / `clip.exe` on Windows,
+/// or `wl-copy`, `xclip`, `xsel`, or `pbcopy` on Linux/macOS.
 /// Falls back to an OSC 52 terminal clipboard escape sequence (emitted on the main TUI thread)
-/// if no active clipboard CLI succeeds.
+/// if no active clipboard backend succeeds.
 pub fn copy_to_clipboard(text: &str) -> Result<ClipboardOutcome, String> {
-    let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-    let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-
-    if has_wayland && command_exists("wl-copy") && pipe_to_cmd("wl-copy", &[], text) {
-        return Ok(ClipboardOutcome::Command("wl-copy"));
-    }
-    if has_x11
-        && command_exists("xclip")
-        && pipe_to_cmd("xclip", &["-selection", "clipboard"], text)
+    #[cfg(target_os = "windows")]
     {
-        return Ok(ClipboardOutcome::Command("xclip"));
-    }
-    if has_x11 && command_exists("xsel") && pipe_to_cmd("xsel", &["--clipboard", "--input"], text) {
-        return Ok(ClipboardOutcome::Command("xsel"));
-    }
-    if command_exists("pbcopy") && pipe_to_cmd("pbcopy", &[], text) {
-        return Ok(ClipboardOutcome::Command("pbcopy"));
+        if copy_win32_clipboard(text) {
+            return Ok(ClipboardOutcome::Command("windows-clipboard"));
+        }
+        if command_exists("clip") && pipe_to_cmd("clip", &[], text) {
+            return Ok(ClipboardOutcome::Command("clip"));
+        }
     }
 
-    // OSC 52 fallback (supported natively by Kitty, Ghostty, WezTerm, etc.)
+    #[cfg(not(target_os = "windows"))]
+    {
+        let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+
+        if has_wayland && command_exists("wl-copy") && pipe_to_cmd("wl-copy", &[], text) {
+            return Ok(ClipboardOutcome::Command("wl-copy"));
+        }
+        if has_x11
+            && command_exists("xclip")
+            && pipe_to_cmd("xclip", &["-selection", "clipboard"], text)
+        {
+            return Ok(ClipboardOutcome::Command("xclip"));
+        }
+        if has_x11
+            && command_exists("xsel")
+            && pipe_to_cmd("xsel", &["--clipboard", "--input"], text)
+        {
+            return Ok(ClipboardOutcome::Command("xsel"));
+        }
+        if command_exists("pbcopy") && pipe_to_cmd("pbcopy", &[], text) {
+            return Ok(ClipboardOutcome::Command("pbcopy"));
+        }
+    }
+
+    // OSC 52 fallback (supported natively by Kitty, Ghostty, WezTerm, Windows Terminal, etc.)
     Ok(ClipboardOutcome::Osc52(build_osc52_sequence(text)))
+}
+
+#[cfg(target_os = "windows")]
+fn copy_win32_clipboard(text: &str) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: Constructed only immediately after `OpenClipboard` succeeds.
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let Some(byte_len) = utf16.len().checked_mul(std::mem::size_of::<u16>()) else {
+        return false;
+    };
+
+    let mut opened = false;
+    for attempt in 0..5 {
+        // SAFETY: Passing null owner HWND associates the clipboard with the current task.
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        if attempt < 4 {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if !opened {
+        return false;
+    }
+    let _guard = ClipboardGuard;
+
+    // SAFETY: Clipboard is open and exclusively owned by this thread until `_guard` drops.
+    unsafe {
+        if EmptyClipboard() == 0 {
+            return false;
+        }
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            return false;
+        }
+        let dst = GlobalLock(hmem);
+        if dst.is_null() {
+            let _ = GlobalFree(hmem);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), dst.cast::<u16>(), utf16.len());
+        let _ = GlobalUnlock(hmem);
+
+        if SetClipboardData(u32::from(CF_UNICODETEXT), hmem).is_null() {
+            let _ = GlobalFree(hmem);
+            return false;
+        }
+    }
+    true
 }
 
 fn pipe_to_cmd(cmd: &str, args: &[&str], text: &str) -> bool {
@@ -49,13 +133,18 @@ fn pipe_to_cmd(cmd: &str, args: &[&str], text: &str) -> bool {
 }
 
 fn pipe_to_cmd_with_timeout(cmd: &str, args: &[&str], text: &str, timeout: Duration) -> bool {
-    let Ok(mut child) = Command::new(cmd)
+    let mut command = Command::new(cmd);
+    command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = command.spawn() else {
         return false;
     };
 
