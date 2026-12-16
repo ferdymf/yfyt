@@ -51,12 +51,23 @@ pub(super) fn build_download_pill_spans(app: &App, compact: bool) -> Vec<Span<'s
                     }
                     return s;
                 }
-                DownloadStage::Downloading { percent, speed, .. } => {
-                    let pct = percent.round().clamp(0.0, 100.0) as u32;
+                DownloadStage::Downloading {
+                    percent,
+                    downloaded,
+                    speed,
+                    ..
+                } => {
+                    let metric = if let Some(p) = percent {
+                        format!("↓ {}%", p.round().clamp(0.0, 100.0) as u32)
+                    } else if let Some(dl) = downloaded {
+                        format!("↓ {dl}")
+                    } else {
+                        "↓ ...".to_string()
+                    };
                     let mut s = vec![
                         Span::styled(spin, Style::default().fg(Color::White)),
                         Span::styled(
-                            format!("↓ {pct}%"),
+                            metric,
                             Style::default()
                                 .fg(Color::White)
                                 .add_modifier(Modifier::BOLD),
@@ -97,19 +108,34 @@ pub(super) fn build_download_pill_spans(app: &App, compact: bool) -> Vec<Span<'s
                 }
             }
         } else {
-            let sum_pct: f64 = active
-                .iter()
-                .map(|j| match &j.stage {
-                    DownloadStage::Queued | DownloadStage::Starting => 0.0,
-                    DownloadStage::Downloading { percent, .. } => percent.clamp(0.0, 100.0),
-                    DownloadStage::PostProcessing => 99.0,
-                })
-                .sum();
-            let avg_pct = (sum_pct / active.len() as f64).round() as u32;
+            let mut sum_pct = 0.0;
+            let mut has_known_pct = false;
+            for j in &active {
+                match &j.stage {
+                    DownloadStage::Queued | DownloadStage::Starting => {}
+                    DownloadStage::Downloading {
+                        percent: Some(p), ..
+                    } => {
+                        sum_pct += p.clamp(0.0, 100.0);
+                        has_known_pct = true;
+                    }
+                    DownloadStage::Downloading { percent: None, .. } => {}
+                    DownloadStage::PostProcessing => {
+                        sum_pct += 99.0;
+                        has_known_pct = true;
+                    }
+                }
+            }
+            let summary = if has_known_pct {
+                let avg_pct = (sum_pct / active.len() as f64).round() as u32;
+                format!("↓ {} ({avg_pct}%)", active.len())
+            } else {
+                format!("↓ {} active", active.len())
+            };
             let mut s = vec![
                 Span::styled(spin, Style::default().fg(Color::White)),
                 Span::styled(
-                    format!("↓ {} ({avg_pct}%)", active.len()),
+                    summary,
                     Style::default()
                         .fg(Color::White)
                         .add_modifier(Modifier::BOLD),
@@ -127,7 +153,11 @@ pub(super) fn build_download_pill_spans(app: &App, compact: bool) -> Vec<Span<'s
 
     if app.downloads_unseen_done && !app.downloads.is_empty() {
         let failed = app.downloads.iter().filter(|j| j.is_failed()).count();
-        let total = app.downloads.len();
+        let succeeded = app
+            .downloads
+            .iter()
+            .filter(|j| matches!(j.finished_msg, Some((ToastKind::Ok, _))))
+            .count();
         let mut s = if failed > 0 {
             vec![
                 Span::styled(
@@ -139,7 +169,7 @@ pub(super) fn build_download_pill_spans(app: &App, compact: bool) -> Vec<Span<'s
                     Style::default().fg(Color::White),
                 ),
             ]
-        } else {
+        } else if succeeded > 0 {
             vec![
                 Span::styled(
                     "✓ ",
@@ -147,8 +177,13 @@ pub(super) fn build_download_pill_spans(app: &App, compact: bool) -> Vec<Span<'s
                         .fg(Color::Green)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!("↓ {total} done"), Style::default().fg(Color::Gray)),
+                Span::styled(
+                    format!("↓ {succeeded} done"),
+                    Style::default().fg(Color::Gray),
+                ),
             ]
+        } else {
+            return Vec::new();
         };
         if !compact {
             s.push(Span::styled(

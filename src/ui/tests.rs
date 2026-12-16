@@ -31,6 +31,18 @@ fn make_test_app() -> App {
     App::new(*cfg, build_http_client(), Picker::halfblocks(), tx)
 }
 
+fn render_with_areas(app: &mut App, w: u16, h: u16) -> RenderAreas {
+    let backend = TestBackend::new(w, h);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut areas = RenderAreas::default();
+    terminal
+        .draw(|f| {
+            areas = render(f, app);
+        })
+        .unwrap();
+    areas
+}
+
 fn render_to_string(app: &mut App, w: u16, h: u16) -> String {
     let backend = TestBackend::new(w, h);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -155,6 +167,7 @@ fn test_render_all_screens_modals_and_responsive_breakpoints() {
         from_url_timestamp: false,
         options: vec![FormatOption::best_auto(), FormatOption::for_height(1080)],
         selected: 1,
+        scroll: 0,
         task: None,
     });
     let s3 = render_to_string(&mut app, 120, 32);
@@ -174,7 +187,8 @@ fn test_render_all_screens_modals_and_responsive_breakpoints() {
         },
         used_cookies: None,
         stage: DownloadStage::Downloading {
-            percent: 62.5,
+            percent: Some(62.5),
+            downloaded: Some("25.0MiB".into()),
             speed: "12.4MiB/s".into(),
             eta: "00:08".into(),
             phase: Some(DownloadStreamPhase::Video),
@@ -185,7 +199,10 @@ fn test_render_all_screens_modals_and_responsive_breakpoints() {
         cancel_tx: None,
         task: None,
     });
-    app.modal = Some(Modal::Download { selected: 0 });
+    app.modal = Some(Modal::Download {
+        selected: 0,
+        scroll: 0,
+    });
     let s4 = render_to_string(&mut app, 120, 32);
     assert!(s4.contains("Video"));
     assert!(s4.contains("62.5%"));
@@ -199,6 +216,7 @@ fn test_render_all_screens_modals_and_responsive_breakpoints() {
         action: crate::app::PendingCookieAction::Resolution {
             video: vid,
             purpose: ResolutionPurpose::Play,
+            resume_enabled: true,
         },
         reason: "This video is age-restricted and requires an age-verified YouTube account.".into(),
         error_note: None,
@@ -215,6 +233,7 @@ fn test_render_all_screens_modals_and_responsive_breakpoints() {
             },
         ],
         selected: 0,
+        scroll: 0,
         has_saved_pref: false,
     });
     let s5 = render_to_string(&mut app, 100, 28);
@@ -331,7 +350,8 @@ fn test_render_background_download_pill_and_multi_modal() {
         },
         used_cookies: None,
         stage: DownloadStage::Downloading {
-            percent: 64.0,
+            percent: Some(64.0),
+            downloaded: Some("8.0MiB".into()),
             speed: "5.2MiB/s".into(),
             eta: "00:09".into(),
             phase: Some(DownloadStreamPhase::Audio),
@@ -366,7 +386,7 @@ fn test_render_background_download_pill_and_multi_modal() {
     // Second download -> multi-job pill & multi-downloads modal
     app.downloads.push(DownloadJob {
         id: 1,
-        video: v1,
+        video: v1.clone(),
         kind: DownloadKind::Video {
             format: "best".into(),
             label: "1080p  · Full HD".into(),
@@ -383,7 +403,10 @@ fn test_render_background_download_pill_and_multi_modal() {
         cancel_tx: None,
         task: None,
     });
-    app.modal = Some(Modal::Download { selected: 0 });
+    app.modal = Some(Modal::Download {
+        selected: 0,
+        scroll: 0,
+    });
     let s_multi = render_to_string(&mut app, 100, 28);
     assert!(s_multi.contains("Downloads · 1 active · 1 done"));
     assert!(s_multi.contains("Lofi Beats Study Mix"));
@@ -397,12 +420,63 @@ fn test_render_background_download_pill_and_multi_modal() {
     assert!(s_quit.contains("1 active download will be cancelled"));
     assert!(s_quit.contains("Quit & cancel"));
 
-    // Unseen finished pill when no active downloads remain
+    // Unseen finished pill counts ONLY succeeded (ToastKind::Ok) jobs, not cancelled (Warn) jobs
     app.modal = None;
     app.downloads.remove(0);
+    app.downloads.push(DownloadJob {
+        id: 3,
+        video: v2.clone(),
+        kind: DownloadKind::Audio {
+            format: AudioDownloadFormat::Mp3,
+        },
+        used_cookies: None,
+        stage: DownloadStage::Starting,
+        cancelling: false,
+        finished_msg: Some((
+            ToastKind::Warn,
+            "Audio download cancelled. Partial files removed.".into(),
+        )),
+        last_error: None,
+        cancel_tx: None,
+        task: None,
+    });
     app.downloads_unseen_done = true;
     let s_done = render_to_string(&mut app, 120, 32);
     assert!(s_done.contains("↓ 1 done"));
+    assert!(!s_done.contains("↓ 2 done"));
+
+    // Unknown-total-size / livestream download renders live transferred bytes without fake 0.0%
+    app.downloads.clear();
+    app.downloads.push(DownloadJob {
+        id: 4,
+        video: v1,
+        kind: DownloadKind::Video {
+            format: "best".into(),
+            label: "720p".into(),
+            container: VideoDownloadFormat::Mkv,
+        },
+        used_cookies: None,
+        stage: DownloadStage::Downloading {
+            percent: None,
+            downloaded: Some("42.3MiB".into()),
+            speed: "5.2MiB/s".into(),
+            eta: "--:--".into(),
+            phase: Some(DownloadStreamPhase::Video),
+        },
+        cancelling: false,
+        finished_msg: None,
+        last_error: None,
+        cancel_tx: None,
+        task: None,
+    });
+    app.modal = Some(Modal::Download {
+        selected: 0,
+        scroll: 0,
+    });
+    let s_unknown = render_to_string(&mut app, 110, 28);
+    assert!(s_unknown.contains("↓ 42.3MiB"));
+    assert!(s_unknown.contains("5.2MiB/s"));
+    assert!(!s_unknown.contains("0.0%"));
 
     let _ = std::fs::remove_file(&app.config.watch_history_file);
 }
@@ -620,7 +694,10 @@ fn test_queued_download_and_retry_hint_render() {
     );
 
     // Single Downloads modal shows queued waiting status
-    app.modal = Some(Modal::Download { selected: 0 });
+    app.modal = Some(Modal::Download {
+        selected: 0,
+        scroll: 0,
+    });
     let modal_out = render_to_string(&mut app, 110, 26);
     assert!(
         modal_out.contains("Queued"),
@@ -695,7 +772,7 @@ fn test_actions_modal_and_streamlined_footers_render() {
     assert!(browse_80.contains("[?] Help"));
     assert!(browse_80.contains("[Esc] Search"));
 
-    // 3. Actions modal renders cleanly and populates clickable RenderAreas
+    // 3. Actions modal renders cleanly, populates clickable RenderAreas & [0] resume toggle row
     app.modal = Some(Modal::Actions {
         video: v,
         items: vec![
@@ -707,7 +784,9 @@ fn test_actions_modal_and_streamlined_footers_render() {
             VideoAction::OpenChannel,
         ],
         selected: 0,
+        scroll: 0,
         resume_secs: Some(90.0),
+        resume_enabled: true,
         from_url_timestamp: false,
     });
     let mut areas = RenderAreas::default();
@@ -721,16 +800,57 @@ fn test_actions_modal_and_streamlined_footers_render() {
     assert!(areas.actions_modal_area.width >= 36);
     assert_eq!(areas.actions_list_area.height, 6);
     assert_eq!(areas.actions_scroll_offset, 0);
+    assert_eq!(areas.modal_resume_area.height, 1);
 
     let actions_str = render_to_string(&mut app, 100, 28);
     assert!(actions_str.contains("Actions ❯"));
+    assert!(actions_str.contains("Resumes at 1:30"));
+    assert!(actions_str.contains("[0] From 0:00"));
     assert!(actions_str.contains("Resume Video (1:30)"));
-    assert!(actions_str.contains("Play Audio Only"));
+    assert!(actions_str.contains("Resume Audio (1:30)"));
     assert!(actions_str.contains("Download Video (MKV)"));
     assert!(actions_str.contains("Download Audio (MP3)"));
     assert!(actions_str.contains("Copy URL"));
     assert!(actions_str.contains("Open Channel · Fireship"));
     assert!(actions_str.contains("[Ctrl+G]"));
+
+    // Toggling resume off flips Actions labels cleanly to 0:00
+    if let Some(Modal::Actions { resume_enabled, .. }) = &mut app.modal {
+        *resume_enabled = false;
+    }
+    let actions_zero = render_to_string(&mut app, 100, 28);
+    assert!(actions_zero.contains("Starting from 0:00"));
+    assert!(actions_zero.contains("[0] Resume"));
+    assert!(actions_zero.contains("Play Video"));
+    assert!(actions_zero.contains("Play Audio Only"));
+
+    // Short terminal height activates stable modal scrolling + subtle overflow counter
+    if let Some(Modal::Actions { selected, .. }) = &mut app.modal {
+        *selected = 5;
+    }
+    let short_bottom = render_to_string(&mut app, 60, 11);
+    assert!(
+        short_bottom.contains("6/6"),
+        "overflowing Actions modal should render counter: {short_bottom}"
+    );
+    let scroll_at_5 = match app.modal {
+        Some(Modal::Actions { scroll, .. }) => scroll,
+        _ => 0,
+    };
+    assert!(scroll_at_5 > 0);
+    // Moving selection up by 1 while still inside viewport must NOT jump scroll backward
+    if let Some(Modal::Actions { selected, .. }) = &mut app.modal {
+        *selected = 4;
+    }
+    let _ = render_to_string(&mut app, 60, 11);
+    assert_eq!(
+        match app.modal {
+            Some(Modal::Actions { scroll, .. }) => scroll,
+            _ => 999,
+        },
+        scroll_at_5,
+        "moving up within visible modal viewport must preserve stable scroll offset"
+    );
 
     // Narrow & tiny terminals render Actions modal without clipping or panic
     let narrow_36 = render_to_string(&mut app, 40, 14);
@@ -739,6 +859,9 @@ fn test_actions_modal_and_streamlined_footers_render() {
         "minimum-width Actions modal must fit narrow footer cleanly: {narrow_36}"
     );
     let _tiny = render_to_string(&mut app, 24, 8);
+    // Tiny terminal height with Resume row (inner.height == 4, extra_h == 1) skips list hitbox cleanly
+    let tiny_areas = render_with_areas(&mut app, 50, 8);
+    assert_eq!(tiny_areas.actions_list_area.height, 0);
 
     // 4. Custom download formats reflect in Actions menu & Browse back-stack shows [Esc] Back
     app.modal = None;
@@ -782,10 +905,26 @@ fn test_actions_modal_and_streamlined_footers_render() {
             crate::models::FormatOption::best_auto(),
         ],
         selected: 0,
+        scroll: 0,
         task: None,
     });
     let loading_audio = render_to_string(&mut app, 100, 28);
     assert!(loading_audio.contains("[Enter] Audio only"));
+
+    // Tiny terminal height with Resume row on Resolution modal skips list hitbox cleanly
+    if let Some(Modal::Resolution {
+        loading,
+        resume_secs,
+        resume_enabled,
+        ..
+    }) = &mut app.modal
+    {
+        *loading = false;
+        *resume_secs = Some(90.0);
+        *resume_enabled = true;
+    }
+    let tiny_res_areas = render_with_areas(&mut app, 50, 8);
+    assert_eq!(tiny_res_areas.modal_list_area.height, 0);
 
     let _ = std::fs::remove_file(&app.config.history_file);
     let _ = std::fs::remove_file(&app.config.watch_history_file);

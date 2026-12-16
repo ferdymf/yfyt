@@ -484,7 +484,8 @@ pub(super) fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) 
     let Some(entry) = app.filtered.get(app.selected) else {
         return;
     };
-    let Some(video) = app.videos.get(entry.video_idx) else {
+    let video_idx = entry.video_idx;
+    let Some(video) = app.videos.get(video_idx) else {
         return;
     };
     let watch_status = app.watch_history.status(&video.id);
@@ -641,6 +642,17 @@ pub(super) fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) 
         frame.render_widget(Paragraph::new(status_line), chunks[6]);
     }
 
+    if show_url_footer {
+        let url_trunc = truncate_width(&video.url, inner.width as usize);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                url_trunc,
+                Style::default().fg(Color::DarkGray),
+            )),
+            chunks[9],
+        );
+    }
+
     // Thumbnail area: uses full clean inner space (Resize::Fit preserves exact 16:9 ratio!)
     let thumb_area = chunks[8];
     if thumb_area.width >= 4 && thumb_area.height >= 2 {
@@ -652,14 +664,22 @@ pub(super) fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) 
             width: target_w,
             height: target_h,
         };
-        app.preview_thumb_size = Size::new(fit_rect.width, fit_rect.height);
+        let pane_size = Size::new(area.width, area.height);
+        let fit_size = Size::new(fit_rect.width, fit_rect.height);
+        if pane_size != app.preview_pane_size {
+            let keep_id = app.videos[video_idx].id.clone();
+            app.on_preview_pane_resized(pane_size, fit_size, &keep_id);
+        } else {
+            app.preview_thumb_size = fit_size;
+        }
 
-        let is_loading = app.thumbs_in_flight.contains(&video.id);
+        let video_id = &app.videos[video_idx].id;
+        let is_loading = app.thumbs_in_flight.contains(video_id);
         let spinner =
             crate::app::SPINNER_FRAMES[app.spinner_tick % crate::app::SPINNER_FRAMES.len()];
 
         if app.modal.is_none() {
-            if let Some(proto) = app.thumb_protocols.get_mut(&video.id) {
+            if let Some(proto) = app.thumb_protocols.get_mut(video_id) {
                 let widget = StatefulImage::new().resize(Resize::Fit(None));
                 frame.render_stateful_widget(widget, fit_rect, proto);
             } else if is_loading {
@@ -678,16 +698,5 @@ pub(super) fn render_preview_pane(frame: &mut Frame, app: &mut App, area: Rect) 
                 );
             }
         }
-    }
-
-    if show_url_footer {
-        let url_trunc = truncate_width(&video.url, inner.width as usize);
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                url_trunc,
-                Style::default().fg(Color::DarkGray),
-            )),
-            chunks[9],
-        );
     }
 }

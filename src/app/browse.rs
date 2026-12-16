@@ -454,18 +454,38 @@ impl App {
                     return false;
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
+                    if rect_contains(areas.modal_resume_area, mouse.column, mouse.row) {
+                        if let Some(Modal::Actions {
+                            resume_secs: Some(_),
+                            resume_enabled,
+                            ..
+                        }) = &mut self.modal
+                        {
+                            *resume_enabled = !*resume_enabled;
+                            return true;
+                        }
+                        return false;
+                    }
                     if rect_contains(areas.actions_list_area, mouse.column, mouse.row) {
                         let rel = (mouse.row - areas.actions_list_area.y) as usize;
                         let idx = areas.actions_scroll_offset + rel;
-                        let chosen = if let Some(Modal::Actions { video, items, .. }) = &self.modal
+                        let chosen = if let Some(Modal::Actions {
+                            video,
+                            items,
+                            resume_enabled,
+                            ..
+                        }) = &self.modal
                         {
-                            items.get(idx).copied().map(|act| (video.clone(), act))
+                            items
+                                .get(idx)
+                                .copied()
+                                .map(|act| (video.clone(), act, *resume_enabled))
                         } else {
                             None
                         };
-                        if let Some((video, action)) = chosen {
+                        if let Some((video, action, resume_enabled)) = chosen {
                             self.modal = None;
-                            self.execute_video_action(video, action);
+                            self.execute_video_action(video, action, resume_enabled);
                             return true;
                         }
                         return false;
@@ -653,7 +673,7 @@ impl App {
             let len = self.downloads.len();
             match mouse.kind {
                 MouseEventKind::ScrollDown => {
-                    if let Some(Modal::Download { selected }) = &mut self.modal
+                    if let Some(Modal::Download { selected, .. }) = &mut self.modal
                         && *selected + 1 < len
                     {
                         *selected += 1;
@@ -662,7 +682,7 @@ impl App {
                     return false;
                 }
                 MouseEventKind::ScrollUp => {
-                    if let Some(Modal::Download { selected }) = &mut self.modal
+                    if let Some(Modal::Download { selected, .. }) = &mut self.modal
                         && *selected > 0
                     {
                         *selected -= 1;
@@ -675,7 +695,7 @@ impl App {
                         let rel = ((mouse.row - areas.modal_list_area.y) as usize) / 2;
                         let idx = areas.modal_scroll_offset + rel;
                         if idx < len
-                            && let Some(Modal::Download { selected }) = &mut self.modal
+                            && let Some(Modal::Download { selected, .. }) = &mut self.modal
                             && *selected != idx
                         {
                             *selected = idx;
@@ -887,12 +907,19 @@ impl App {
             video,
             items,
             selected: 0,
+            scroll: 0,
             resume_secs,
+            resume_enabled: resume_secs.is_some(),
             from_url_timestamp,
         });
     }
 
-    pub(super) fn execute_video_action(&mut self, video: Video, action: VideoAction) {
+    pub(super) fn execute_video_action(
+        &mut self,
+        video: Video,
+        action: VideoAction,
+        resume_enabled: bool,
+    ) {
         match action {
             VideoAction::Play => {
                 if let Some(h) = self.probe_task.take() {
@@ -900,7 +927,8 @@ impl App {
                 }
                 if let Some(opt) = self.config.default_quality.to_format_option() {
                     let cookie_source = self.cookie_for_video(&video.id);
-                    let (start_secs, from_url_timestamp) = self.resolve_start_secs(&video, true);
+                    let (resolved_secs, from_url_timestamp) = self.resolve_start_secs(&video, true);
+                    let start_secs = if resume_enabled { resolved_secs } else { None };
                     self.pending_playback = Some(PlaybackRequest {
                         video,
                         audio_only: false,
@@ -908,10 +936,17 @@ impl App {
                         format_label: Some(opt.label),
                         cookie_source,
                         start_secs,
-                        from_url_timestamp,
+                        from_url_timestamp: from_url_timestamp && resume_enabled,
                     });
                 } else {
                     self.open_resolution_modal(video, ResolutionPurpose::Play);
+                    if !resume_enabled
+                        && let Some(Modal::Resolution {
+                            resume_enabled: re, ..
+                        }) = &mut self.modal
+                    {
+                        *re = false;
+                    }
                 }
             }
             VideoAction::PlayAudio => {
@@ -919,7 +954,8 @@ impl App {
                     h.abort();
                 }
                 let cookie_source = self.cookie_for_video(&video.id);
-                let (start_secs, from_url_timestamp) = self.resolve_start_secs(&video, true);
+                let (resolved_secs, from_url_timestamp) = self.resolve_start_secs(&video, true);
+                let start_secs = if resume_enabled { resolved_secs } else { None };
                 self.pending_playback = Some(PlaybackRequest {
                     video,
                     audio_only: true,
@@ -927,11 +963,18 @@ impl App {
                     format_label: None,
                     cookie_source,
                     start_secs,
-                    from_url_timestamp,
+                    from_url_timestamp: from_url_timestamp && resume_enabled,
                 });
             }
             VideoAction::ChooseResolution => {
                 self.open_resolution_modal(video, ResolutionPurpose::Play);
+                if !resume_enabled
+                    && let Some(Modal::Resolution {
+                        resume_enabled: re, ..
+                    }) = &mut self.modal
+                {
+                    *re = false;
+                }
             }
             VideoAction::DownloadVideo => {
                 if self.config.mode == LaunchMode::Download
@@ -968,6 +1011,7 @@ impl App {
 
     pub(super) fn handle_browse_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         let non_text_mod = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
@@ -1111,6 +1155,20 @@ impl App {
                     self.thumbs_dirty = true;
                 }
             }
+            KeyCode::Backspace if alt || ctrl => {
+                if !self.filter_input.is_empty() {
+                    let keep_id = self.selected_video().map(|v| v.id.clone());
+                    let mut c = self.filter_input.chars().count();
+                    delete_prev_word(&mut self.filter_input, &mut c);
+                    let preserve = if self.filter_input.is_empty() {
+                        keep_id.as_deref()
+                    } else {
+                        None
+                    };
+                    self.rebuild_filtered(preserve);
+                    self.thumbs_dirty = true;
+                }
+            }
             KeyCode::Backspace => {
                 let keep_id = self.selected_video().map(|v| v.id.clone());
                 if self.filter_input.pop().is_some() {
@@ -1149,6 +1207,7 @@ impl App {
     pub(super) fn maybe_trigger_auto_load_more(&mut self) {
         if self.filter_input.is_empty()
             && !self.is_loading_more
+            && !self.auto_load_paused
             && self.continuation.is_some()
             && self.videos.len() < 150
             && self.selected + 3 >= self.filtered.len()
@@ -1308,6 +1367,7 @@ impl App {
                 from_url_timestamp,
                 options,
                 selected: 0,
+                scroll: 0,
                 task: None,
             });
             return;
@@ -1343,12 +1403,13 @@ impl App {
                 from_url_timestamp,
                 options: initial_options,
                 selected: 0,
+                scroll: 0,
                 task: Some(inflight.task),
             });
             return;
         }
 
-        self.open_resolution_modal_with_cookies(video, purpose, used_cookies, None);
+        self.open_resolution_modal_with_cookies(video, purpose, used_cookies, None, None);
     }
 
     pub(super) fn open_resolution_modal_with_cookies(
@@ -1357,6 +1418,7 @@ impl App {
         purpose: ResolutionPurpose,
         cookie_source: Option<CookieSource>,
         custom_loading_msg: Option<String>,
+        resume_enabled_override: Option<bool>,
     ) {
         self.abort_format_prewarm();
         self.format_req_id = self.format_req_id.wrapping_add(1);
@@ -1366,6 +1428,7 @@ impl App {
         } else {
             (None, false)
         };
+        let resume_enabled = resume_secs.is_some() && resume_enabled_override.unwrap_or(true);
         let vid = video.id.clone();
         let url = video.url.clone();
         let js_args = self.config.ytdlp_js_args.clone();
@@ -1402,10 +1465,11 @@ impl App {
             loading_msg,
             used_cookies: cookie_source,
             resume_secs,
-            resume_enabled: resume_secs.is_some(),
+            resume_enabled,
             from_url_timestamp,
             options: initial_options,
             selected: 0,
+            scroll: 0,
             task: Some(task),
         });
     }
@@ -1433,6 +1497,7 @@ impl App {
             if open_modal {
                 self.modal = Some(Modal::Download {
                     selected: existing_idx,
+                    scroll: 0,
                 });
             }
             self.set_toast(ToastKind::Info, "Already downloading this item.", 2);
@@ -1496,7 +1561,10 @@ impl App {
 
         if open_modal {
             self.downloads_unseen_done = false;
-            self.modal = Some(Modal::Download { selected: 0 });
+            self.modal = Some(Modal::Download {
+                selected: 0,
+                scroll: 0,
+            });
         }
     }
 

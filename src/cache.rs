@@ -12,7 +12,7 @@ use ratatui_image::protocol::StatefulProtocol;
 use ratatui_image::{Resize, ResizeEncodeRender};
 
 use crate::config::{CACHE_MAX_BYTES, CACHE_TARGET_BYTES};
-use crate::models::is_safe_cache_id;
+use crate::models::{is_safe_cache_id, is_valid_video_id};
 
 /// Maximum thumbnail response size (10 MiB) to prevent unbounded RAM usage on malformed responses.
 const MAX_THUMB_BYTES: usize = 10 * 1024 * 1024;
@@ -222,8 +222,92 @@ fn write_cached_thumb_bytes(cache_dir: &Path, target_path: &Path, raw: &[u8]) {
     }
 }
 
+pub(crate) fn fallback_thumb_url(video_id: &str, primary_url: &str) -> Option<String> {
+    if !is_valid_video_id(video_id) {
+        return None;
+    }
+    let fallback = format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg");
+    if primary_url == fallback {
+        return None;
+    }
+    Some(fallback)
+}
+
+async fn fetch_thumb_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    gen_counter: &AtomicU64,
+    generation: u64,
+) -> Option<Vec<u8>> {
+    if !url.starts_with("https://") {
+        return None;
+    }
+    let mut resp = client
+        .get(url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len == 0 || len > MAX_THUMB_BYTES as u64)
+    {
+        return None;
+    }
+    let cap = resp
+        .content_length()
+        .map_or(32 * 1024, |l| (l as usize).min(MAX_THUMB_BYTES));
+    let mut raw = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if raw.len().saturating_add(chunk.len()) > MAX_THUMB_BYTES {
+            return None;
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    if raw.is_empty() || gen_counter.load(Ordering::Acquire) != generation {
+        return None;
+    }
+    Some(raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_and_encode_url(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    video_id: &str,
+    url: &str,
+    picker: &Arc<Picker>,
+    target_size: Size,
+    gen_counter: &Arc<AtomicU64>,
+    generation: u64,
+) -> Option<(Option<Arc<DynamicImage>>, StatefulProtocol)> {
+    let raw = fetch_thumb_bytes(client, url, gen_counter, generation).await?;
+    let target_path = thumb_cache_path(cache_dir, video_id, url);
+    let cache_dir = cache_dir.to_path_buf();
+    let picker = picker.clone();
+    let gen_counter = gen_counter.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let img = decode_and_downscale_thumbnail(&raw)?;
+        if let Some(path) = target_path {
+            tokio::task::spawn_blocking(move || write_cached_thumb_bytes(&cache_dir, &path, &raw));
+        }
+        if gen_counter.load(Ordering::Acquire) != generation {
+            return None;
+        }
+        Some(encode_thumbnail_protocol(&picker, img, target_size))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Fetch thumbnail (disk cache hit -> single-hop decode+encode; cache miss -> HTTP/2 download ->
-/// single-hop decode+encode with parallel background disk cache write).
+/// single-hop decode+encode with parallel background disk cache write and automatic fallback to
+/// `hqdefault.jpg` if a signed InnerTube `?sqp=` URL expired).
 #[allow(clippy::too_many_arguments)]
 pub async fn load_or_fetch_and_encode_thumbnail(
     client: reqwest::Client,
@@ -271,51 +355,41 @@ pub async fn load_or_fetch_and_encode_thumbnail(
     }
 
     // 2. Download over pooled HTTP/2 client with strict 10 MiB body cap
-    let mut resp = client
-        .get(&thumb_url)
-        .timeout(Duration::from_secs(4))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    if resp
-        .content_length()
-        .is_some_and(|len| len == 0 || len > MAX_THUMB_BYTES as u64)
-    {
-        return None;
-    }
-    let cap = resp
-        .content_length()
-        .map_or(32 * 1024, |l| (l as usize).min(MAX_THUMB_BYTES));
-    let mut raw = Vec::with_capacity(cap);
-    while let Some(chunk) = resp.chunk().await.ok()? {
-        if raw.len().saturating_add(chunk.len()) > MAX_THUMB_BYTES {
-            return None;
-        }
-        raw.extend_from_slice(&chunk);
-    }
-    if raw.is_empty() || gen_counter.load(Ordering::Acquire) != generation {
-        return None;
-    }
-
-    // 3. Decode + encode in a single blocking hop; persist validated bytes to disk in parallel
-    let target_path = thumb_cache_path(&cache_dir, &video_id, &thumb_url);
-
-    tokio::task::spawn_blocking(move || {
-        let img = decode_and_downscale_thumbnail(&raw)?;
-        if let Some(path) = target_path {
-            tokio::task::spawn_blocking(move || write_cached_thumb_bytes(&cache_dir, &path, &raw));
-        }
-        if gen_counter.load(Ordering::Acquire) != generation {
-            return None;
-        }
-        Some(encode_thumbnail_protocol(&picker, img, target_size))
-    })
+    if let Some(encoded) = download_and_encode_url(
+        &client,
+        &cache_dir,
+        &video_id,
+        &thumb_url,
+        &picker,
+        target_size,
+        &gen_counter,
+        generation,
+    )
     .await
-    .ok()
-    .flatten()
+    {
+        return Some(encoded);
+    }
+
+    if gen_counter.load(Ordering::Acquire) != generation {
+        return None;
+    }
+
+    // 3. Fallback to unsigned `hqdefault.jpg` when a persisted `?sqp=` URL expired (e.g. Watch History)
+    if let Some(fallback_url) = fallback_thumb_url(&video_id, &thumb_url) {
+        return download_and_encode_url(
+            &client,
+            &cache_dir,
+            &video_id,
+            &fallback_url,
+            &picker,
+            target_size,
+            &gen_counter,
+            generation,
+        )
+        .await;
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -427,5 +501,28 @@ mod tests {
         let kept = downscale_thumbnail(small);
         assert_eq!(kept.width(), 480);
         assert_eq!(kept.height(), 360);
+    }
+
+    #[test]
+    fn test_fallback_thumb_url_handles_expired_signed_urls() {
+        assert_eq!(
+            fallback_thumb_url(
+                "5C_HPTJg5ek",
+                "https://i.ytimg.com/vi/5C_HPTJg5ek/hq720.jpg?sqp=-oaymwEc"
+            )
+            .as_deref(),
+            Some("https://i.ytimg.com/vi/5C_HPTJg5ek/hqdefault.jpg")
+        );
+        assert_eq!(
+            fallback_thumb_url(
+                "5C_HPTJg5ek",
+                "https://i.ytimg.com/vi/5C_HPTJg5ek/hqdefault.jpg"
+            ),
+            None
+        );
+        assert_eq!(
+            fallback_thumb_url("../evil", "https://i.ytimg.com/vi/x/hq720.jpg"),
+            None
+        );
     }
 }

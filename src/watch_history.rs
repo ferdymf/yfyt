@@ -161,61 +161,88 @@ pub struct WatchHistory {
 }
 
 impl WatchHistory {
+    #[cfg(test)]
     pub fn load(path: PathBuf) -> Self {
-        let entries = fs::read_to_string(&path).map_or_else(
-            |_| Vec::new(),
-            |content| match serde_json::from_str::<Vec<WatchEntry>>(&content) {
-                Ok(raw) => {
-                    let mut seen = HashSet::new();
-                    let mut out = Vec::new();
-                    for mut entry in raw {
-                        entry.id = sanitize_text(&entry.id);
-                        entry.title = sanitize_text(&entry.title);
-                        entry.channel = sanitize_text(&entry.channel);
-                        entry.channel_url = entry
-                            .channel_url
-                            .map(|u| sanitize_text(&u))
-                            .and_then(|u| normalize_channel_url(&u));
-                        entry.duration = sanitize_text(&entry.duration);
-                        entry.views_display = sanitize_text(&entry.views_display);
-                        entry.age_display = sanitize_text(&entry.age_display);
-                        entry.url = sanitize_text(&entry.url);
-                        entry.thumb_url = entry.thumb_url.map(|u| sanitize_text(&u)).filter(|u| {
-                            u.starts_with("https://") && !u.chars().any(char::is_whitespace)
-                        });
-                        let valid_http_url = (entry.url.starts_with("https://")
-                            || entry.url.starts_with("http://"))
-                            && !entry.url.chars().any(char::is_whitespace);
-                        if entry.id.is_empty() || entry.title.is_empty() || !valid_http_url {
-                            continue;
-                        }
-                        if !entry.position_secs.is_finite() || entry.position_secs < 0.0 {
-                            entry.position_secs = 0.0;
-                        }
-                        if entry
-                            .duration_secs
-                            .is_some_and(|d| !d.is_finite() || d <= 0.0)
-                        {
-                            entry.duration_secs = None;
-                        }
-                        if seen.insert(entry.id.clone()) {
-                            out.push(entry);
-                            if out.len() >= WATCH_HISTORY_MAX {
-                                break;
+        Self::load_with_warning(path).0
+    }
+
+    pub fn load_with_warning(path: PathBuf) -> (Self, Option<String>) {
+        let mut warning: Option<String> = None;
+        let entries = match fs::read(&path) {
+            Ok(raw_bytes) if !raw_bytes.iter().all(u8::is_ascii_whitespace) => {
+                match serde_json::from_slice::<Vec<WatchEntry>>(&raw_bytes) {
+                    Ok(raw) => {
+                        let mut seen = HashSet::new();
+                        let mut out = Vec::new();
+                        for mut entry in raw {
+                            entry.id = sanitize_text(&entry.id);
+                            entry.title = sanitize_text(&entry.title);
+                            entry.channel = sanitize_text(&entry.channel);
+                            entry.channel_url = entry
+                                .channel_url
+                                .map(|u| sanitize_text(&u))
+                                .and_then(|u| normalize_channel_url(&u));
+                            entry.duration = sanitize_text(&entry.duration);
+                            entry.views_display = sanitize_text(&entry.views_display);
+                            entry.age_display = sanitize_text(&entry.age_display);
+                            entry.url = sanitize_text(&entry.url);
+                            entry.thumb_url =
+                                entry.thumb_url.map(|u| sanitize_text(&u)).filter(|u| {
+                                    u.starts_with("https://") && !u.chars().any(char::is_whitespace)
+                                });
+                            let valid_http_url = (entry.url.starts_with("https://")
+                                || entry.url.starts_with("http://"))
+                                && !entry.url.chars().any(char::is_whitespace);
+                            if entry.id.is_empty() || entry.title.is_empty() || !valid_http_url {
+                                continue;
+                            }
+                            if !entry.position_secs.is_finite() || entry.position_secs < 0.0 {
+                                entry.position_secs = 0.0;
+                            }
+                            if entry
+                                .duration_secs
+                                .is_some_and(|d| !d.is_finite() || d <= 0.0)
+                            {
+                                entry.duration_secs = None;
+                            }
+                            if seen.insert(entry.id.clone()) {
+                                out.push(entry);
+                                if out.len() >= WATCH_HISTORY_MAX {
+                                    break;
+                                }
                             }
                         }
+                        out
                     }
-                    out
+                    Err(_) => {
+                        let mut bak_os = path.as_os_str().to_os_string();
+                        bak_os.push(".bak");
+                        let bak_path = PathBuf::from(bak_os);
+                        let bak_name = bak_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("watch_history.json.bak");
+                        if write_private_atomic_fast(&bak_path, &raw_bytes).is_ok() {
+                            warning =
+                                Some(format!("Corrupt watch history backed up to {bak_name}"));
+                        } else {
+                            warning = Some("Corrupt watch history could not be parsed".to_string());
+                        }
+                        Vec::new()
+                    }
                 }
-                Err(_) => Vec::new(),
-            },
-        );
+            }
+            _ => Vec::new(),
+        };
         let index = Self::build_index(&entries);
-        Self {
-            path,
-            entries,
-            index,
-        }
+        (
+            Self {
+                path,
+                entries,
+                index,
+            },
+            warning,
+        )
     }
 
     fn build_index(entries: &[WatchEntry]) -> HashMap<String, usize> {
@@ -542,12 +569,38 @@ mod tests {
         assert_eq!(wh.clear(), 2);
         assert!(wh.is_empty());
 
-        // 8. Corrupt JSON never panics
+        // 8. Corrupt JSON backs up the original file to .bak and surfaces a startup warning
         fs::write(&tmp, "{not valid json").unwrap();
-        let corrupt = WatchHistory::load(tmp.clone());
+        let (corrupt, warn) = WatchHistory::load_with_warning(tmp.clone());
         assert!(corrupt.is_empty());
+        assert!(
+            warn.as_deref().is_some_and(|w| w.contains(".bak")),
+            "expected backup warning, got {warn:?}"
+        );
+        let mut bak_os = tmp.as_os_str().to_os_string();
+        bak_os.push(".bak");
+        let bak_path = PathBuf::from(bak_os);
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), "{not valid json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 9. Corrupt binary/non-UTF-8 file also backs up raw bytes to .bak and surfaces warning
+        let binary_garbage = [0xffu8, 0xfe, 0x00, 0x80];
+        fs::write(&tmp, binary_garbage).unwrap();
+        let (bin_corrupt, bin_warn) = WatchHistory::load_with_warning(tmp.clone());
+        assert!(bin_corrupt.is_empty());
+        assert!(
+            bin_warn.as_deref().is_some_and(|w| w.contains(".bak")),
+            "expected backup warning for non-UTF-8 file, got {bin_warn:?}"
+        );
+        assert_eq!(fs::read(&bak_path).unwrap(), binary_garbage);
 
         let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&bak_path);
     }
 
     #[test]

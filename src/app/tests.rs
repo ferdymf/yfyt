@@ -239,6 +239,7 @@ fn test_cookie_consent_modal_flow_session_save_forget_and_no_loop() {
         from_url_timestamp: false,
         options: vec![FormatOption::best_auto()],
         selected: 0,
+        scroll: 0,
         task: None,
     });
     app.handle_message(AppMessage::FormatsLoaded {
@@ -280,6 +281,7 @@ fn test_cookie_consent_modal_flow_session_save_forget_and_no_loop() {
             },
         ],
         selected: 0,
+        scroll: 0,
         has_saved_pref: false,
     });
 
@@ -331,6 +333,7 @@ fn test_cookie_consent_modal_flow_session_save_forget_and_no_loop() {
             },
         ],
         selected: 1,
+        scroll: 0,
         has_saved_pref: false,
     });
     app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
@@ -357,6 +360,7 @@ fn test_cookie_consent_modal_flow_session_save_forget_and_no_loop() {
         from_url_timestamp: false,
         options: vec![FormatOption::best_auto()],
         selected: 0,
+        scroll: 0,
         task: None,
     });
     app.handle_message(AppMessage::FormatsLoaded {
@@ -398,6 +402,7 @@ fn test_cookie_consent_modal_flow_session_save_forget_and_no_loop() {
         from_url_timestamp: false,
         options: vec![FormatOption::best_auto()],
         selected: 0,
+        scroll: 0,
         task: None,
     });
     app.handle_message(AppMessage::FormatsLoaded {
@@ -610,6 +615,7 @@ fn test_watch_history_resume_direct_url_playlist_and_help_modal() {
     app.continuation = Some(Continuation::Search {
         query: "rust".into(),
         token: "TOK_KEEP".into(),
+        anchor_ts: 1_750_000_000,
     });
     app.screen = Screen::Browse;
     app.rebuild_filtered(None);
@@ -680,6 +686,7 @@ fn test_bugfix_regressions_races_cookies_paste_audio_and_modals() {
         continuation: Some(Continuation::Search {
             query: "stale".into(),
             token: "TOK".into(),
+            anchor_ts: 1_750_000_000,
         }),
         is_first_page: false,
         more_auto_pages: false,
@@ -951,7 +958,10 @@ fn test_background_downloads_progress_pill_multi_queue_and_quit_guard() {
     app.screen = Screen::Browse;
     app.videos = vec![v1, v2];
     app.rebuild_filtered(None);
-    app.modal = Some(Modal::Download { selected: 0 });
+    app.modal = Some(Modal::Download {
+        selected: 0,
+        scroll: 0,
+    });
 
     // 1. Esc hides active downloads to background instead of cancelling them
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -967,7 +977,8 @@ fn test_background_downloads_progress_pill_multi_queue_and_quit_guard() {
     app.handle_message(AppMessage::Download {
         download_id: 9,
         event: DownloadEvent::Progress(DownloadStage::Downloading {
-            percent: 45.0,
+            percent: Some(45.0),
+            downloaded: Some("10.0MiB".into()),
             speed: "8.0MiB/s".into(),
             eta: "00:15".into(),
             phase: None,
@@ -1000,7 +1011,10 @@ fn test_background_downloads_progress_pill_multi_queue_and_quit_guard() {
         modifiers: KeyModifiers::NONE,
     };
     assert!(app.handle_mouse(click, &areas));
-    assert!(matches!(app.modal, Some(Modal::Download { selected: 0 })));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Download { selected: 0, .. })
+    ));
     assert!(!app.downloads_unseen_done);
 
     // 4. 'C' clears finished downloads while keeping the active job running
@@ -1033,7 +1047,10 @@ fn test_background_downloads_progress_pill_multi_queue_and_quit_guard() {
 
     // 'T' jumps from ConfirmQuitDownloads straight to Downloads manager
     app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
-    assert!(matches!(app.modal, Some(Modal::Download { selected: 0 })));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Download { selected: 0, .. })
+    ));
 
     // 'X' cancels the active download cleanly
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
@@ -1502,11 +1519,17 @@ async fn test_download_modal_retry_and_ctrl_g_channel_cancel() {
         cancel_tx: None,
         task: None,
     });
-    app.modal = Some(Modal::Download { selected: 0 });
+    app.modal = Some(Modal::Download {
+        selected: 0,
+        scroll: 0,
+    });
     app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
     assert!(!app.has_active_downloads(), "completed job must not retry");
 
-    app.modal = Some(Modal::Download { selected: 1 });
+    app.modal = Some(Modal::Download {
+        selected: 1,
+        scroll: 0,
+    });
     app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
     assert_eq!(app.active_download_count(), 1);
     assert!(matches!(app.downloads[0].stage, DownloadStage::Queued));
@@ -1699,7 +1722,10 @@ async fn test_enter_actions_menu_keyboard_mouse_and_modes() {
 
     // 6d. DirectVideoLoaded must not overwrite an active modal (e.g. Downloads modal)
     app.search_id = 42;
-    app.modal = Some(Modal::Download { selected: 0 });
+    app.modal = Some(Modal::Download {
+        selected: 0,
+        scroll: 0,
+    });
     app.handle_message(AppMessage::DirectVideoLoaded {
         search_id: 42,
         video: Box::new(v1.clone()),
@@ -1958,7 +1984,8 @@ async fn test_cached_watch_badges_bg_progress_redraw_mpv_signal_and_protocol_evi
     assert!(app.handle_message(AppMessage::Download {
         download_id: 42,
         event: DownloadEvent::Progress(DownloadStage::Downloading {
-            percent: 10.0,
+            percent: Some(10.0),
+            downloaded: Some("1.0MiB".into()),
             speed: "2MiB/s".into(),
             eta: "00:30".into(),
             phase: None,
@@ -1967,17 +1994,22 @@ async fn test_cached_watch_badges_bg_progress_redraw_mpv_signal_and_protocol_evi
     assert!(!app.handle_message(AppMessage::Download {
         download_id: 42,
         event: DownloadEvent::Progress(DownloadStage::Downloading {
-            percent: 15.0,
+            percent: Some(15.0),
+            downloaded: Some("1.5MiB".into()),
             speed: "3MiB/s".into(),
             eta: "00:25".into(),
             phase: None,
         }),
     }));
-    app.modal = Some(Modal::Download { selected: 0 });
+    app.modal = Some(Modal::Download {
+        selected: 0,
+        scroll: 0,
+    });
     assert!(app.handle_message(AppMessage::Download {
         download_id: 42,
         event: DownloadEvent::Progress(DownloadStage::Downloading {
-            percent: 20.0,
+            percent: Some(20.0),
+            downloaded: Some("2.0MiB".into()),
             speed: "4MiB/s".into(),
             eta: "00:20".into(),
             phase: None,
@@ -1998,9 +2030,19 @@ async fn test_cached_watch_badges_bg_progress_redraw_mpv_signal_and_protocol_evi
     app.evict_distant_thumbs();
     assert!(app.thumb_protocols.len() <= 36);
 
-    // 5. `reset_protocols_after_mpv` invalidates protocols & generation without premature prefetch
+    // 5. `reset_protocols_after_mpv`: Halfblocks preserves encoded protocols; Kitty clears & bumps generation
+    let preserved_count = app.thumb_protocols.len();
+    assert!(preserved_count > 0);
     app.thumbs_in_flight.insert("vid00000000".into());
     let before_gen = app.current_thumb_generation();
+    app.reset_protocols_after_mpv();
+    assert_eq!(app.current_thumb_generation(), before_gen);
+    assert_eq!(app.thumb_protocols.len(), preserved_count);
+    assert!(app.thumbs_dirty);
+
+    let mut kitty_picker = Picker::halfblocks();
+    kitty_picker.set_protocol_type(ProtocolType::Kitty);
+    app.picker = Arc::new(kitty_picker);
     app.reset_protocols_after_mpv();
     assert_ne!(app.current_thumb_generation(), before_gen);
     assert!(app.thumb_protocols.is_empty());
@@ -2135,6 +2177,7 @@ async fn test_browse_back_stack_modal_mouse_clicks_and_deferred_osc52() {
         from_url_timestamp: false,
         options: vec![FormatOption::best_auto(), FormatOption::for_height(1080)],
         selected: 0,
+        scroll: 0,
         task: None,
     });
     assert!(app.handle_mouse(
@@ -2188,6 +2231,7 @@ async fn test_browse_back_stack_modal_mouse_clicks_and_deferred_osc52() {
             },
         ],
         selected: 0,
+        scroll: 0,
         has_saved_pref: false,
     });
     let click_row1 = MouseEvent {
@@ -2244,7 +2288,10 @@ async fn test_browse_back_stack_modal_mouse_clicks_and_deferred_osc52() {
         modal_scroll_offset: 0,
         ..Default::default()
     };
-    app.modal = Some(Modal::Download { selected: 0 });
+    app.modal = Some(Modal::Download {
+        selected: 0,
+        scroll: 0,
+    });
     assert!(app.handle_mouse(
         MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -2254,7 +2301,10 @@ async fn test_browse_back_stack_modal_mouse_clicks_and_deferred_osc52() {
         },
         &dl_areas
     ));
-    assert!(matches!(app.modal, Some(Modal::Download { selected: 1 })));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Download { selected: 1, .. })
+    ));
     assert!(app.handle_mouse(
         MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -2371,4 +2421,450 @@ async fn test_browse_back_stack_modal_mouse_clicks_and_deferred_osc52() {
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&wh_path);
     let _ = std::fs::remove_file(&pref_path);
+}
+
+#[tokio::test]
+async fn test_v081_stability_performance_and_ergonomics() {
+    let (mut app, tmp) = make_app_with_history(&["rust programming guide"]);
+    let wh_path = app.config.watch_history_file.clone();
+    let pref_path = app.config.cookie_pref_file.clone();
+
+    let v1 = Video {
+        id: "11111111111".into(),
+        title: "Rust Async Guide".into(),
+        channel: "Fireship".into(),
+        channel_url: Some("https://www.youtube.com/@Fireship/videos".into()),
+        duration: "10:00".into(),
+        is_live: false,
+        view_count: Some(50_000),
+        views_display: "50.0K".into(),
+        age_display: "2 days ago".into(),
+        upload_ts: Some(1_750_000_000 - 2 * 86_400),
+        thumb_url: None,
+        url: "https://www.youtube.com/watch?v=11111111111".into(),
+        relevance_rank: 0,
+    };
+    let v2 = Video {
+        id: "22222222222".into(),
+        title: "Rust Lifetimes Explained".into(),
+        channel: "Jon Gjengset".into(),
+        channel_url: Some("https://www.youtube.com/@jonhoo/videos".into()),
+        duration: "30:00".into(),
+        is_live: false,
+        view_count: Some(80_000),
+        views_display: "80.0K".into(),
+        age_display: "2 days ago".into(),
+        upload_ts: Some(1_750_000_000 - 2 * 86_400),
+        thumb_url: None,
+        url: "https://www.youtube.com/watch?v=22222222222".into(),
+        relevance_rank: 1,
+    };
+    let ch_v = Video {
+        id: "33333333333".into(),
+        title: "Channel Upload".into(),
+        channel: "Fireship".into(),
+        channel_url: Some("https://www.youtube.com/@Fireship/videos".into()),
+        duration: "5:00".into(),
+        is_live: false,
+        view_count: Some(10_000),
+        views_display: "10.0K".into(),
+        age_display: "1 day ago".into(),
+        upload_ts: Some(1_750_000_000 - 86_400),
+        thumb_url: None,
+        url: "https://www.youtube.com/watch?v=33333333333".into(),
+        relevance_rank: 0,
+    };
+
+    // 1. Word navigation (Ctrl+Left/Right, Alt+B/F) & Alt+Backspace in Search input
+    app.screen = Screen::Search;
+    app.search_input = "rust async  tokio".into();
+    app.search_cursor = app.search_input.chars().count();
+    app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+    assert_eq!(app.search_cursor, 12); // start of "tokio"
+    app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+    assert_eq!(app.search_cursor, 5); // start of "async"
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+    assert_eq!(app.search_cursor, 10); // end of "async"
+    app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT));
+    assert_eq!(app.search_cursor, 17); // end of "tokio"
+    app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
+    assert_eq!(app.search_input, "rust async  ");
+    assert_eq!(app.search_cursor, 12);
+
+    // 2. Alt+Backspace deletes previous word in Browse live filter
+    app.screen = Screen::Browse;
+    app.browse_source = BrowseSource::Search("rust".into());
+    app.videos = vec![v1.clone(), v2.clone()];
+    app.rebuild_filtered(None);
+    app.filter_input = "rust async".into();
+    app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
+    assert_eq!(app.filter_input, "rust ");
+
+    // 3. Actions Menu [0] toggle disables resume for PlayAudio, fixed-quality Play, and Resolution drill-down
+    app.filter_input.clear();
+    app.rebuild_filtered(None);
+    app.watch_history
+        .record_playback(&v1, Some(90.0), Some(600.0), false);
+    app.open_actions_modal();
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Actions {
+            resume_secs: Some(_),
+            resume_enabled: true,
+            ..
+        })
+    ));
+    // Press '0' -> disables resume; press Down + Enter (PlayAudio) -> starts from 0:00 (None)
+    app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Actions {
+            resume_enabled: false,
+            ..
+        })
+    ));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let pb_audio = app.pending_playback.take().expect("PlayAudio from 0:00");
+    assert!(pb_audio.audio_only);
+    assert_eq!(pb_audio.start_secs, None);
+
+    // Toggling '0' in Actions and choosing Play (with DefaultQuality::Ask) preserves resume_enabled=false in Resolution
+    app.format_cache.insert(
+        v1.id.clone(),
+        vec![FormatOption::best_auto(), FormatOption::for_height(1080)],
+    );
+    app.open_actions_modal();
+    app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Resolution {
+            resume_secs: Some(_),
+            resume_enabled: false,
+            ..
+        })
+    ));
+
+    // Preserves resume_enabled=false across FormatFetchResult::AuthRequired -> CookieConsent -> Resolution retry
+    let auth_req_id = match app.modal {
+        Some(Modal::Resolution { req_id, .. }) => req_id,
+        _ => panic!("expected Resolution modal"),
+    };
+    app.handle_message(AppMessage::FormatsLoaded {
+        req_id: auth_req_id,
+        video_id: v1.id.clone(),
+        result: FormatFetchResult::AuthRequired {
+            reason: "Age-restricted".into(),
+        },
+        tried_cookies: None,
+    });
+    let consent_action = match &app.modal {
+        Some(Modal::CookieConsent {
+            action:
+                act @ PendingCookieAction::Resolution {
+                    resume_enabled: false,
+                    ..
+                },
+            ..
+        }) => act.clone(),
+        other => {
+            panic!("expected CookieConsent carrying resume_enabled=false, got {other:?}")
+        }
+    };
+    app.modal = None;
+    app.apply_cookie_approval(
+        consent_action,
+        CookieSource::Browser {
+            spec: "firefox".into(),
+            label: "Firefox".into(),
+        },
+        false,
+    );
+    assert!(
+        matches!(
+            app.modal,
+            Some(Modal::Resolution {
+                resume_secs: Some(_),
+                resume_enabled: false,
+                ..
+            })
+        ),
+        "reopened Resolution modal after CookieConsent must preserve resume_enabled=false"
+    );
+    if let Some(Modal::Resolution { task, .. }) = &mut app.modal
+        && let Some(h) = task.take()
+    {
+        h.abort();
+    }
+    // Also preserves resume_enabled=false on smart-cookie auto-retry in FormatsLoaded
+    let smart_req_id = match app.modal {
+        Some(Modal::Resolution { req_id, .. }) => req_id,
+        _ => panic!("expected Resolution modal"),
+    };
+    app.handle_message(AppMessage::FormatsLoaded {
+        req_id: smart_req_id,
+        video_id: v1.id.clone(),
+        result: FormatFetchResult::AuthRequired {
+            reason: "Age-restricted".into(),
+        },
+        tried_cookies: None,
+    });
+    assert!(
+        matches!(
+            app.modal,
+            Some(Modal::Resolution {
+                resume_secs: Some(_),
+                resume_enabled: false,
+                used_cookies: Some(_),
+                ..
+            })
+        ),
+        "smart-cookie auto-retry must preserve resume_enabled=false"
+    );
+    if let Some(Modal::Resolution { task, .. }) = &mut app.modal
+        && let Some(h) = task.take()
+    {
+        h.abort();
+    }
+    app.modal = None;
+    app.session_cookie_source = None;
+    app.auth_required_videos.clear();
+
+    // 4. Instant CookieConsent on 'R' retry of auth-failed download — cancelling Esc preserves the failed job,
+    //    and confirming a browser replaces it cleanly without duplicates.
+    let _dl_permits = app
+        .download_sem
+        .clone()
+        .acquire_many_owned(app.download_sem.available_permits() as u32)
+        .await
+        .unwrap();
+    app.downloads.push(DownloadJob {
+        id: 77,
+        video: v1.clone(),
+        kind: DownloadKind::Audio {
+            format: crate::config::AudioDownloadFormat::Mp3,
+        },
+        used_cookies: None,
+        stage: DownloadStage::Starting,
+        cancelling: false,
+        finished_msg: Some((
+            ToastKind::Err,
+            "Requires browser cookies — press R to select browser & retry.".into(),
+        )),
+        last_error: Some("ERROR: Sign in to confirm your age".into()),
+        cancel_tx: None,
+        task: None,
+    });
+    app.modal = Some(Modal::Download {
+        selected: 0,
+        scroll: 0,
+    });
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(
+        matches!(
+            app.modal,
+            Some(Modal::CookieConsent {
+                action: PendingCookieAction::Download {
+                    replace_job_id: Some(77),
+                    ..
+                },
+                ..
+            })
+        ),
+        "retrying auth-failed download without cookies must open CookieConsent immediately"
+    );
+    // Pressing Esc in CookieConsent must NOT lose the failed download job
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.modal.is_none());
+    assert_eq!(app.downloads.len(), 1);
+    assert_eq!(app.downloads[0].id, 77);
+
+    // Re-open Download modal, press 'R', and confirm cookie -> replaces job 77 cleanly
+    app.modal = Some(Modal::Download {
+        selected: 0,
+        scroll: 0,
+    });
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    let dl_action = match &app.modal {
+        Some(Modal::CookieConsent { action, .. }) => action.clone(),
+        other => panic!("expected CookieConsent, got {other:?}"),
+    };
+    app.modal = None;
+    app.apply_cookie_approval(
+        dl_action,
+        CookieSource::Browser {
+            spec: "firefox".into(),
+            label: "Firefox".into(),
+        },
+        false,
+    );
+    assert_eq!(app.downloads.len(), 1);
+    assert_ne!(app.downloads[0].id, 77);
+    assert!(app.downloads[0].is_active());
+    app.cancel_active_tasks().await;
+    app.downloads.clear();
+    app.modal = None;
+    app.session_cookie_source = None;
+    app.auth_required_videos.clear();
+
+    // Foreground auth failure on DownloadEvent::Finished keeps job retryable if user cancels CookieConsent
+    app.downloads.push(DownloadJob {
+        id: 88,
+        video: v1.clone(),
+        kind: DownloadKind::Audio {
+            format: crate::config::AudioDownloadFormat::Mp3,
+        },
+        used_cookies: None,
+        stage: DownloadStage::Starting,
+        cancelling: false,
+        finished_msg: None,
+        last_error: Some("ERROR: Sign in to confirm your age".into()),
+        cancel_tx: None,
+        task: None,
+    });
+    app.modal = Some(Modal::Download {
+        selected: 0,
+        scroll: 0,
+    });
+    app.handle_message(AppMessage::Download {
+        download_id: 88,
+        event: crate::youtube::DownloadEvent::Finished {
+            exit_code: 1,
+            saved_name: None,
+        },
+    });
+    assert!(matches!(app.modal, Some(Modal::CookieConsent { .. })));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.downloads.len(), 1);
+    assert!(app.downloads[0].is_failed());
+    assert!(app.downloads[0].is_retryable());
+    assert!(!app.has_active_downloads());
+    app.downloads.clear();
+    app.downloads_unseen_done = false;
+    drop(_dl_permits);
+
+    // 5. Auto-pagination pauses after transient network error and resumes on manual Ctrl+L
+    app.videos = vec![v1.clone(), v2.clone()];
+    app.rebuild_filtered(None);
+    app.selected = 0;
+    app.continuation = Some(Continuation::Search {
+        query: "rust".into(),
+        token: "TOK_NET".into(),
+        anchor_ts: 1_750_000_000,
+    });
+    app.search_id = 99;
+    app.is_loading_more = true;
+    app.handle_message(AppMessage::LoadMoreEnded {
+        search_id: 99,
+        exhausted: false,
+        error: Some("Network timeout".into()),
+        manual: false,
+    });
+    assert!(app.auto_load_paused);
+    assert!(app.continuation.is_some());
+    // Moving to bottom while paused must NOT trigger another auto-load
+    app.move_selection(1);
+    assert!(!app.is_loading_more);
+
+    // 6. Spinner gating: occluded thumbnail spinner & off-screen is_loading_more do NOT tick 80ms redraws
+    app.screen = Screen::Browse;
+    app.selected = 0;
+    app.thumbs_in_flight.insert(v1.id.clone());
+    app.modal = None;
+    assert!(app.has_visible_spinner());
+    app.modal = Some(Modal::Help { scroll: 0 });
+    assert!(
+        !app.has_visible_spinner(),
+        "modal-occluded thumbnail spinner must not wake 80ms tick"
+    );
+    app.modal = None;
+    app.screen = Screen::Search;
+    app.is_loading_more = true;
+    assert!(
+        !app.has_visible_spinner(),
+        "Browse load-more & thumbnail spinners must not tick on Search screen"
+    );
+    app.thumbs_in_flight.clear();
+    app.is_loading_more = false;
+
+    // 7. PlaylistLoaded snapshot drill-down preserves RAM thumbnail caches & resize only evicts off-screen protocols
+    app.screen = Screen::Browse;
+    let tiny_img = image::DynamicImage::new_rgba8(2, 2);
+    app.thumb_protocols.insert(
+        v1.id.clone(),
+        app.picker.new_resize_protocol(tiny_img.clone()),
+    );
+    app.thumb_protocols.insert(
+        v2.id.clone(),
+        app.picker.new_resize_protocol(tiny_img.clone()),
+    );
+    app.handle_message(AppMessage::PlaylistLoaded {
+        search_id: 99,
+        source: BrowseSource::Channel("Fireship".into()),
+        videos: vec![ch_v],
+        continuation: None,
+        focus_video_id: None,
+        start_secs: None,
+    });
+    assert!(
+        app.thumb_protocols.contains_key(&v1.id),
+        "drilling into Channel must keep parent Browse thumbnails warm in RAM"
+    );
+    // Returning via Esc still has cached v1 & v2 protocols
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.thumb_protocols.contains_key(&v1.id));
+    assert!(app.thumb_protocols.contains_key(&v2.id));
+
+    // Resize: first init sets preview_pane_size without evicting; title-wrap height change with same pane_size does NOT evict;
+    // actual pane resize retains only current video and sets thumbs_dirty
+    app.thumbs_dirty = false;
+    app.on_preview_pane_resized(Size::new(50, 24), Size::new(46, 16), &v1.id);
+    assert_eq!(app.thumb_protocols.len(), 2);
+    app.on_preview_pane_resized(Size::new(50, 24), Size::new(46, 14), &v1.id);
+    assert_eq!(
+        app.thumb_protocols.len(),
+        2,
+        "title-wrap fit height change without pane resize must not evict cached protocols"
+    );
+    app.on_preview_pane_resized(Size::new(60, 28), Size::new(56, 20), &v1.id);
+    assert_eq!(app.thumb_protocols.len(), 1);
+    assert!(app.thumb_protocols.contains_key(&v1.id));
+    assert!(app.thumbs_dirty);
+
+    // 8. Stable modal scroll clamping
+    assert_eq!(clamp_modal_scroll(0, 3, 4, 8), 0);
+    assert_eq!(clamp_modal_scroll(0, 4, 4, 8), 1);
+    assert_eq!(clamp_modal_scroll(2, 4, 4, 8), 2); // stays stable when moving up inside viewport
+    assert_eq!(clamp_modal_scroll(2, 1, 4, 8), 1); // scrolls up only when leaving top edge
+    assert_eq!(clamp_modal_scroll(5, 2, 10, 4), 0); // resets to 0 when all items fit
+
+    // 9. Startup toast surfaces corrupt watch_history.json backup warning
+    let bad_wh = tmp.with_extension("corrupt_watch.json");
+    let mut bad_wh_bak_os = bad_wh.as_os_str().to_os_string();
+    bad_wh_bak_os.push(".bak");
+    let bad_wh_bak = std::path::PathBuf::from(bad_wh_bak_os);
+    std::fs::write(&bad_wh, "{corrupt").unwrap();
+    let mut cfg = app.config.clone();
+    cfg.watch_history_file = bad_wh.clone();
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let app2 = App::new(
+        cfg,
+        crate::youtube::build_http_client(),
+        Picker::halfblocks(),
+        tx2,
+    );
+    assert!(
+        app2.toast
+            .as_ref()
+            .is_some_and(|t| t.kind == ToastKind::Warn && t.message.contains(".bak")),
+        "corrupt watch history must surface backup warning toast on startup"
+    );
+
+    app.cancel_active_tasks().await;
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&wh_path);
+    let _ = std::fs::remove_file(&pref_path);
+    let _ = std::fs::remove_file(&bad_wh);
+    let _ = std::fs::remove_file(&bad_wh_bak);
 }

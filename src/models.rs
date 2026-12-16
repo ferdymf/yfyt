@@ -68,11 +68,13 @@ pub struct FormatOption {
     pub audio_only: bool,
 }
 
+pub const BEST_AUTO_FORMAT: &str = "bestvideo[vcodec!*=av01]+bestaudio/best[vcodec!*=av01]/best";
+
 impl FormatOption {
     pub fn best_auto() -> Self {
         Self {
             label: "Best (auto)".to_string(),
-            ytdl_format: "bestvideo[vcodec!*=av01]+bestaudio/best".to_string(),
+            ytdl_format: BEST_AUTO_FORMAT.to_string(),
             audio_only: false,
         }
     }
@@ -102,7 +104,7 @@ impl FormatOption {
         Self {
             label: format!("{h}p  · {tier}"),
             ytdl_format: format!(
-                "bestvideo[height<={h}][aspect_ratio>=1][vcodec!*=av01]+bestaudio/bestvideo[width<={h}][aspect_ratio<1][vcodec!*=av01]+bestaudio/bestvideo[height<={h}][vcodec!*=av01]+bestaudio/best"
+                "bestvideo[height<={h}][aspect_ratio>=1][vcodec!*=av01]+bestaudio/bestvideo[width<={h}][aspect_ratio<1][vcodec!*=av01]+bestaudio/bestvideo[height<={h}][vcodec!*=av01]+bestaudio/best[height<={h}][vcodec!*=av01]/best[height<={h}]/best"
             ),
             audio_only: false,
         }
@@ -129,7 +131,8 @@ pub enum DownloadStage {
     Queued,
     Starting,
     Downloading {
-        percent: f64,
+        percent: Option<f64>,
+        downloaded: Option<String>,
         speed: String,
         eta: String,
         phase: Option<DownloadStreamPhase>,
@@ -330,6 +333,26 @@ pub fn parse_views_text(raw: &str) -> Option<u64> {
     }
 }
 
+/// Returns `true` when `raw` looks specifically like a YouTube view/viewer counter
+/// (e.g. `"2,727,698 views"`, `"1.4M views"`, `"42K watching"`, `"No views"`), rejecting
+/// channel names that merely contain `"view"` or `"watching"` (e.g. `"The View"`, `"123 Review"`).
+pub fn is_view_count_text(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "no views" {
+        return true;
+    }
+    if parse_views_text(raw).is_none() {
+        return false;
+    }
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    tokens.windows(2).any(|w| {
+        let count_tok = w[0];
+        let unit_tok = w[1].trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+        count_tok.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && matches!(unit_tok, "view" | "views" | "watching")
+    })
+}
+
 pub fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -364,43 +387,57 @@ pub fn format_age_from_ts(upload_ts: Option<i64>) -> String {
 }
 
 /// Parse YouTube `publishedTimeText` (e.g. `"Streamed 5 hours ago"`, `"3 days ago"`, `"2 years ago"`)
-/// into an approximate Unix timestamp so Newest sort works seamlessly with InnerTube results.
+/// into an approximate Unix timestamp anchored to the current wall clock.
+#[cfg(test)]
 pub fn parse_published_text_to_ts(raw: &str) -> Option<i64> {
-    let lower = raw.to_ascii_lowercase();
-    let now = now_unix_secs();
+    parse_published_text_to_ts_at(raw, now_unix_secs())
+}
 
-    if lower.contains("just now") || lower.contains("moment") {
-        return Some(now);
-    }
-    if lower.contains("yesterday") {
-        return Some(now.saturating_sub(86_400));
+/// Parse YouTube `publishedTimeText` anchored to a fixed `anchor_ts` (e.g. captured once when a
+/// search/browse session begins) so multi-page results sharing the same relative bucket tie-break
+/// deterministically by `relevance_rank` under `Sort: Newest`.
+pub fn parse_published_text_to_ts_at(raw: &str, anchor_ts: i64) -> Option<i64> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
     }
 
-    // Find the first non-negative integer in the string and the word immediately following it
+    if lower == "just now" || lower.ends_with(" just now") {
+        return Some(anchor_ts);
+    }
+    if lower == "yesterday" || lower.ends_with(" yesterday") {
+        return Some(anchor_ts.saturating_sub(86_400));
+    }
+
     let tokens: Vec<&str> = lower.split_whitespace().collect();
-    for window in tokens.windows(2) {
+    if tokens
+        .last()
+        .is_some_and(|t| t.trim_end_matches('.') == "ago")
+        && tokens.iter().any(|t| matches!(*t, "moment" | "moments"))
+    {
+        return Some(anchor_ts);
+    }
+
+    // Require `<non-negative integer> <unit> ago` so channel names like "5 Minute Crafts"
+    // or "24 Hours News" are never misclassified as publish dates.
+    for window in tokens.windows(3) {
+        if window[2].trim_end_matches('.') != "ago" {
+            continue;
+        }
         if let Ok(n_u64) = window[0].parse::<u64>()
             && let Ok(n) = i64::try_from(n_u64)
         {
-            let unit = window[1];
-            let secs = if unit.starts_with("second") {
-                n
-            } else if unit.starts_with("minute") {
-                n.saturating_mul(60)
-            } else if unit.starts_with("hour") {
-                n.saturating_mul(3_600)
-            } else if unit.starts_with("day") {
-                n.saturating_mul(86_400)
-            } else if unit.starts_with("week") {
-                n.saturating_mul(604_800)
-            } else if unit.starts_with("month") {
-                n.saturating_mul(2_592_000)
-            } else if unit.starts_with("year") {
-                n.saturating_mul(31_536_000)
-            } else {
-                continue;
+            let secs = match window[1] {
+                "second" | "seconds" => n,
+                "minute" | "minutes" => n.saturating_mul(60),
+                "hour" | "hours" => n.saturating_mul(3_600),
+                "day" | "days" => n.saturating_mul(86_400),
+                "week" | "weeks" => n.saturating_mul(604_800),
+                "month" | "months" => n.saturating_mul(2_592_000),
+                "year" | "years" => n.saturating_mul(31_536_000),
+                _ => continue,
             };
-            return Some(now.saturating_sub(secs));
+            return Some(anchor_ts.saturating_sub(secs));
         }
     }
     None
@@ -653,5 +690,61 @@ mod tests {
             .collect();
         assert_eq!(entries.len(), 1, "no leftover .tmp files should remain");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_option_muxed_fallback_and_strict_metadata_parsers() {
+        let opt720 = FormatOption::for_height(720);
+        assert!(
+            opt720
+                .ytdl_format
+                .contains("/best[height<=720][vcodec!*=av01]/best[height<=720]/best"),
+            "for_height must cap muxed/livestream fallback before /best: {}",
+            opt720.ytdl_format
+        );
+        assert!(
+            FormatOption::best_auto()
+                .ytdl_format
+                .ends_with("/best[vcodec!*=av01]/best")
+        );
+
+        // Anchored relative date parsing gives identical timestamps across paginated requests
+        let anchor = 1_750_000_000;
+        assert_eq!(
+            parse_published_text_to_ts_at("2 days ago", anchor),
+            Some(anchor - 2 * 86_400)
+        );
+        assert_eq!(
+            parse_published_text_to_ts_at("Streamed 5 hours ago", anchor),
+            Some(anchor - 5 * 3_600)
+        );
+        assert_eq!(
+            parse_published_text_to_ts_at("Just now", anchor),
+            Some(anchor)
+        );
+        assert_eq!(
+            parse_published_text_to_ts_at("Streamed yesterday", anchor),
+            Some(anchor - 86_400)
+        );
+        // Channel names must NOT be misclassified as dates or view counts
+        assert_eq!(
+            parse_published_text_to_ts_at("5 Minute Crafts", anchor),
+            None
+        );
+        assert_eq!(parse_published_text_to_ts_at("24 Hours News", anchor), None);
+        assert_eq!(parse_published_text_to_ts_at("Moment", anchor), None);
+        assert_eq!(
+            parse_published_text_to_ts_at("Yesterday Band", anchor),
+            None
+        );
+
+        assert!(is_view_count_text("2,727,698 views"));
+        assert!(is_view_count_text("1 view"));
+        assert!(is_view_count_text("42K watching"));
+        assert!(is_view_count_text("No views"));
+        assert!(!is_view_count_text("The View"));
+        assert!(!is_view_count_text("123 Review"));
+        assert!(!is_view_count_text("Overview"));
+        assert!(!is_view_count_text("Street View 360"));
     }
 }

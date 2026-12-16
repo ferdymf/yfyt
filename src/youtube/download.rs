@@ -298,12 +298,19 @@ pub async fn run_download<F>(
 
     let mut cmd = Command::new("yt-dlp");
     cmd.args([
+        "--no-playlist",
+        "--socket-timeout",
+        "20",
+        "--retries",
+        "5",
+        "--fragment-retries",
+        "5",
         "--progress",
         "--newline",
         "--trim-filenames",
         "180",
         "--progress-template",
-        "download:PROG:dl|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.vcodec)s|%(info.acodec)s",
+        "download:PROG:dl|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.vcodec)s|%(info.acodec)s|%(progress._downloaded_bytes_str)s",
         "--progress-template",
         "postprocess:PROG:post|%(progress.status)s",
     ]);
@@ -580,7 +587,7 @@ fn dispatch_download_line<F: Fn(DownloadEvent)>(
         DownloadEvent::Progress(DownloadStage::Downloading { percent, phase, .. }) => {
             let phase_changed = phase != *last_dl_phase;
             let due = progress_interval.is_zero()
-                || percent >= 100.0
+                || percent.is_some_and(|p| p >= 100.0)
                 || phase_changed
                 || last_dl_progress.is_none_or(|t| t.elapsed() >= progress_interval);
             if due {
@@ -628,40 +635,47 @@ fn parse_stream_phase(vcodec: Option<&str>, acodec: Option<&str>) -> Option<Down
     }
 }
 
+fn is_unknown_metric(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("na")
+        || trimmed.eq_ignore_ascii_case("n/a")
+        || trimmed
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"unknown"))
+}
+
 fn parse_download_line(line: &str) -> Option<DownloadEvent> {
     let trimmed = line.trim();
     if let Some(rest) = trimmed.strip_prefix("PROG:dl|") {
         let mut parts = rest.split('|');
-        let pct_raw = parts.next().unwrap_or("0");
+        let pct_raw = parts.next().unwrap_or("");
         let speed_raw = parts.next().unwrap_or("").trim();
         let eta_raw = parts.next().unwrap_or("").trim();
         let phase = parse_stream_phase(parts.next(), parts.next());
+        let downloaded_raw = parts.next().unwrap_or("").trim();
 
-        let pct_clean = pct_raw.replace(['%', ' '], "");
+        let pct_clean = pct_raw.replace(['%', ' ', '~'], "");
         let percent = pct_clean
             .parse::<f64>()
             .ok()
             .filter(|v| v.is_finite())
-            .unwrap_or(0.0)
-            .clamp(0.0, 100.0);
+            .map(|v| v.clamp(0.0, 100.0));
+        let dl_clean = sanitize_text(downloaded_raw);
+        let downloaded = if is_unknown_metric(&dl_clean) {
+            None
+        } else {
+            Some(dl_clean)
+        };
         let speed_clean = sanitize_text(speed_raw);
-        let speed = if speed_clean.is_empty()
-            || speed_clean.eq_ignore_ascii_case("unknown")
-            || speed_clean.starts_with("Unknown")
-            || speed_clean == "NA"
-            || speed_clean == "N/A"
-        {
+        let speed = if is_unknown_metric(&speed_clean) {
             "0B/s".to_string()
         } else {
             speed_clean
         };
         let eta_clean = sanitize_text(eta_raw);
-        let eta = if eta_clean.is_empty()
-            || eta_clean.eq_ignore_ascii_case("unknown")
-            || eta_clean.starts_with("Unknown")
-            || eta_clean == "NA"
-            || eta_clean == "N/A"
-        {
+        let eta = if is_unknown_metric(&eta_clean) {
             "--:--".to_string()
         } else {
             eta_clean
@@ -669,6 +683,7 @@ fn parse_download_line(line: &str) -> Option<DownloadEvent> {
 
         Some(DownloadEvent::Progress(DownloadStage::Downloading {
             percent,
+            downloaded,
             speed,
             eta,
             phase,

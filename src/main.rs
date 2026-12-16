@@ -44,7 +44,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, AppMessage, Modal, PlaybackOutcome, PlaybackRequest};
+use crate::app::{App, AppMessage, PlaybackOutcome, PlaybackRequest};
 use crate::config::{AppConfig, CliOutcome, print_help, write_default_config};
 use crate::models::{format_duration_secs, sanitize_text};
 use crate::ui::RenderAreas;
@@ -880,7 +880,7 @@ fn spawn_mpv_playback(
         let fmt = req
             .format
             .as_deref()
-            .unwrap_or("bestvideo[vcodec!*=av01]+bestaudio/best");
+            .unwrap_or(crate::models::BEST_AUTO_FORMAT);
         println!(
             "  \x1b[1;97m▶\x1b[0m  Playing  \x1b[90m·\x1b[0m  \x1b[97m{label}\x1b[0m{resume_suffix}{cookie_suffix}"
         );
@@ -1177,12 +1177,7 @@ async fn main() {
             continue;
         }
 
-        let is_animating = app.is_searching
-            || app.is_loading_more
-            || app.probe_task.is_some()
-            || app.is_selected_thumb_loading()
-            || app.has_active_downloads()
-            || matches!(app.modal, Some(Modal::Resolution { loading: true, .. }));
+        let is_animating = app.has_visible_spinner();
 
         tokio::select! {
             Some(ev) = ev_rx.recv() => {

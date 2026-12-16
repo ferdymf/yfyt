@@ -8,7 +8,7 @@ impl App {
             .intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
 
         let mut close_modal = false;
-        let mut run_video_action: Option<(Video, VideoAction)> = None;
+        let mut run_video_action: Option<(Video, VideoAction, bool)> = None;
         let mut launch_download: Option<(Video, DownloadKind, Option<CookieSource>)> = None;
         let mut launch_play: Option<PlaybackRequest> = None;
         let mut confirm_clear_history = false;
@@ -26,7 +26,7 @@ impl App {
         let video_container = self.config.video_format;
         let has_active_dl = self.has_active_downloads();
         let selected_dl_active = match self.modal {
-            Some(Modal::Download { selected }) => self
+            Some(Modal::Download { selected, .. }) => self
                 .downloads
                 .get(selected.min(downloads_len.saturating_sub(1)))
                 .is_some_and(DownloadJob::is_active),
@@ -39,6 +39,8 @@ impl App {
                     video,
                     items,
                     selected,
+                    resume_secs,
+                    resume_enabled,
                     ..
                 } => match key.code {
                     KeyCode::Esc => {
@@ -49,6 +51,9 @@ impl App {
                     }
                     KeyCode::Char('c') if ctrl => {
                         close_modal = true;
+                    }
+                    KeyCode::Char('0') if !ctrl && !alt_or_super && resume_secs.is_some() => {
+                        *resume_enabled = !*resume_enabled;
                     }
                     KeyCode::Up => {
                         if !items.is_empty() {
@@ -90,53 +95,66 @@ impl App {
                     }
                     KeyCode::Enter | KeyCode::Char(' ') => {
                         if let Some(&act) = items.get(*selected) {
-                            run_video_action = Some((video.clone(), act));
+                            run_video_action = Some((video.clone(), act, *resume_enabled));
                         }
                         close_modal = true;
                     }
                     KeyCode::Char('p' | 'P') if !ctrl && !alt_or_super => {
                         if items.contains(&VideoAction::Play) {
-                            run_video_action = Some((video.clone(), VideoAction::Play));
+                            run_video_action =
+                                Some((video.clone(), VideoAction::Play, *resume_enabled));
                             close_modal = true;
                         } else if items.contains(&VideoAction::PlayAudio) {
-                            run_video_action = Some((video.clone(), VideoAction::PlayAudio));
+                            run_video_action =
+                                Some((video.clone(), VideoAction::PlayAudio, *resume_enabled));
                             close_modal = true;
                         }
                     }
                     KeyCode::Char('r' | 'R') if !alt_or_super => {
-                        run_video_action = Some((video.clone(), VideoAction::ChooseResolution));
+                        run_video_action = Some((
+                            video.clone(),
+                            VideoAction::ChooseResolution,
+                            *resume_enabled,
+                        ));
                         close_modal = true;
                     }
                     KeyCode::Char('d' | 'D')
                         if !alt_or_super && items.contains(&VideoAction::DownloadVideo) =>
                     {
-                        run_video_action = Some((video.clone(), VideoAction::DownloadVideo));
+                        run_video_action =
+                            Some((video.clone(), VideoAction::DownloadVideo, *resume_enabled));
                         close_modal = true;
                     }
                     KeyCode::Char('a' | 'A')
                         if !alt_or_super && items.contains(&VideoAction::DownloadAudio) =>
                     {
-                        run_video_action = Some((video.clone(), VideoAction::DownloadAudio));
+                        run_video_action =
+                            Some((video.clone(), VideoAction::DownloadAudio, *resume_enabled));
                         close_modal = true;
                     }
                     KeyCode::Char('y' | 'Y')
                         if !alt_or_super && items.contains(&VideoAction::CopyUrl) =>
                     {
-                        run_video_action = Some((video.clone(), VideoAction::CopyUrl));
+                        run_video_action =
+                            Some((video.clone(), VideoAction::CopyUrl, *resume_enabled));
                         close_modal = true;
                     }
                     KeyCode::Char('g' | 'G')
                         if !alt_or_super && items.contains(&VideoAction::OpenChannel) =>
                     {
-                        run_video_action = Some((video.clone(), VideoAction::OpenChannel));
+                        run_video_action =
+                            Some((video.clone(), VideoAction::OpenChannel, *resume_enabled));
                         close_modal = true;
                     }
                     KeyCode::Char('x' | 'X')
                         if !alt_or_super
                             && items.contains(&VideoAction::RemoveFromWatchHistory) =>
                     {
-                        run_video_action =
-                            Some((video.clone(), VideoAction::RemoveFromWatchHistory));
+                        run_video_action = Some((
+                            video.clone(),
+                            VideoAction::RemoveFromWatchHistory,
+                            *resume_enabled,
+                        ));
                         close_modal = true;
                     }
                     _ => {}
@@ -262,7 +280,7 @@ impl App {
                     }
                     _ => {}
                 },
-                Modal::Download { selected } => {
+                Modal::Download { selected, .. } => {
                     if downloads_len > 0 && *selected >= downloads_len {
                         *selected = downloads_len - 1;
                     }
@@ -523,8 +541,8 @@ impl App {
         if close_modal {
             self.modal = None;
         }
-        if let Some((video, action)) = run_video_action {
-            self.execute_video_action(video, action);
+        if let Some((video, action, resume_enabled)) = run_video_action {
+            self.execute_video_action(video, action, resume_enabled);
         }
         if dl_background_toast {
             self.set_toast(
@@ -545,7 +563,7 @@ impl App {
                 self.downloads.remove(idx);
                 if self.downloads.is_empty() {
                     self.modal = None;
-                } else if let Some(Modal::Download { selected }) = &mut self.modal {
+                } else if let Some(Modal::Download { selected, .. }) = &mut self.modal {
                     *selected = (*selected).min(self.downloads.len() - 1);
                 }
             }
@@ -554,12 +572,67 @@ impl App {
             && idx < self.downloads.len()
             && self.downloads[idx].is_retryable()
         {
-            let prev = self.downloads.remove(idx);
-            let effective = prev
-                .used_cookies
-                .or_else(|| self.cookie_for_video(&prev.video.id));
-            self.start_download_with_cookies(prev.video, prev.kind, effective, true);
-            self.set_toast(ToastKind::Info, "Retrying download...", 2);
+            let job_id = self.downloads[idx].id;
+            let video_id = self.downloads[idx].video.id.clone();
+            let err_str = self.downloads[idx]
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .to_string();
+            let is_failed = self.downloads[idx].is_failed();
+            let prev_cookies = self.downloads[idx].used_cookies.clone();
+            let auth_err = is_failed && is_auth_required_error(&err_str);
+            let cookie_err = is_failed && prev_cookies.is_some() && is_cookie_read_error(&err_str);
+            let current_cookie = self.cookie_for_video(&video_id);
+
+            if !self.config.cookies_disabled
+                && auth_err
+                && prev_cookies.is_none()
+                && current_cookie.is_none()
+            {
+                let video = self.downloads[idx].video.clone();
+                let kind = self.downloads[idx].kind.clone();
+                self.open_cookie_consent_modal(
+                    PendingCookieAction::Download {
+                        video,
+                        kind,
+                        replace_job_id: Some(job_id),
+                    },
+                    summarize_auth_error(&err_str),
+                    None,
+                );
+            } else if !self.config.cookies_disabled
+                && (cookie_err || (auth_err && prev_cookies.is_some()))
+                && (current_cookie.is_none() || current_cookie == prev_cookies)
+            {
+                let video = self.downloads[idx].video.clone();
+                let kind = self.downloads[idx].kind.clone();
+                let tried_label = prev_cookies
+                    .as_ref()
+                    .map(CookieSource::display_label)
+                    .unwrap_or_else(|| "Browser".to_string());
+                let note = if cookie_err {
+                    summarize_cookie_read_error(&err_str, &tried_label)
+                } else {
+                    format!(
+                        "{tried_label} cookies were rejected (not signed in / unverified age). Try another browser."
+                    )
+                };
+                self.open_cookie_consent_modal(
+                    PendingCookieAction::Download {
+                        video,
+                        kind,
+                        replace_job_id: Some(job_id),
+                    },
+                    "This video requires signed-in browser cookies.".to_string(),
+                    Some(note),
+                );
+            } else {
+                let prev = self.downloads.remove(idx);
+                let effective = current_cookie.or(prev.used_cookies);
+                self.start_download_with_cookies(prev.video, prev.kind, effective, true);
+                self.set_toast(ToastKind::Info, "Retrying download...", 2);
+            }
         }
         if dl_clear_finished {
             let before = self.downloads.len();
@@ -567,7 +640,7 @@ impl App {
             let cleared = before.saturating_sub(self.downloads.len());
             if self.downloads.is_empty() {
                 self.modal = None;
-            } else if let Some(Modal::Download { selected }) = &mut self.modal {
+            } else if let Some(Modal::Download { selected, .. }) = &mut self.modal {
                 *selected = (*selected).min(self.downloads.len() - 1);
             }
             if cleared > 0 {
@@ -753,19 +826,31 @@ impl App {
             );
         }
         match action {
-            PendingCookieAction::Resolution { video, purpose } => {
+            PendingCookieAction::Resolution {
+                video,
+                purpose,
+                resume_enabled,
+            } => {
                 self.open_resolution_modal_with_cookies(
                     video,
                     purpose,
                     Some(src),
                     Some(format!("Fetching formats with {lbl} cookies...")),
+                    Some(resume_enabled),
                 );
             }
             PendingCookieAction::Play { mut req } => {
                 req.cookie_source = Some(src);
                 self.pending_playback = Some(req);
             }
-            PendingCookieAction::Download { video, kind } => {
+            PendingCookieAction::Download {
+                video,
+                kind,
+                replace_job_id,
+            } => {
+                if let Some(old_id) = replace_job_id {
+                    self.downloads.retain(|j| j.id != old_id || j.is_active());
+                }
                 self.start_download_with_cookies(video, kind, Some(src), true);
             }
         }

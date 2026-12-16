@@ -36,6 +36,7 @@ impl App {
                     }
                     self.continuation = continuation;
                     self.is_loading_more = more_auto_pages;
+                    self.auto_load_paused = false;
                     self.selected = 0;
                     self.scroll_offset = 0;
                     self.screen = Screen::Browse;
@@ -53,6 +54,7 @@ impl App {
                     }
                     self.continuation = continuation;
                     self.is_loading_more = more_auto_pages;
+                    self.auto_load_paused = false;
                     self.rebuild_filtered(keep_id.as_deref());
                     self.thumbs_dirty = true;
                 }
@@ -100,14 +102,28 @@ impl App {
                 if search_id != self.search_id {
                     return false;
                 }
-                if self.screen == Screen::Browse && !self.videos.is_empty() {
+                let pushed_snapshot = self.screen == Screen::Browse && !self.videos.is_empty();
+                if pushed_snapshot {
                     self.push_browse_snapshot();
                 } else {
                     self.browse_back_stack.clear();
                 }
                 self.is_searching = false;
                 self.is_loading_more = false;
-                self.reset_browse_session_cache();
+                self.auto_load_paused = false;
+                if pushed_snapshot {
+                    // Keep RAM thumbnail caches warm (like `open_watch_history`) so pressing `Esc`
+                    // back to the previous Browse view restores previews instantly without re-decoding.
+                    self.abort_format_prewarm();
+                    self.filter_input.clear();
+                    self.url_start_override = None;
+                    self.last_browse_click = None;
+                    self.thumb_generation.fetch_add(1, Ordering::AcqRel);
+                    self.thumbs_in_flight.clear();
+                    self.thumbs_failed.clear();
+                } else {
+                    self.reset_browse_session_cache();
+                }
                 self.active_query = match &source {
                     BrowseSource::Playlist(title)
                     | BrowseSource::Channel(title)
@@ -126,6 +142,9 @@ impl App {
                 self.scroll_offset = 0;
                 self.screen = Screen::Browse;
                 self.rebuild_filtered(focus_video_id.as_deref());
+                if pushed_snapshot {
+                    self.evict_distant_thumbs();
+                }
                 self.thumbs_dirty = true;
                 true
             }
@@ -153,15 +172,19 @@ impl App {
                 let mut showed_toast = false;
                 if exhausted {
                     self.continuation = None;
+                    self.auto_load_paused = false;
                     if manual {
                         self.set_toast(ToastKind::Info, "No more results to load.", 2);
                         showed_toast = true;
                     }
-                } else if let Some(err) = error
-                    && manual
-                {
-                    self.set_toast(ToastKind::Warn, format!("Failed to load more: {err}"), 3);
-                    showed_toast = true;
+                } else if let Some(err) = error {
+                    // Pause automatic pagination on transient network errors so scrolling near the
+                    // bottom does not spam failing requests; manual Ctrl+L resumes immediately.
+                    self.auto_load_paused = true;
+                    if manual {
+                        self.set_toast(ToastKind::Warn, format!("Failed to load more: {err}"), 3);
+                        showed_toast = true;
+                    }
                 }
                 was_loading || (exhausted && had_cont) || showed_toast
             }
@@ -293,7 +316,12 @@ impl App {
                         if !is_matching_modal {
                             return false;
                         }
-                        let Some(Modal::Resolution { video, purpose, .. }) = self.modal.take()
+                        let Some(Modal::Resolution {
+                            video,
+                            purpose,
+                            resume_enabled,
+                            ..
+                        }) = self.modal.take()
                         else {
                             return false;
                         };
@@ -315,6 +343,7 @@ impl App {
                                 purpose,
                                 Some(src),
                                 Some(msg),
+                                Some(resume_enabled),
                             );
                         } else {
                             let error_note = tried_cookies.map(|tried| {
@@ -324,7 +353,11 @@ impl App {
                                 )
                             });
                             self.open_cookie_consent_modal(
-                                PendingCookieAction::Resolution { video, purpose },
+                                PendingCookieAction::Resolution {
+                                    video,
+                                    purpose,
+                                    resume_enabled,
+                                },
                                 reason,
                                 error_note,
                             );
@@ -335,7 +368,12 @@ impl App {
                         if !is_matching_modal {
                             return false;
                         }
-                        let Some(Modal::Resolution { video, purpose, .. }) = self.modal.take()
+                        let Some(Modal::Resolution {
+                            video,
+                            purpose,
+                            resume_enabled,
+                            ..
+                        }) = self.modal.take()
                         else {
                             return false;
                         };
@@ -343,7 +381,11 @@ impl App {
                             self.set_toast(ToastKind::Err, reason, 4);
                         } else {
                             self.open_cookie_consent_modal(
-                                PendingCookieAction::Resolution { video, purpose },
+                                PendingCookieAction::Resolution {
+                                    video,
+                                    purpose,
+                                    resume_enabled,
+                                },
                                 "This video requires signed-in browser cookies.".to_string(),
                                 Some(reason),
                             );
@@ -418,6 +460,7 @@ impl App {
                 let mut dl_cookie_retry: Option<(usize, Video, DownloadKind, CookieSource)> = None;
                 let mut dl_cookie_prompt: Option<(
                     usize,
+                    u64,
                     Video,
                     DownloadKind,
                     String,
@@ -488,6 +531,7 @@ impl App {
                                     } else {
                                         dl_cookie_prompt = Some((
                                             pos,
+                                            job.id,
                                             job.video.clone(),
                                             job.kind.clone(),
                                             summarize_auth_error(err_str),
@@ -509,6 +553,7 @@ impl App {
                                     };
                                     dl_cookie_prompt = Some((
                                         pos,
+                                        job.id,
                                         job.video.clone(),
                                         job.kind.clone(),
                                         "This video requires signed-in browser cookies."
@@ -576,23 +621,31 @@ impl App {
                         format!("Age-restricted — retrying download with {lbl} cookies..."),
                         3,
                     );
-                } else if let Some((pos, video, kind, reason, error_note)) = dl_cookie_prompt {
+                } else if let Some((pos, job_id, video, kind, reason, error_note)) =
+                    dl_cookie_prompt
+                {
+                    // Mark the failed job finished & keep it in `self.downloads` so cancelling
+                    // `CookieConsent` (`Esc`) never loses the retryable download entry.
+                    if let Some(job) = self.downloads.get_mut(pos) {
+                        job.finished_msg = Some((
+                            ToastKind::Err,
+                            "Requires browser cookies — press R to select browser & retry."
+                                .to_string(),
+                        ));
+                    }
+                    self.downloads_unseen_done = true;
                     if self.modal.is_none() || modal_open {
-                        if pos < self.downloads.len() {
-                            self.downloads.remove(pos);
-                        }
                         self.open_cookie_consent_modal(
-                            PendingCookieAction::Download { video, kind },
+                            PendingCookieAction::Download {
+                                video,
+                                kind,
+                                replace_job_id: Some(job_id),
+                            },
                             reason,
                             error_note,
                         );
-                    } else if let Some(job) = self.downloads.get_mut(pos) {
+                    } else if let Some(job) = self.downloads.get(pos) {
                         let title = job.video.title.clone();
-                        job.finished_msg = Some((
-                            ToastKind::Err,
-                            "Requires browser cookies — retry download from Browse.".to_string(),
-                        ));
-                        self.downloads_unseen_done = true;
                         self.set_toast(
                             ToastKind::Warn,
                             format!("Download needs cookies: {title} (Ctrl+T)"),

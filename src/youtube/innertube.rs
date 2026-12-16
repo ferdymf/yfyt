@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use crate::cookies::{CookieSource, is_auth_required_error};
 use crate::models::{
     Video, format_age_from_ts, format_duration_secs, format_views, is_valid_video_id,
-    parse_iso_date_to_ts, parse_published_text_to_ts, parse_views_text, sanitize_text,
+    is_view_count_text, parse_iso_date_to_ts, parse_published_text_to_ts_at, parse_views_text,
+    sanitize_text,
 };
 
 use super::url::{
@@ -216,6 +217,7 @@ pub async fn search_innertube_page(
     query: &str,
     continuation: Option<&str>,
     rank_offset: usize,
+    anchor_ts: i64,
 ) -> Result<SearchPage, String> {
     let body = match continuation {
         Some(token) => json!({
@@ -256,6 +258,7 @@ pub async fn search_innertube_page(
                 collect_section_list_items(
                     items,
                     rank_offset,
+                    anchor_ts,
                     &mut seen_ids,
                     &mut videos,
                     &mut next_continuation,
@@ -274,6 +277,7 @@ pub async fn search_innertube_page(
         collect_section_list_items(
             sections,
             rank_offset,
+            anchor_ts,
             &mut seen_ids,
             &mut videos,
             &mut next_continuation,
@@ -289,6 +293,7 @@ pub async fn search_innertube_page(
 pub(super) fn collect_section_list_items(
     sections: &[Value],
     rank_offset: usize,
+    anchor_ts: i64,
     seen_ids: &mut HashSet<String>,
     videos: &mut Vec<Video>,
     next_continuation: &mut Option<String>,
@@ -299,7 +304,7 @@ pub(super) fn collect_section_list_items(
             .and_then(Value::as_array)
         {
             for item in items {
-                extract_item_videos(item, rank_offset, seen_ids, videos);
+                extract_item_videos(item, rank_offset, anchor_ts, seen_ids, videos);
             }
         }
         if next_continuation.is_none()
@@ -316,17 +321,19 @@ pub(super) fn collect_section_list_items(
 fn extract_item_videos(
     item: &Value,
     rank_offset: usize,
+    anchor_ts: i64,
     seen_ids: &mut HashSet<String>,
     videos: &mut Vec<Video>,
 ) {
     if let Some(vr) = item.get("videoRenderer") {
-        if let Some(video) = parse_video_renderer(vr, rank_offset + videos.len())
+        if let Some(video) = parse_video_renderer(vr, rank_offset + videos.len(), anchor_ts)
             && seen_ids.insert(video.id.clone())
         {
             videos.push(video);
         }
     } else if let Some(lv) = item.get("lockupViewModel") {
-        if let Some(video) = parse_lockup_view_model(lv, rank_offset + videos.len(), None, None)
+        if let Some(video) =
+            parse_lockup_view_model(lv, rank_offset + videos.len(), anchor_ts, None, None)
             && seen_ids.insert(video.id.clone())
         {
             videos.push(video);
@@ -337,14 +344,14 @@ fn extract_item_videos(
     {
         for sub in shelf_items {
             if let Some(vr) = sub.get("videoRenderer") {
-                if let Some(video) = parse_video_renderer(vr, rank_offset + videos.len())
+                if let Some(video) = parse_video_renderer(vr, rank_offset + videos.len(), anchor_ts)
                     && seen_ids.insert(video.id.clone())
                 {
                     videos.push(video);
                 }
             } else if let Some(lv) = sub.get("lockupViewModel")
                 && let Some(video) =
-                    parse_lockup_view_model(lv, rank_offset + videos.len(), None, None)
+                    parse_lockup_view_model(lv, rank_offset + videos.len(), anchor_ts, None, None)
                 && seen_ids.insert(video.id.clone())
             {
                 videos.push(video);
@@ -353,7 +360,7 @@ fn extract_item_videos(
     }
 }
 
-pub(super) fn parse_video_renderer(vr: &Value, rank: usize) -> Option<Video> {
+pub(super) fn parse_video_renderer(vr: &Value, rank: usize, anchor_ts: i64) -> Option<Video> {
     let id = vr.get("videoId")?.as_str()?;
     if !is_valid_video_id(id) {
         return None;
@@ -380,28 +387,55 @@ pub(super) fn parse_video_renderer(vr: &Value, rank: usize) -> Option<Video> {
         }
     };
 
-    let length_text = vr.get("lengthText").and_then(extract_text);
+    let overlay_time = vr
+        .get("thumbnailOverlays")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|ov| {
+                let r = ov.get("thumbnailOverlayTimeStatusRenderer")?;
+                let is_live_style = r
+                    .get("style")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("LIVE"));
+                let txt = r.get("text").and_then(extract_text);
+                Some((txt, is_live_style))
+            })
+        });
+    let overlay_is_live = overlay_time.as_ref().is_some_and(|(txt, is_live_style)| {
+        *is_live_style
+            || txt
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("LIVE"))
+    });
+    let length_text = vr.get("lengthText").and_then(extract_text).or_else(|| {
+        if overlay_is_live {
+            None
+        } else {
+            overlay_time.and_then(|(txt, _)| txt)
+        }
+    });
     let view_text = vr
         .get("viewCountText")
         .and_then(extract_text)
         .or_else(|| vr.get("shortViewCountText").and_then(extract_text));
 
-    let has_live_badge = vr
-        .get("badges")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter().any(|b| {
-                b.pointer("/metadataBadgeRenderer/style")
-                    .and_then(Value::as_str)
-                    .map(|s| s.contains("LIVE"))
-                    .unwrap_or(false)
-                    || b.pointer("/metadataBadgeRenderer/label")
+    let has_live_badge = overlay_is_live
+        || vr
+            .get("badges")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter().any(|b| {
+                    b.pointer("/metadataBadgeRenderer/style")
                         .and_then(Value::as_str)
-                        .map(|s| s.eq_ignore_ascii_case("LIVE"))
+                        .map(|s| s.contains("LIVE"))
                         .unwrap_or(false)
+                        || b.pointer("/metadataBadgeRenderer/label")
+                            .and_then(Value::as_str)
+                            .map(|s| s.eq_ignore_ascii_case("LIVE"))
+                            .unwrap_or(false)
+                })
             })
-        })
-        .unwrap_or(false);
+            .unwrap_or(false);
 
     let is_live = has_live_badge
         || (length_text.is_none()
@@ -427,7 +461,9 @@ pub(super) fn parse_video_renderer(vr: &Value, rank: usize) -> Option<Video> {
         .map(|s| sanitize_text(&s))
         .filter(|s| !s.is_empty());
 
-    let upload_ts = pub_text.as_deref().and_then(parse_published_text_to_ts);
+    let upload_ts = pub_text
+        .as_deref()
+        .and_then(|t| parse_published_text_to_ts_at(t, anchor_ts));
     let age_display = match pub_text {
         Some(t) => t,
         None if is_live => "Live now".to_string(),
@@ -706,8 +742,18 @@ pub async fn fetch_playlist_innertube_page(
     list_id: Option<&str>,
     continuation: Option<&str>,
     rank_offset: usize,
+    anchor_ts: i64,
 ) -> Result<PlaylistPage, String> {
-    fetch_browse_innertube_page(client, list_id, continuation, rank_offset, None, None).await
+    fetch_browse_innertube_page(
+        client,
+        list_id,
+        continuation,
+        rank_offset,
+        anchor_ts,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Fast native InnerTube `/browse` continuation fetcher for playlists and channels.
@@ -717,6 +763,7 @@ pub async fn fetch_browse_innertube_page(
     list_id: Option<&str>,
     continuation: Option<&str>,
     rank_offset: usize,
+    anchor_ts: i64,
     default_channel: Option<&str>,
     default_channel_url: Option<&str>,
 ) -> Result<PlaylistPage, String> {
@@ -745,6 +792,7 @@ pub async fn fetch_browse_innertube_page(
         &root,
         continuation.is_some(),
         rank_offset,
+        anchor_ts,
         false,
         default_channel,
         default_channel_url,
@@ -758,6 +806,7 @@ pub async fn fetch_channel_innertube_page(
     channel_url: &str,
     fallback_label: &str,
     rank_offset: usize,
+    anchor_ts: i64,
 ) -> Result<PlaylistPage, String> {
     let web_ctx = innertube_web_context();
 
@@ -821,6 +870,7 @@ pub async fn fetch_channel_innertube_page(
         &root,
         false,
         rank_offset,
+        anchor_ts,
         true,
         Some(fallback_label),
         normalize_channel_url(channel_url).as_deref(),
@@ -833,13 +883,30 @@ pub(super) fn parse_innertube_playlist_response(
     is_continuation: bool,
     rank_offset: usize,
 ) -> Result<PlaylistPage, String> {
-    parse_innertube_browse_response(root, is_continuation, rank_offset, false, None, None)
+    parse_innertube_browse_response(
+        root,
+        is_continuation,
+        rank_offset,
+        crate::models::now_unix_secs(),
+        false,
+        None,
+        None,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct BrowseParseContext<'a> {
+    rank_offset: usize,
+    anchor_ts: i64,
+    default_channel: Option<&'a str>,
+    default_channel_url: Option<&'a str>,
 }
 
 pub(super) fn parse_innertube_browse_response(
     root: &Value,
     is_continuation: bool,
     rank_offset: usize,
+    anchor_ts: i64,
     is_channel: bool,
     fallback_channel: Option<&str>,
     fallback_channel_url: Option<&str>,
@@ -898,6 +965,13 @@ pub(super) fn parse_innertube_browse_response(
     };
     let effective_channel_url = page_channel_url.as_deref();
 
+    let ctx = BrowseParseContext {
+        rank_offset,
+        anchor_ts,
+        default_channel: effective_channel,
+        default_channel_url: effective_channel_url,
+    };
+
     let mut videos = Vec::new();
     let mut next_continuation: Option<String> = None;
     let mut seen_ids = HashSet::new();
@@ -914,9 +988,8 @@ pub(super) fn parse_innertube_browse_response(
                     {
                         collect_browse_items(
                             items,
-                            rank_offset,
-                            effective_channel,
-                            effective_channel_url,
+                            ctx,
+                            0,
                             &mut seen_ids,
                             &mut videos,
                             &mut next_continuation,
@@ -954,13 +1027,17 @@ pub(super) fn parse_innertube_browse_response(
                     {
                         collect_browse_items(
                             items,
-                            rank_offset,
-                            effective_channel,
-                            effective_channel_url,
+                            ctx,
+                            0,
                             &mut seen_ids,
                             &mut videos,
                             &mut next_continuation,
                         );
+                    }
+                    if next_continuation.is_none()
+                        && let Some(tok) = extract_continuation_token(section)
+                    {
+                        next_continuation = Some(tok);
                     }
                 }
             }
@@ -970,9 +1047,8 @@ pub(super) fn parse_innertube_browse_response(
             {
                 collect_browse_items(
                     grid_items,
-                    rank_offset,
-                    effective_channel,
-                    effective_channel_url,
+                    ctx,
+                    0,
                     &mut seen_ids,
                     &mut videos,
                     &mut next_continuation,
@@ -989,22 +1065,25 @@ pub(super) fn parse_innertube_browse_response(
     })
 }
 
+const MAX_BROWSE_NESTING_DEPTH: usize = 8;
+
 fn collect_browse_items(
     items: &[Value],
-    rank_offset: usize,
-    default_channel: Option<&str>,
-    default_channel_url: Option<&str>,
+    ctx: BrowseParseContext<'_>,
+    depth: usize,
     seen_ids: &mut HashSet<String>,
     videos: &mut Vec<Video>,
     next_continuation: &mut Option<String>,
 ) {
+    if depth > MAX_BROWSE_NESTING_DEPTH {
+        return;
+    }
     for item in items {
         if let Some(inner) = item.pointer("/richItemRenderer/content") {
             collect_browse_items(
                 std::slice::from_ref(inner),
-                rank_offset,
-                default_channel,
-                default_channel_url,
+                ctx,
+                depth + 1,
                 seen_ids,
                 videos,
                 next_continuation,
@@ -1014,9 +1093,10 @@ fn collect_browse_items(
         if let Some(lv) = item.get("lockupViewModel") {
             if let Some(video) = parse_lockup_view_model(
                 lv,
-                rank_offset + videos.len(),
-                default_channel,
-                default_channel_url,
+                ctx.rank_offset + videos.len(),
+                ctx.anchor_ts,
+                ctx.default_channel,
+                ctx.default_channel_url,
             ) && seen_ids.insert(video.id.clone())
             {
                 videos.push(video);
@@ -1024,40 +1104,41 @@ fn collect_browse_items(
         } else if let Some(slv) = item.get("shortsLockupViewModel") {
             if let Some(video) = parse_shorts_lockup_view_model(
                 slv,
-                rank_offset + videos.len(),
-                default_channel,
-                default_channel_url,
+                ctx.rank_offset + videos.len(),
+                ctx.default_channel,
+                ctx.default_channel_url,
             ) && seen_ids.insert(video.id.clone())
             {
                 videos.push(video);
             }
         } else if let Some(pvr) = item.get("playlistVideoRenderer") {
-            if let Some(video) = parse_playlist_video_renderer(pvr, rank_offset + videos.len())
+            if let Some(video) =
+                parse_playlist_video_renderer(pvr, ctx.rank_offset + videos.len(), ctx.anchor_ts)
                 && seen_ids.insert(video.id.clone())
             {
                 videos.push(video);
             }
-        } else if let Some(pvl) = item
+        } else if let Some(nested) = item
             .pointer("/playlistVideoListRenderer/contents")
+            .or_else(|| item.pointer("/gridRenderer/items"))
+            .or_else(|| item.pointer("/shelfRenderer/content/horizontalListRenderer/items"))
+            .or_else(|| item.pointer("/shelfRenderer/content/verticalListRenderer/items"))
+            .or_else(|| item.pointer("/shelfRenderer/content/expandedShelfContentsRenderer/items"))
+            .or_else(|| item.pointer("/shelfRenderer/content/gridRenderer/items"))
+            .or_else(|| item.pointer("/richSectionRenderer/content/richShelfRenderer/contents"))
+            .or_else(|| item.pointer("/reelShelfRenderer/items"))
             .and_then(Value::as_array)
         {
-            collect_browse_items(
-                pvl,
-                rank_offset,
-                default_channel,
-                default_channel_url,
-                seen_ids,
-                videos,
-                next_continuation,
-            );
+            collect_browse_items(nested, ctx, depth + 1, seen_ids, videos, next_continuation);
         } else if let Some(vr) = item
             .get("videoRenderer")
             .or_else(|| item.get("gridVideoRenderer"))
-            && let Some(mut video) = parse_video_renderer(vr, rank_offset + videos.len())
+            && let Some(mut video) =
+                parse_video_renderer(vr, ctx.rank_offset + videos.len(), ctx.anchor_ts)
             && seen_ids.insert(video.id.clone())
         {
             if video.channel == "Unknown"
-                && let Some(ch) = default_channel
+                && let Some(ch) = ctx.default_channel
             {
                 let clean = sanitize_text(ch);
                 if !clean.is_empty() {
@@ -1065,7 +1146,7 @@ fn collect_browse_items(
                 }
             }
             if video.channel_url.is_none() {
-                video.channel_url = default_channel_url.map(ToString::to_string);
+                video.channel_url = ctx.default_channel_url.map(ToString::to_string);
             }
             videos.push(video);
         }
@@ -1163,6 +1244,7 @@ fn extract_continuation_token(item: &Value) -> Option<String> {
 fn parse_lockup_view_model(
     lv: &Value,
     rank: usize,
+    anchor_ts: i64,
     default_channel: Option<&str>,
     default_channel_url: Option<&str>,
 ) -> Option<Video> {
@@ -1205,9 +1287,11 @@ fn parse_lockup_view_model(
                     continue;
                 }
                 let lower = cleaned.to_ascii_lowercase();
-                if view_text.is_none() && (lower.contains("view") || lower.contains("watching")) {
+                if view_text.is_none() && is_view_count_text(&cleaned) {
                     view_text = Some(cleaned);
-                } else if pub_text.is_none() && parse_published_text_to_ts(&cleaned).is_some() {
+                } else if pub_text.is_none()
+                    && parse_published_text_to_ts_at(&cleaned, anchor_ts).is_some()
+                {
                     pub_text = Some(cleaned);
                 } else if channel.is_none()
                     && row_idx == 0
@@ -1304,7 +1388,9 @@ fn parse_lockup_view_model(
 
     let view_count = view_text.as_deref().and_then(parse_views_text);
     let views_display = format_views(view_count);
-    let upload_ts = pub_text.as_deref().and_then(parse_published_text_to_ts);
+    let upload_ts = pub_text
+        .as_deref()
+        .and_then(|t| parse_published_text_to_ts_at(t, anchor_ts));
     let age_display = match pub_text {
         Some(t) => t,
         None if is_live => "Live now".to_string(),
@@ -1337,7 +1423,7 @@ fn parse_lockup_view_model(
     })
 }
 
-fn parse_playlist_video_renderer(pvr: &Value, rank: usize) -> Option<Video> {
+fn parse_playlist_video_renderer(pvr: &Value, rank: usize, anchor_ts: i64) -> Option<Video> {
     let id = pvr.get("videoId")?.as_str()?;
     if !is_valid_video_id(id) {
         return None;
@@ -1390,10 +1476,11 @@ fn parse_playlist_video_renderer(pvr: &Value, rank: usize) -> Option<Video> {
         for run in runs {
             if let Some(txt) = run.get("text").and_then(Value::as_str) {
                 let clean = sanitize_text(txt);
-                let lower = clean.to_ascii_lowercase();
-                if view_text.is_none() && (lower.contains("view") || lower.contains("watching")) {
+                if view_text.is_none() && is_view_count_text(&clean) {
                     view_text = Some(clean);
-                } else if pub_text.is_none() && parse_published_text_to_ts(&clean).is_some() {
+                } else if pub_text.is_none()
+                    && parse_published_text_to_ts_at(&clean, anchor_ts).is_some()
+                {
                     pub_text = Some(clean);
                 }
             }
@@ -1402,7 +1489,9 @@ fn parse_playlist_video_renderer(pvr: &Value, rank: usize) -> Option<Video> {
 
     let view_count = view_text.as_deref().and_then(parse_views_text);
     let views_display = format_views(view_count);
-    let upload_ts = pub_text.as_deref().and_then(parse_published_text_to_ts);
+    let upload_ts = pub_text
+        .as_deref()
+        .and_then(|t| parse_published_text_to_ts_at(t, anchor_ts));
     let age_display = match pub_text {
         Some(t) => t,
         None if is_live => "Live now".to_string(),

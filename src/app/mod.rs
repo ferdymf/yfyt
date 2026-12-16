@@ -19,7 +19,7 @@ use image::DynamicImage;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
 use ratatui::layout::{Rect, Size};
-use ratatui_image::picker::Picker;
+use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::StatefulProtocol;
 use ratatui_image::{Resize, ResizeEncodeRender};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -35,7 +35,8 @@ use crate::cookies::{
 };
 use crate::history::SearchHistory;
 use crate::models::{
-    DownloadStage, FormatOption, SortMode, Video, format_duration_secs, sanitize_text,
+    DownloadStage, FormatOption, SortMode, Video, format_duration_secs, now_unix_secs,
+    sanitize_text,
 };
 use crate::ui::RenderAreas;
 use crate::watch_history::{MIN_RESUME_SECS, WatchHistory};
@@ -94,11 +95,13 @@ pub enum Continuation {
     Search {
         query: String,
         token: String,
+        anchor_ts: i64,
     },
     Browse {
         token: String,
         default_channel: Option<String>,
         default_channel_url: Option<String>,
+        anchor_ts: i64,
     },
 }
 
@@ -125,6 +128,7 @@ pub enum PendingCookieAction {
     Resolution {
         video: Video,
         purpose: ResolutionPurpose,
+        resume_enabled: bool,
     },
     Play {
         req: PlaybackRequest,
@@ -132,6 +136,7 @@ pub enum PendingCookieAction {
     Download {
         video: Video,
         kind: DownloadKind,
+        replace_job_id: Option<u64>,
     },
 }
 
@@ -179,7 +184,9 @@ pub enum Modal {
         video: Video,
         items: Vec<VideoAction>,
         selected: usize,
+        scroll: usize,
         resume_secs: Option<f64>,
+        resume_enabled: bool,
         from_url_timestamp: bool,
     },
     Resolution {
@@ -194,10 +201,12 @@ pub enum Modal {
         from_url_timestamp: bool,
         options: Vec<FormatOption>,
         selected: usize,
+        scroll: usize,
         task: Option<JoinHandle<()>>,
     },
     Download {
         selected: usize,
+        scroll: usize,
     },
     CookieConsent {
         action: PendingCookieAction,
@@ -205,6 +214,7 @@ pub enum Modal {
         error_note: Option<String>,
         browsers: Vec<DetectedBrowser>,
         selected: usize,
+        scroll: usize,
         has_saved_pref: bool,
     },
     ConfirmClearHistory {
@@ -366,6 +376,7 @@ pub struct App {
     pub search_task: Option<JoinHandle<()>>,
     pub load_more_task: Option<JoinHandle<()>>,
     pub is_loading_more: bool,
+    pub auto_load_paused: bool,
     pub continuation: Option<Continuation>,
     pub videos: Vec<Video>,
     pub sort_mode: SortMode,
@@ -376,6 +387,7 @@ pub struct App {
     pub selected: usize,
     pub scroll_offset: usize,
     pub list_viewport_height: usize,
+    pub preview_pane_size: Size,
     pub preview_thumb_size: Size,
     pub help_max_scroll: usize,
     pub url_start_override: Option<(String, u64)>,
@@ -427,18 +439,23 @@ impl App {
         tx: mpsc::UnboundedSender<AppMessage>,
     ) -> Self {
         let history = SearchHistory::load(config.history_file.clone());
-        let watch_history = WatchHistory::load(config.watch_history_file.clone());
+        let (watch_history, watch_history_warn) =
+            WatchHistory::load_with_warning(config.watch_history_file.clone());
         let saved_cookie_source = if config.cookies_disabled {
             None
         } else {
             load_saved_cookie_source(&config.cookie_pref_file)
         };
-        let initial_toast = if config.warnings.is_empty() {
+        let mut startup_warnings = config.warnings.clone();
+        if let Some(warn) = watch_history_warn {
+            startup_warnings.push(warn);
+        }
+        let initial_toast = if startup_warnings.is_empty() {
             None
         } else {
             Some(Toast {
                 kind: ToastKind::Warn,
-                message: config.warnings.join(" · "),
+                message: startup_warnings.join(" · "),
                 expires_at: Instant::now() + Duration::from_secs(5),
             })
         };
@@ -474,6 +491,7 @@ impl App {
             search_task: None,
             load_more_task: None,
             is_loading_more: false,
+            auto_load_paused: false,
             continuation: None,
             videos: Vec::new(),
             sort_mode: default_sort,
@@ -484,6 +502,7 @@ impl App {
             selected: 0,
             scroll_offset: 0,
             list_viewport_height: 20,
+            preview_pane_size: Size::default(),
             preview_thumb_size: Size::new(40, 18),
             help_max_scroll: 0,
             url_start_override: None,
@@ -549,7 +568,10 @@ impl App {
             return;
         }
         self.downloads_unseen_done = false;
-        self.modal = Some(Modal::Download { selected: 0 });
+        self.modal = Some(Modal::Download {
+            selected: 0,
+            scroll: 0,
+        });
     }
 
     pub(super) fn request_quit(&mut self) {
@@ -561,15 +583,23 @@ impl App {
         }
     }
 
-    pub fn on_tick(&mut self) -> bool {
-        let mut changed = false;
-        if self.is_searching
-            || self.is_loading_more
-            || self.probe_task.is_some()
-            || self.is_selected_thumb_loading()
+    /// Returns `true` only when a spinner or animated progress indicator is visibly rendered on
+    /// the current screen/modal, avoiding idle 80ms redraw ticks for occluded background activity.
+    pub fn has_visible_spinner(&self) -> bool {
+        let browse_visible = self.screen == Screen::Browse;
+        let thumb_spinner_visible =
+            browse_visible && self.modal.is_none() && self.is_selected_thumb_loading();
+        let load_more_spinner_visible = browse_visible && self.is_loading_more;
+        self.is_searching
+            || load_more_spinner_visible
+            || thumb_spinner_visible
             || self.has_active_downloads()
             || matches!(self.modal, Some(Modal::Resolution { loading: true, .. }))
-        {
+    }
+
+    pub fn on_tick(&mut self) -> bool {
+        let mut changed = false;
+        if self.has_visible_spinner() {
             self.spinner_tick = self.spinner_tick.wrapping_add(1);
             changed = true;
         }
@@ -700,6 +730,7 @@ impl App {
             self.search_id = self.search_id.wrapping_add(1);
             self.is_searching = false;
             self.is_loading_more = false;
+            self.auto_load_paused = false;
             self.search_error = None;
             self.url_start_override = None;
             self.last_browse_click = None;
@@ -758,6 +789,7 @@ impl App {
         self.search_id = self.search_id.wrapping_add(1);
         self.is_searching = false;
         self.is_loading_more = false;
+        self.auto_load_paused = false;
         self.continuation = None;
         self.search_error = None;
         self.url_start_override = None;
@@ -950,6 +982,7 @@ impl App {
             error_note,
             browsers,
             selected,
+            scroll: 0,
             has_saved_pref: self.saved_cookie_source.is_some(),
         });
     }
@@ -987,14 +1020,44 @@ impl App {
             });
     }
 
-    /// Called after returning from `mpv`: Kitty's graphics memory was cleared via `a=d,d=A`,
-    /// so invalidate cached/in-flight protocols and let the main loop's post-render prefetch
-    /// rebuild them once `on_mpv_exit()` and layout finalize selection and terminal size.
+    /// Called after returning from `mpv`: terminal graphics protocols (Kitty/Sixel/iTerm2) may
+    /// have had their image memory cleared during fullscreen playback, so invalidate cached
+    /// protocols and let the main loop's post-render prefetch rebuild them. `Halfblocks` renders
+    /// purely via Unicode cells, so its cached protocols survive playback intact.
     pub fn reset_protocols_after_mpv(&mut self) {
+        if self.picker.protocol_type() == ProtocolType::Halfblocks {
+            self.thumbs_dirty = true;
+            return;
+        }
         self.thumb_generation.fetch_add(1, Ordering::AcqRel);
         self.thumb_protocols.clear();
         self.thumbs_in_flight.clear();
         self.thumbs_dirty = true;
+    }
+
+    /// Track actual preview-pane terminal resizes (distinct from per-video title-wrap row changes).
+    /// Keeps the currently visible video's protocol for smooth in-place rendering while dropping
+    /// stale-sized off-screen protocols so neighbors re-encode asynchronously on the blocking pool.
+    pub fn on_preview_pane_resized(
+        &mut self,
+        pane_size: Size,
+        fit_size: Size,
+        current_video_id: &str,
+    ) {
+        self.preview_thumb_size = fit_size;
+        if self.preview_pane_size == Size::default() {
+            self.preview_pane_size = pane_size;
+            return;
+        }
+        if pane_size != self.preview_pane_size {
+            self.preview_pane_size = pane_size;
+            if !self.thumb_protocols.is_empty() || !self.thumbs_in_flight.is_empty() {
+                self.thumb_protocols.retain(|id, _| id == current_video_id);
+                self.thumb_generation.fetch_add(1, Ordering::AcqRel);
+                self.thumbs_in_flight.clear();
+                self.thumbs_dirty = true;
+            }
+        }
     }
 
     pub(super) fn current_thumb_generation(&self) -> u64 {
@@ -1063,6 +1126,7 @@ impl App {
         self.filter_input.clear();
         self.url_start_override = None;
         self.last_browse_click = None;
+        self.auto_load_paused = false;
         self.thumb_generation.fetch_add(1, Ordering::AcqRel);
         self.decoded_images.clear();
         self.thumb_protocols.clear();
@@ -1164,18 +1228,50 @@ pub(super) fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+pub fn clamp_modal_scroll(scroll: usize, selected: usize, viewport: usize, total: usize) -> usize {
+    let vh = viewport.max(1);
+    let mut off = scroll;
+    if selected < off {
+        off = selected;
+    } else if selected >= off + vh {
+        off = selected + 1 - vh;
+    }
+    if total <= vh { 0 } else { off.min(total - vh) }
+}
+
+pub(super) fn prev_word_cursor(s: &str, cursor: usize) -> usize {
+    if cursor == 0 {
+        return 0;
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut cur = cursor.min(chars.len());
+    while cur > 0 && chars[cur - 1].is_whitespace() {
+        cur -= 1;
+    }
+    while cur > 0 && !chars[cur - 1].is_whitespace() {
+        cur -= 1;
+    }
+    cur
+}
+
+pub(super) fn next_word_cursor(s: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    let mut cur = cursor.min(len);
+    while cur < len && chars[cur].is_whitespace() {
+        cur += 1;
+    }
+    while cur < len && !chars[cur].is_whitespace() {
+        cur += 1;
+    }
+    cur
+}
+
 pub(super) fn delete_prev_word(buf: &mut String, cursor: &mut usize) {
     if *cursor == 0 {
         return;
     }
-    let chars: Vec<char> = buf.chars().collect();
-    let mut new_cur = *cursor;
-    while new_cur > 0 && chars[new_cur - 1].is_whitespace() {
-        new_cur -= 1;
-    }
-    while new_cur > 0 && !chars[new_cur - 1].is_whitespace() {
-        new_cur -= 1;
-    }
+    let new_cur = prev_word_cursor(buf, *cursor);
     let start = char_to_byte_idx(buf, new_cur);
     let end = char_to_byte_idx(buf, *cursor);
     buf.replace_range(start..end, "");

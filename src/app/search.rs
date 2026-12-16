@@ -78,6 +78,7 @@ impl App {
 
         self.is_searching = true;
         self.is_loading_more = false;
+        self.auto_load_paused = false;
         self.search_error = None;
         self.hist_idx = None;
         self.hist_scroll_offset = 0;
@@ -89,6 +90,7 @@ impl App {
         let js_args = self.config.ytdlp_js_args.clone();
         // Keep public URL/playlist/channel fetches cookie-free unless cookies were explicitly configured
         let explicit_cookies = self.config.explicit_cookies.clone();
+        let anchor_ts = now_unix_secs();
 
         if let Some(target) = parse_youtube_input(&trimmed) {
             match target {
@@ -133,9 +135,14 @@ impl App {
                     let playlist_url = format!("https://www.youtube.com/playlist?list={list_id}");
                     self.search_task = Some(tokio::spawn(async move {
                         if !force_ytdlp
-                            && let Ok(page) =
-                                fetch_playlist_innertube_page(&client, Some(&list_id), None, 0)
-                                    .await
+                            && let Ok(page) = fetch_playlist_innertube_page(
+                                &client,
+                                Some(&list_id),
+                                None,
+                                0,
+                                anchor_ts,
+                            )
+                            .await
                             && !page.videos.is_empty()
                         {
                             let title = page.title.unwrap_or_else(|| list_id.clone());
@@ -143,6 +150,7 @@ impl App {
                                 token,
                                 default_channel: None,
                                 default_channel_url: None,
+                                anchor_ts,
                             });
                             let _ = tx.send(AppMessage::PlaylistLoaded {
                                 search_id: sid,
@@ -202,7 +210,8 @@ impl App {
                     self.search_task = Some(tokio::spawn(async move {
                         if !force_ytdlp
                             && let Ok(page) =
-                                fetch_channel_innertube_page(&client, &url, &label, 0).await
+                                fetch_channel_innertube_page(&client, &url, &label, 0, anchor_ts)
+                                    .await
                             && !page.videos.is_empty()
                         {
                             let ch_name = page.title.unwrap_or_else(|| label.clone());
@@ -211,6 +220,7 @@ impl App {
                                 token,
                                 default_channel: Some(ch_name.clone()),
                                 default_channel_url: ch_url,
+                                anchor_ts,
                             });
                             let _ = tx.send(AppMessage::PlaylistLoaded {
                                 search_id: sid,
@@ -263,7 +273,7 @@ impl App {
 
         self.search_task = Some(tokio::spawn(async move {
             if !force_ytdlp {
-                match search_innertube_page(&client, &trimmed, None, 0).await {
+                match search_innertube_page(&client, &trimmed, None, 0, anchor_ts).await {
                     Ok(page1) if page1.videos.is_empty() => {
                         let _ = tx.send(AppMessage::SearchFailed {
                             search_id: sid,
@@ -278,6 +288,7 @@ impl App {
                         let cont1 = page1.continuation.map(|token| Continuation::Search {
                             query: trimmed.clone(),
                             token,
+                            anchor_ts,
                         });
                         let _ = tx.send(AppMessage::SearchPageLoaded {
                             search_id: sid,
@@ -293,8 +304,14 @@ impl App {
                             let Some(tok) = next_tok.take() else {
                                 break;
                             };
-                            match search_innertube_page(&client, &trimmed, Some(&tok), rank_offset)
-                                .await
+                            match search_innertube_page(
+                                &client,
+                                &trimmed,
+                                Some(&tok),
+                                rank_offset,
+                                anchor_ts,
+                            )
+                            .await
                             {
                                 Ok(page) if !page.videos.is_empty() => {
                                     rank_offset += page.videos.len();
@@ -304,6 +321,7 @@ impl App {
                                         page.continuation.map(|token| Continuation::Search {
                                             query: trimmed.clone(),
                                             token,
+                                            anchor_ts,
                                         });
                                     let _ = tx.send(AppMessage::SearchPageLoaded {
                                         search_id: sid,
@@ -370,6 +388,9 @@ impl App {
             handle.abort();
         }
 
+        if manual {
+            self.auto_load_paused = false;
+        }
         self.is_loading_more = true;
         let sid = self.search_id;
         let rank_offset = self.videos.len();
@@ -378,12 +399,26 @@ impl App {
 
         self.load_more_task = Some(tokio::spawn(async move {
             match cont {
-                Continuation::Search { query, token } => {
-                    match search_innertube_page(&client, &query, Some(&token), rank_offset).await {
+                Continuation::Search {
+                    query,
+                    token,
+                    anchor_ts,
+                } => {
+                    match search_innertube_page(
+                        &client,
+                        &query,
+                        Some(&token),
+                        rank_offset,
+                        anchor_ts,
+                    )
+                    .await
+                    {
                         Ok(page) if !page.videos.is_empty() => {
-                            let next = page
-                                .continuation
-                                .map(|tok| Continuation::Search { query, token: tok });
+                            let next = page.continuation.map(|tok| Continuation::Search {
+                                query,
+                                token: tok,
+                                anchor_ts,
+                            });
                             let _ = tx.send(AppMessage::SearchPageLoaded {
                                 search_id: sid,
                                 query: None,
@@ -415,12 +450,14 @@ impl App {
                     token,
                     default_channel,
                     default_channel_url,
+                    anchor_ts,
                 } => {
                     match fetch_browse_innertube_page(
                         &client,
                         None,
                         Some(&token),
                         rank_offset,
+                        anchor_ts,
                         default_channel.as_deref(),
                         default_channel_url.as_deref(),
                     )
@@ -431,6 +468,7 @@ impl App {
                                 token: tok,
                                 default_channel,
                                 default_channel_url,
+                                anchor_ts,
                             });
                             let _ = tx.send(AppMessage::SearchPageLoaded {
                                 search_id: sid,
@@ -624,6 +662,7 @@ impl App {
 
     pub(super) fn handle_search_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
 
         if self.is_searching {
             if matches!(key.code, KeyCode::Esc)
@@ -713,6 +752,32 @@ impl App {
             KeyCode::Up | KeyCode::Char('p') if key.code == KeyCode::Up || ctrl => {
                 self.step_history_up();
             }
+            KeyCode::Right if ctrl || alt => {
+                let len = self.search_input.chars().count();
+                if self.search_cursor == len {
+                    if let Some((full, _)) = self.ghost_suggestion() {
+                        self.search_input = full;
+                        self.search_cursor = self.search_input.chars().count();
+                        self.hist_idx = None;
+                        self.hist_scroll_offset = 0;
+                    }
+                } else {
+                    self.search_cursor = next_word_cursor(&self.search_input, self.search_cursor);
+                }
+            }
+            KeyCode::Char('f' | 'F') if alt && !ctrl => {
+                let len = self.search_input.chars().count();
+                if self.search_cursor == len {
+                    if let Some((full, _)) = self.ghost_suggestion() {
+                        self.search_input = full;
+                        self.search_cursor = self.search_input.chars().count();
+                        self.hist_idx = None;
+                        self.hist_scroll_offset = 0;
+                    }
+                } else {
+                    self.search_cursor = next_word_cursor(&self.search_input, self.search_cursor);
+                }
+            }
             KeyCode::Right => {
                 let len = self.search_input.chars().count();
                 if self.search_cursor == len {
@@ -734,6 +799,12 @@ impl App {
                     self.hist_scroll_offset = 0;
                 }
             }
+            KeyCode::Left if ctrl || alt => {
+                self.search_cursor = prev_word_cursor(&self.search_input, self.search_cursor);
+            }
+            KeyCode::Char('b' | 'B') if alt && !ctrl => {
+                self.search_cursor = prev_word_cursor(&self.search_input, self.search_cursor);
+            }
             KeyCode::Left => {
                 self.search_cursor = self.search_cursor.saturating_sub(1);
             }
@@ -752,6 +823,12 @@ impl App {
                 self.search_error = None;
             }
             KeyCode::Char('w') if ctrl => {
+                delete_prev_word(&mut self.search_input, &mut self.search_cursor);
+                self.hist_idx = None;
+                self.hist_scroll_offset = 0;
+                self.search_error = None;
+            }
+            KeyCode::Backspace if alt || ctrl => {
                 delete_prev_word(&mut self.search_input, &mut self.search_cursor);
                 self.hist_idx = None;
                 self.hist_scroll_offset = 0;
@@ -825,6 +902,7 @@ impl App {
         let sid = self.search_id;
         self.is_searching = true;
         self.is_loading_more = false;
+        self.auto_load_paused = false;
         self.search_error = None;
 
         let fallback_label = if video.channel.is_empty() || video.channel == "Unknown" {
@@ -845,6 +923,7 @@ impl App {
         let explicit_cookies = self.config.explicit_cookies.clone();
         let known_url = video.channel_url;
         let video_id = video.id;
+        let anchor_ts = now_unix_secs();
 
         self.search_task = Some(tokio::spawn(async move {
             let channel_url = match known_url {
@@ -861,7 +940,7 @@ impl App {
 
             if !force_ytdlp
                 && let Ok(page) =
-                    fetch_channel_innertube_page(&client, &url, &fallback_label, 0).await
+                    fetch_channel_innertube_page(&client, &url, &fallback_label, 0, anchor_ts).await
                 && !page.videos.is_empty()
             {
                 let ch_name = page.title.unwrap_or_else(|| fallback_label.clone());
@@ -870,6 +949,7 @@ impl App {
                     token,
                     default_channel: Some(ch_name.clone()),
                     default_channel_url: ch_url,
+                    anchor_ts,
                 });
                 let _ = tx.send(AppMessage::PlaylistLoaded {
                     search_id: sid,

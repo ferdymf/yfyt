@@ -62,11 +62,13 @@ fn test_parse_progress_line_edge_cases() {
     match ev {
         DownloadEvent::Progress(DownloadStage::Downloading {
             percent,
+            downloaded,
             speed,
             eta,
             phase,
         }) => {
-            assert_eq!(percent, 0.0);
+            assert_eq!(percent, None);
+            assert_eq!(downloaded, None);
             assert_eq!(speed, "0B/s");
             assert_eq!(eta, "--:--");
             assert_eq!(phase, None);
@@ -74,15 +76,38 @@ fn test_parse_progress_line_edge_cases() {
         other => panic!("unexpected event: {other:?}"),
     }
 
-    parse_progress_line("PROG:dl| 42.5% | 5.2MiB/s | 00:12 | vp9 | none ", &tx);
+    parse_progress_line("PROG:dl| N/A | 5.2MiB/s | N/A | vp9 | none | 42.3MiB ", &tx);
     match rx.try_recv().unwrap() {
         DownloadEvent::Progress(DownloadStage::Downloading {
             percent,
+            downloaded,
             speed,
             eta,
             phase,
         }) => {
-            assert!((percent - 42.5).abs() < 1e-6);
+            assert_eq!(percent, None);
+            assert_eq!(downloaded.as_deref(), Some("42.3MiB"));
+            assert_eq!(speed, "5.2MiB/s");
+            assert_eq!(eta, "--:--");
+            assert_eq!(phase, Some(DownloadStreamPhase::Video));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    parse_progress_line(
+        "PROG:dl| 42.5% | 5.2MiB/s | 00:12 | vp9 | none | 12.1MiB ",
+        &tx,
+    );
+    match rx.try_recv().unwrap() {
+        DownloadEvent::Progress(DownloadStage::Downloading {
+            percent,
+            downloaded,
+            speed,
+            eta,
+            phase,
+        }) => {
+            assert!((percent.unwrap() - 42.5).abs() < 1e-6);
+            assert_eq!(downloaded.as_deref(), Some("12.1MiB"));
             assert_eq!(speed, "5.2MiB/s");
             assert_eq!(eta, "00:12");
             assert_eq!(phase, Some(DownloadStreamPhase::Video));
@@ -105,6 +130,28 @@ fn test_parse_progress_line_edge_cases() {
                 phase, None,
                 "muxed stream must not show single-stream phase"
             );
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Estimated DASH/HLS percentages (`~ 45.2%`) and lowercase `unknown ...` tokens parse cleanly
+    parse_progress_line(
+        "PROG:dl| ~ 45.2% | unknown B/s | unknown | vp9 | none | unknown B ",
+        &tx,
+    );
+    match rx.try_recv().unwrap() {
+        DownloadEvent::Progress(DownloadStage::Downloading {
+            percent,
+            downloaded,
+            speed,
+            eta,
+            phase,
+        }) => {
+            assert!((percent.unwrap() - 45.2).abs() < 1e-6);
+            assert_eq!(downloaded, None);
+            assert_eq!(speed, "0B/s");
+            assert_eq!(eta, "--:--");
+            assert_eq!(phase, Some(DownloadStreamPhase::Video));
         }
         other => panic!("unexpected event: {other:?}"),
     }
@@ -244,8 +291,9 @@ fn test_url_channel_segment_validation_time_continue_and_thumb_upgrade() {
 #[ignore = "requires live internet access"]
 async fn test_live_innertube_search_and_continuation() {
     let client = build_http_client();
+    let anchor_ts = crate::models::now_unix_secs();
     let t0 = std::time::Instant::now();
-    let p1 = search_innertube_page(&client, "rust programming", None, 0)
+    let p1 = search_innertube_page(&client, "rust programming", None, 0, anchor_ts)
         .await
         .expect("page 1 should succeed");
     let t1 = t0.elapsed();
@@ -259,9 +307,15 @@ async fn test_live_innertube_search_and_continuation() {
     assert!(p1.continuation.is_some());
 
     let tok = p1.continuation.as_deref().unwrap();
-    let p2 = search_innertube_page(&client, "rust programming", Some(tok), p1.videos.len())
-        .await
-        .expect("page 2 should succeed");
+    let p2 = search_innertube_page(
+        &client,
+        "rust programming",
+        Some(tok),
+        p1.videos.len(),
+        anchor_ts,
+    )
+    .await
+    .expect("page 2 should succeed");
     let t2 = t0.elapsed();
     println!(
         "Page 2: +{} videos (total {}) in {:?} cumulative",
@@ -666,10 +720,12 @@ fn test_parse_innertube_channel_rich_grid_shorts_and_continuation() {
         }
     });
 
+    let anchor = 1_750_000_000;
     let page = parse_innertube_browse_response(
         &ch_json,
         false,
         0,
+        anchor,
         true,
         Some("@Fireship"),
         Some("https://www.youtube.com/@Fireship/videos"),
@@ -724,6 +780,7 @@ fn test_parse_innertube_channel_rich_grid_shorts_and_continuation() {
         &cont_json,
         true,
         2,
+        anchor,
         false,
         Some("Fireship"),
         Some("https://www.youtube.com/@Fireship/videos"),
@@ -774,9 +831,16 @@ fn test_parse_innertube_channel_rich_grid_shorts_and_continuation() {
             }
         }
     });
-    let empty_page =
-        parse_innertube_browse_response(&empty_live_tab, false, 0, true, Some("@Creator"), None)
-            .unwrap();
+    let empty_page = parse_innertube_browse_response(
+        &empty_live_tab,
+        false,
+        0,
+        anchor,
+        true,
+        Some("@Creator"),
+        None,
+    )
+    .unwrap();
     assert!(empty_page.videos.is_empty());
 }
 
@@ -791,10 +855,16 @@ async fn test_live_direct_video_and_playlist_fetch() {
     assert_eq!(v.id, "5C_HPTJg5ek");
     assert!(v.title.contains("Rust"));
 
-    let p =
-        fetch_playlist_innertube_page(&client, Some("PL0vfts4VzfNiI1BsIK5u7LpPaIDKMJIDN"), None, 0)
-            .await
-            .expect("playlist should load");
+    let anchor_ts = crate::models::now_unix_secs();
+    let p = fetch_playlist_innertube_page(
+        &client,
+        Some("PL0vfts4VzfNiI1BsIK5u7LpPaIDKMJIDN"),
+        None,
+        0,
+        anchor_ts,
+    )
+    .await
+    .expect("playlist should load");
     println!(
         "Playlist {:?}: page 1 = {} videos, continuation = {}",
         p.title,
@@ -805,7 +875,7 @@ async fn test_live_direct_video_and_playlist_fetch() {
     assert_eq!(p.title.as_deref(), Some("100 Seconds of Code"));
 
     if let Some(tok) = p.continuation.as_deref() {
-        let p2 = fetch_playlist_innertube_page(&client, None, Some(tok), p.videos.len())
+        let p2 = fetch_playlist_innertube_page(&client, None, Some(tok), p.videos.len(), anchor_ts)
             .await
             .expect("playlist page 2 should load");
         println!("Playlist page 2 = +{} videos", p2.videos.len());
@@ -817,6 +887,7 @@ async fn test_live_direct_video_and_playlist_fetch() {
         "https://www.youtube.com/@Fireship/videos",
         "@Fireship",
         0,
+        anchor_ts,
     )
     .await
     .expect("channel videos should load via InnerTube");
@@ -836,6 +907,7 @@ async fn test_live_direct_video_and_playlist_fetch() {
             None,
             Some(tok),
             ch.videos.len(),
+            anchor_ts,
             Some("Fireship"),
             ch.channel_url.as_deref(),
         )
@@ -876,7 +948,7 @@ fn test_channel_url_extraction_across_parsers() {
             }]
         }
     });
-    let v_search = parse_video_renderer(&vr, 0).expect("parsed videoRenderer");
+    let v_search = parse_video_renderer(&vr, 0, 1_750_000_000).expect("parsed videoRenderer");
     assert_eq!(
         v_search.channel_url.as_deref(),
         Some("https://www.youtube.com/@Fireship/videos")
@@ -1212,7 +1284,9 @@ async fn test_read_download_lines_handles_non_utf8_cr_oversize_and_throttling() 
     assert_eq!(events.len(), 4, "unexpected events: {events:?}");
     assert!(matches!(
         &events[0],
-        DownloadEvent::Progress(DownloadStage::Downloading { percent, .. }) if (*percent - 10.0).abs() < 1e-6
+        DownloadEvent::Progress(DownloadStage::Downloading {
+            percent: Some(p), ..
+        }) if (*p - 10.0).abs() < 1e-6
     ));
     assert!(matches!(
         &events[1],
@@ -1220,7 +1294,9 @@ async fn test_read_download_lines_handles_non_utf8_cr_oversize_and_throttling() 
     ));
     assert!(matches!(
         &events[2],
-        DownloadEvent::Progress(DownloadStage::Downloading { percent, .. }) if (*percent - 100.0).abs() < 1e-6
+        DownloadEvent::Progress(DownloadStage::Downloading {
+            percent: Some(p), ..
+        }) if (*p - 100.0).abs() < 1e-6
     ));
     assert!(matches!(
         &events[3],
@@ -1241,7 +1317,9 @@ async fn test_read_download_lines_handles_non_utf8_cr_oversize_and_throttling() 
     assert_eq!(tail_events.len(), 2);
     assert!(matches!(
         &tail_events[1],
-        DownloadEvent::Progress(DownloadStage::Downloading { percent, .. }) if (*percent - 42.0).abs() < 1e-6
+        DownloadEvent::Progress(DownloadStage::Downloading {
+            percent: Some(p), ..
+        }) if (*p - 42.0).abs() < 1e-6
     ));
 }
 
@@ -1289,8 +1367,193 @@ fn test_search_section_parses_video_lockup_and_ignores_playlist_lockup() {
     let mut seen = std::collections::HashSet::new();
     let mut videos = Vec::new();
     let mut cont = None;
-    collect_section_list_items(&sections, 0, &mut seen, &mut videos, &mut cont);
+    let anchor = 1_750_000_000;
+    collect_section_list_items(&sections, 0, anchor, &mut seen, &mut videos, &mut cont);
     assert_eq!(videos.len(), 1);
     assert_eq!(videos[0].id, "5C_HPTJg5ek");
     assert_eq!(videos[0].channel, "Fireship");
+    assert_eq!(videos[0].upload_ts, Some(anchor - 3 * 31_536_000));
+}
+
+#[test]
+fn test_lockup_channel_classification_and_channel_grid_shelf_fallback() {
+    let anchor = 1_750_000_000;
+    let make_lockup = |id: &str, ch: &str, views: &str, age: &str| {
+        json!({
+            "lockupViewModel": {
+                "contentId": id,
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                "metadata": {
+                    "lockupMetadataViewModel": {
+                        "title": { "content": format!("Video by {ch}") },
+                        "metadata": {
+                            "contentMetadataViewModel": {
+                                "metadataRows": [
+                                    { "metadataParts": [{ "text": { "content": ch } }] },
+                                    { "metadataParts": [
+                                        { "text": { "content": views } },
+                                        { "text": { "content": age } }
+                                    ]}
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    let sections = vec![json!({
+        "itemSectionRenderer": {
+            "contents": [
+                make_lockup("aaaaaaaaaaa", "The View", "1.2M views", "2 days ago"),
+                make_lockup("bbbbbbbbbbb", "123 Review", "42K watching", "Streamed yesterday"),
+                make_lockup("ccccccccccc", "5 Minute Crafts", "No views", "moments ago"),
+                make_lockup("ddddddddddd", "24 Hours News", "500 views", "3 hours ago"),
+                make_lockup("eeeeeeeeeee", "Moment", "1 view", "1 week ago"),
+                make_lockup("fffffffffff", "Street View 360", "9.5K views", "Just now")
+            ]
+        }
+    })];
+    let mut seen = std::collections::HashSet::new();
+    let mut videos = Vec::new();
+    let mut cont = None;
+    collect_section_list_items(&sections, 0, anchor, &mut seen, &mut videos, &mut cont);
+    assert_eq!(videos.len(), 6);
+    assert_eq!(videos[0].channel, "The View");
+    assert_eq!(videos[0].view_count, Some(1_200_000));
+    assert_eq!(videos[0].upload_ts, Some(anchor - 2 * 86_400));
+    assert_eq!(videos[1].channel, "123 Review");
+    assert!(videos[1].is_live);
+    assert_eq!(videos[1].view_count, Some(42_000));
+    assert_eq!(videos[2].channel, "5 Minute Crafts");
+    assert_eq!(videos[2].view_count, Some(0));
+    assert_eq!(videos[2].upload_ts, Some(anchor));
+    assert_eq!(videos[3].channel, "24 Hours News");
+    assert_eq!(videos[3].upload_ts, Some(anchor - 3 * 3_600));
+    assert_eq!(videos[4].channel, "Moment");
+    assert_eq!(videos[4].view_count, Some(1));
+    assert_eq!(videos[5].channel, "Street View 360");
+    assert_eq!(videos[5].upload_ts, Some(anchor));
+
+    // Channel Home fallback: gridRenderer + shelfRenderer/horizontalListRenderer + gridVideoRenderer overlays
+    let home_json = json!({
+        "metadata": {
+            "channelMetadataRenderer": {
+                "title": "Legacy Channel",
+                "vanityChannelUrl": "https://www.youtube.com/@LegacyChannel"
+            }
+        },
+        "contents": {
+            "twoColumnBrowseResultsRenderer": {
+                "tabs": [{
+                    "tabRenderer": {
+                        "selected": true,
+                        "content": {
+                            "sectionListRenderer": {
+                                "contents": [
+                                    {
+                                        "itemSectionRenderer": {
+                                            "contents": [{
+                                                "shelfRenderer": {
+                                                    "content": {
+                                                        "horizontalListRenderer": {
+                                                            "items": [{
+                                                                "gridVideoRenderer": {
+                                                                    "videoId": "11111111111",
+                                                                    "title": { "simpleText": "Shelf Video" },
+                                                                    "viewCountText": { "simpleText": "12K views" },
+                                                                    "publishedTimeText": { "simpleText": "4 days ago" },
+                                                                    "thumbnailOverlays": [{
+                                                                        "thumbnailOverlayTimeStatusRenderer": {
+                                                                            "style": "DEFAULT",
+                                                                            "text": { "simpleText": "14:22" }
+                                                                        }
+                                                                    }]
+                                                                }
+                                                            }]
+                                                        }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    },
+                                    {
+                                        "itemSectionRenderer": {
+                                            "contents": [{
+                                                "shelfRenderer": {
+                                                    "content": {
+                                                        "verticalListRenderer": {
+                                                            "items": [{
+                                                                "videoRenderer": {
+                                                                    "videoId": "33333333333",
+                                                                    "title": { "simpleText": "Vertical Shelf Video" },
+                                                                    "lengthText": { "simpleText": "3:21" }
+                                                                }
+                                                            }]
+                                                        }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    },
+                                    {
+                                        "itemSectionRenderer": {
+                                            "contents": [{
+                                                "gridRenderer": {
+                                                    "items": [
+                                                        {
+                                                            "gridVideoRenderer": {
+                                                                "videoId": "22222222222",
+                                                                "title": { "simpleText": "Grid Live Stream" },
+                                                                "thumbnailOverlays": [{
+                                                                    "thumbnailOverlayTimeStatusRenderer": {
+                                                                        "style": "LIVE",
+                                                                        "text": { "simpleText": "LIVE" }
+                                                                    }
+                                                                }]
+                                                            }
+                                                        },
+                                                        {
+                                                            "continuationItemRenderer": {
+                                                                "continuationEndpoint": {
+                                                                    "continuationCommand": { "token": "GRID_NEXT" }
+                                                                }
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }
+        }
+    });
+    let home = parse_innertube_browse_response(
+        &home_json,
+        false,
+        0,
+        anchor,
+        true,
+        Some("@LegacyChannel"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(home.videos.len(), 3);
+    assert_eq!(home.videos[0].id, "11111111111");
+    assert_eq!(home.videos[0].channel, "Legacy Channel");
+    assert_eq!(home.videos[0].duration, "14:22");
+    assert_eq!(home.videos[0].upload_ts, Some(anchor - 4 * 86_400));
+    assert_eq!(home.videos[1].id, "33333333333");
+    assert_eq!(home.videos[1].channel, "Legacy Channel");
+    assert_eq!(home.videos[1].duration, "3:21");
+    assert_eq!(home.videos[2].id, "22222222222");
+    assert!(home.videos[2].is_live);
+    assert_eq!(home.videos[2].duration, "LIVE");
+    assert_eq!(home.continuation.as_deref(), Some("GRID_NEXT"));
 }

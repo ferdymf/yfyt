@@ -25,6 +25,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{
     App, BrowseSource, DownloadJob, Modal, ResolutionPurpose, Screen, ToastKind, VideoAction,
+    clamp_modal_scroll,
 };
 use crate::config::{DefaultQuality, LaunchMode};
 use crate::models::{

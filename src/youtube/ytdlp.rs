@@ -448,7 +448,7 @@ pub async fn fetch_formats(
     cookie_source: Option<&CookieSource>,
 ) -> FormatFetchResult {
     let mut cmd = Command::new("yt-dlp");
-    cmd.args(["-F", "--socket-timeout", "15"]);
+    cmd.args(["--no-playlist", "-F", "--socket-timeout", "15"]);
     // Keep yt-dlp stderr warnings when reading cookies so Linux v11 keyring failures are surfaced cleanly
     if cookie_source.is_none() {
         cmd.arg("--no-warnings");
@@ -503,6 +503,7 @@ pub async fn fetch_formats(
 pub async fn probe_auth_required(url: &str, ytdlp_js_args: &[String]) -> Option<String> {
     let mut cmd = Command::new("yt-dlp");
     cmd.args([
+        "--no-playlist",
         "--simulate",
         "--skip-download",
         "--no-warnings",
