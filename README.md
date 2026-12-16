@@ -82,7 +82,7 @@ curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh
 
 ```bash
 # Pin a specific version
-curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.8.0
+curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sh -s -- --version v0.8.1
 
 # Install system-wide
 curl -fsSL https://raw.githubusercontent.com/ferdymf/yfyt/main/install.sh | sudo sh -s -- --dir /usr/local/bin
@@ -174,7 +174,7 @@ yfyt --help                              # View all CLI flags & options
 | `↑` / `↓` / `j` / `k` | Navigate list or scroll Help |
 | `Enter` | Confirm *(skips loading straight to `Best (auto)` / `Audio only` in picker)* |
 | Click / outside click | Select option, toggle resume, or dismiss modal |
-| `0` / `R` | Toggle resume vs. start from `0:00` *(Resolution modal)* |
+| `0` | Toggle resume vs. start from `0:00` *(Actions & Resolution modals)* |
 | `B` / `Esc` | Send active downloads to background *(Downloads modal)* |
 | `R` / `X` / `C` | Retry failed/cancelled, cancel/remove, or clear finished downloads |
 

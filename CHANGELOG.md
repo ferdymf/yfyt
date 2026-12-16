@@ -4,6 +4,18 @@ All notable changes to `yfyt` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-16
+
+### Changed
+- **Faster Thumbnail Cache & Idle Power Savings**: Preserved decoded RAM thumbnail caches across `Ctrl+G` channel drill-downs and `Halfblocks` protocols across `mpv` playback, evicted only off-screen protocols on genuine terminal resizes (never on title-wrap height changes), and gated 80ms animation ticks strictly to visibly rendered spinners.
+- **Smoother Modal & Input Ergonomics**: Added `[0]` / click resume-vs-`0:00` toggling directly inside the Actions menu (with consistent `Resume Audio` / `Play Audio` labels and preserved state across auth retries), added terminal word navigation/deletion (`Ctrl`/`Alt` + `←`/`→`/`Backspace`, `Alt+B`/`F`), and added stable viewport scrolling with `{n}/{total}` overflow indicators across list modals.
+- **Broader Channel Fallback**: Expanded InnerTube channel parsing to cover `gridRenderer`, horizontal/vertical/expanded `shelfRenderer`, `richShelfRenderer`, `reelShelfRenderer`, and `gridVideoRenderer` overlay durations/LIVE badges.
+
+### Fixed
+- **Deterministic `Sort: Newest` & Strict Metadata Parsing**: Anchored relative publish timestamps per search/browse session so paginated pages stay consistently ordered, and tightened view-count and relative-date classifiers so channel names (e.g. `"5 Minute Crafts"`, `"The View"`) are never misread as metadata.
+- **Livestream & Muxed-Only Formats + Download Resilience**: Added height-capped muxed/livestream fallbacks before `/best` (and shared `BEST_AUTO_FORMAT`), added `--no-playlist`, `--socket-timeout 20`, `--retries 5`, and `--fragment-retries 5` to `yt-dlp` downloads, parsed estimated percentages (`~ 45.2%`) and unknown-total-size byte progress cleanly, paused auto-pagination after transient network errors until manual `Ctrl+L`, and excluded cancelled transfers from the `↓ N done` pill.
+- **Safe Cookie Retries & Data Recovery**: Pressing `R` on auth/cookie-failed downloads now opens browser selection directly while preserving the failed entry if cancelled (`Esc`); Watch History thumbnails automatically fall back to `hqdefault.jpg` when signed `?sqp=` URLs expire; and corrupt `watch_history.json` files (including non-UTF-8 corruption) are backed up to `.bak` (`0600`) with a startup warning.
+
 ## [0.8.0] - 2026-12-15
 
 ### Added
