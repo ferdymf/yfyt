@@ -29,11 +29,11 @@ jobs:
             archive: tar.gz
           - target: aarch64-apple-darwin
             asset: macos-arm64
-            os: macos-15-intel
+            os: macos-15
             archive: tar.gz
           - target: x86_64-apple-darwin
             asset: macos-x86_64
-            os: macos-15-intel
+            os: macos-15
             archive: tar.gz
           - target: x86_64-pc-windows-msvc
             asset: windows-x86_64
@@ -64,6 +64,9 @@ jobs:
           if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" && "$(uname -m)" != "arm64" ]]; then
             file "$BIN"
             file "$BIN" | grep -qi "arm64"
+          elif [[ "${{ matrix.target }}" == "x86_64-apple-darwin" && "$(uname -m)" != "x86_64" ]]; then
+            file "$BIN"
+            file "$BIN" | grep -qi "x86_64"
           else
             "$BIN" --version
             "$BIN" --help > /dev/null
